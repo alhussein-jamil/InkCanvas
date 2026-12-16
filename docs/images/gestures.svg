@@ -6,9 +6,9 @@
     <!-- Card 1: Dock -->
     <rect x="24" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <rect x="64" y="74" width="136" height="84" rx="6" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <rect x="96" y="144" width="72" height="10" rx="5" fill="#141414"/>
-    <text x="132" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Show / Hide Dock</text>
-    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap bottom center edge</text>
+    <rect x="170" y="130" width="22" height="22" rx="6" fill="#141414"/>
+    <text x="132" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Floating Dock</text>
+    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap corner badge (auto-hides)</text>
 
     <!-- Card 2: Pan & Pinch -->
     <rect x="256" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
@@ -21,12 +21,13 @@
 
     <!-- Card 3: Undo / Redo -->
     <rect x="488" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
-    <path d="M 556 106 L 536 116 L 556 126" fill="none" stroke="#141414" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="538" y1="116" x2="588" y2="116" stroke="#141414" stroke-width="3" stroke-linecap="round"/>
-    <path d="M 636 106 L 656 116 L 636 126" fill="none" stroke="#141414" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
-    <line x1="604" y1="116" x2="654" y2="116" stroke="#141414" stroke-width="3" stroke-linecap="round"/>
+    <circle cx="556" cy="116" r="11" fill="#141414"/>
+    <circle cx="584" cy="116" r="11" fill="#141414"/>
+    <circle cx="624" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
+    <circle cx="648" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
+    <circle cx="672" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
     <text x="596" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Undo / Redo</text>
-    <text x="596" y="206" text-anchor="middle" font-size="12" fill="#444444">Swipe top/bottom band or keys</text>
+    <text x="596" y="206" text-anchor="middle" font-size="12" fill="#444444">2-finger tap · 3-finger tap</text>
 
     <!-- Card 4: Photo Corner Resize -->
     <rect x="720" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>

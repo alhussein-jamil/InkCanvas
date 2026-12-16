@@ -119,6 +119,17 @@ enum class ToolType : uint8_t {
     StrokeEraser = 3,
     Lasso = 4,
     Pan = 5,
+    Pencil = 6,
+    Marker = 7,
+};
+
+enum class ShapeKind : uint8_t {
+    Line = 0,
+    Arrow = 1,
+    Rect = 2,
+    Circle = 3,
+    Triangle = 4,
+    Axes = 5,
 };
 
 enum class TemplateType : uint8_t {

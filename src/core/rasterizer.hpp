@@ -98,9 +98,11 @@ public:
     }
 
     // Ultra-fast tapered capsule segment rasterizer (returns dirty screen RectI)
+    // `textured`: deterministic graphite grain stipple for Pencil brush
     RectI drawCapsule(float x0, float y0, float r0,
                       float x1, float y1, float r1,
-                      uint8_t gray, bool multiply = false, const RectI* clip = nullptr) {
+                      uint8_t gray, bool multiply = false, const RectI* clip = nullptr,
+                      bool textured = false) {
         float max_r = std::max(r0, r1);
         int bx0 = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - max_r - 1.0f)));
         int by0 = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - max_r - 1.0f)));
@@ -125,8 +127,6 @@ public:
 
         float inv_len2 = 1.0f / len2;
         float dr = r1 - r0;
-        // Bound each scanline by the infinite strip around the segment.
-        // Endpoint caps fit inside the strip too, even for tapered ink.
         bool narrow = std::abs(vy) > 4 && bx1 - bx0 > 16;
         float slope = narrow ? vx / vy : 0;
         float extent = narrow ? max_r * std::sqrt(1 + slope * slope) + 1 : 0;
@@ -148,17 +148,32 @@ public:
                 float r = r0 + dr * t;
                 return dx * dx + dy * dy <= r * r;
             };
-            // A constant-width capsule is convex. Find the two boundary
-            // pixels and fill their span without testing every interior pixel.
-            if (!multiply && dr == 0 && right - left >= 10) {
+            if (!multiply && !textured && dr == 0 && right - left >= 10) {
                 while (left < right && !covers(left)) ++left;
                 while (right > left && !covers(right - 1)) --right;
                 if (right > left) std::memset(row + left, gray, right - left);
                 continue;
             }
             for (int x = left; x < right; ++x) {
-                if (covers(x)) {
-                    if (multiply) {
+                float px = static_cast<float>(x) + 0.5f - x0;
+                float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
+                float dx = px - vx * t;
+                float dy = py - vy * t;
+                float r = r0 + dr * t;
+                float d2 = dx * dx + dy * dy;
+                if (d2 <= r * r) {
+                    if (textured) {
+                        // Deterministic graphite grain: denser at center, airy at edges
+                        uint32_t h = (static_cast<uint32_t>(x) * 374761393u) ^ (static_cast<uint32_t>(y) * 668265263u);
+                        h = (h ^ (h >> 13)) * 1274126177u;
+                        uint32_t grain = (h >> 24) & 255u;
+                        float edge = (r > 0.5f) ? (d2 / (r * r)) : 0.0f;
+                        uint32_t thresh = static_cast<uint32_t>(215.0f - edge * 135.0f);
+                        if (grain < thresh) {
+                            uint8_t shade = static_cast<uint8_t>(std::min<int>(255, int(gray) + 45 + int(grain & 31u)));
+                            if (shade < row[x]) row[x] = shade;
+                        }
+                    } else if (multiply) {
                         if (gray < row[x]) row[x] = gray;
                     } else {
                         row[x] = gray;
@@ -296,6 +311,11 @@ inline float strokePointRadius(const Stroke& s, const StrokePoint& p, float zoom
     if (s.tool == ToolType::Fountain) {
         float pf = (p.pressure > 0) ? (static_cast<float>(p.pressure) / 4095.0f) : 0.55f;
         w = s.base_width * (0.45f + 1.15f * std::clamp(pf, 0.0f, 1.0f));
+    } else if (s.tool == ToolType::Pencil) {
+        float pf = (p.pressure > 0) ? (static_cast<float>(p.pressure) / 4095.0f) : 0.6f;
+        w = s.base_width * (0.75f + 0.55f * std::clamp(pf, 0.0f, 1.0f));
+    } else if (s.tool == ToolType::Marker) {
+        w = s.base_width * 2.2f;
     } else if (s.tool == ToolType::Highlighter) {
         w = s.base_width * 4.5f;
     }
@@ -306,6 +326,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
     RectI dirty;
     if (s.points.empty()) return dirty;
     const bool mult = (s.tool == ToolType::Highlighter);
+    const bool textured = (s.tool == ToolType::Pencil);
     const uint8_t gray = (s.tool == ToolType::Highlighter) ? 195 : s.gray;
 
     if (s.points.size() == 1) {
@@ -321,9 +342,9 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
         return dirty;
     }
 
-    const bool uniformRadius = (s.tool != ToolType::Fountain);
+    const bool uniformRadius = (s.tool != ToolType::Fountain && s.tool != ToolType::Pencil);
     const float constR = uniformRadius ? strokePointRadius(s, s.points[0], cam.zoom) : 0.0f;
-    const float clipPad = clip ? (s.base_width * cam.zoom * (mult ? 2.25f : 1.0f) + 2.0f) : 0.0f;
+    const float clipPad = clip ? (s.base_width * cam.zoom * (mult ? 2.25f : (s.tool == ToolType::Marker ? 1.3f : 1.0f)) + 2.0f) : 0.0f;
     const float cx = cam.x, cy = cam.y, cz = cam.zoom;
 
     float prevX = (s.points[0].x - cx) * cz;
@@ -337,7 +358,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
         if (!clip ||
             !(std::max(prevX, curX) < clip->x0 - clipPad || std::min(prevX, curX) > clip->x1 + clipPad ||
               std::max(prevY, curY) < clip->y0 - clipPad || std::min(prevY, curY) > clip->y1 + clipPad)) {
-            dirty.include(surf.drawCapsule(prevX, prevY, prevR, curX, curY, curR, gray, mult, clip));
+            dirty.include(surf.drawCapsule(prevX, prevY, prevR, curX, curY, curR, gray, mult, clip, textured));
         }
         prevX = curX;
         prevY = curY;

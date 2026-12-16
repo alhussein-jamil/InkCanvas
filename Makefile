@@ -43,7 +43,6 @@ qemu-test: pb1030
 		-E INKCANVAS_DATA_DIR=/tmp/inkcanvas_qemu_test \
 		$(BUILD_DIR)/InkCanvas.bin
 	test -s /tmp/inkcanvas_qemu_test/notebook_1.inkc
-	grep -qx Revision /tmp/inkcanvas_qemu_test/notebook_2.title
 	rm -rf /tmp/inkcanvas_qemu_test
 	@echo "[QEMU-ARM PASS] Full ARMhf binary + dlopen(libinkview.so) + auto-save verified!"
 

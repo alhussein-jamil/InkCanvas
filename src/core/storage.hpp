@@ -433,16 +433,36 @@ public:
 
     static std::vector<std::string> listNotebooks(const std::string& dir) {
         namespace fs = std::filesystem;
-        std::vector<std::string> res;
+        struct Entry {
+            std::string id;
+            fs::file_time_type mtime;
+        };
+        std::vector<Entry> entries;
         std::error_code ec;
-        if (!fs::exists(dir, ec)) return res;
+        if (!fs::exists(dir, ec)) return {};
         for (const auto& entry : fs::directory_iterator(dir, ec)) {
             if (entry.is_regular_file() && entry.path().extension() == ".inkc") {
-                res.push_back(entry.path().stem().string());
+                std::error_code tec;
+                auto mt = entry.last_write_time(tec);
+                entries.push_back({entry.path().stem().string(), tec ? fs::file_time_type::min() : mt});
             }
         }
-        std::sort(res.begin(), res.end());
+        std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+            if (a.mtime != b.mtime) return a.mtime > b.mtime;
+            return a.id > b.id;
+        });
+        std::vector<std::string> res;
+        res.reserve(entries.size());
+        for (auto& e : entries) res.push_back(std::move(e.id));
         return res;
+    }
+
+    static bool deleteNotebook(const std::string& dir, const std::string& id) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        bool removed = fs::remove(dir + "/" + id + ".inkc", ec);
+        fs::remove(dir + "/" + id + ".title", ec);
+        return removed;
     }
 };
 

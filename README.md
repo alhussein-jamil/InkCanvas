@@ -10,11 +10,13 @@ It writes directly to InkView's task framebuffer and invokes the hardware **`Par
 
 ## Highlights
 
-- **Edge-to-Edge Fullscreen**: Opens directly to your last note. Tap the **bottom center edge** to toggle the adaptive toolbar.
+- **Edge-to-Edge Fullscreen**: Opens directly to your last note with a small floating corner badge that auto-hides while drawing. Tap the badge (or bottom edge) to open the sleek floating dock.
 - **Hardware Low-Latency Ink**: Direct 8-bit framebuffer writes + `PartialUpdateHandwrite` / `DynamicUpdateA2` — zero runtime dependencies.
-- **Reliable Palm Rejection**: Prioritizes `TP_DIGITIZER` stylus input, filters lingering palms with a 180 ms post-lift debounce, and supports **Gestures**, **Pen only**, and **Finger ink** modes.
+- **Brush Studio**: 5 distinct brushes (*Pen*, pressure-sensitive *Brush*, graphite-textured *Pencil*, *Marker*, *Highlighter*), 3 ink shades, width slider, and a live stroke preview.
+- **6 Vector Shapes**: *Line*, *Arrow*, *Rectangle*, *Circle*, *Triangle*, and *Coordinate Axes* with instant live preview and drag-or-tap placement.
+- **Zero-Confusion Gestures & Palm Rejection**: Stylus (`TP_DIGITIZER`) always draws with priority; resting palms and 220 ms post-lift touches are auto-rejected. 2-finger drag/pinch pans & zooms, 2-finger tap undoes, 3-finger tap redoes, and 1-finger pans on canvas (optional `Finger draws` toggle in Settings).
 - **True Infinite Canvas**: Unbounded world coordinates (`15%–600%` zoom) backed by a spatial hash grid ($O(k)$ viewport queries) and 5 infinite paper templates (*Blank, Dot Grid, Square Grid, Ruled, Isometric*).
-- **Fluid Photos & Math Labels**: Insert PNG/JPG/BMP images or single-line text with math shortcuts (`^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`). Drag the body to move or **drag any of the 4 corner handles** to resize proportionally with instant 1-bit wireframe preview.
+- **Fluid Photos, Sticky Notes & Math Labels**: Insert PNG/JPG/BMP images, framed Sticky Notes, or single-line text with math shortcuts (`^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`). Drag the body to move or **drag any of the 4 corner handles** to resize proportionally with instant 1-bit wireframe preview.
 - **Complete Offline Persistence**: Atomic binary `.inkc` auto-save (`/mnt/ext1/InkCanvas/`) + vector **SVG** and grayscale **PNG** export.
 
 ---
@@ -25,13 +27,13 @@ It writes directly to InkView's task framebuffer and invokes the hardware **`Par
 
 | Action | Gesture / Control |
 |---|---|
-| **Toggle Toolbar** | Tap bottom center edge (or hold pen 650 ms in bottom-left corner, or Menu key) |
-| **Draw / Pressure Brush** | Stylus drag (**Pen** = uniform, **Brush** = pressure-sensitive) |
-| **Erase** | **Erase** tool (*Stroke* or *Brush* mode under Gear) or stylus rubber / side button |
-| **Line / Circle** | Drag for live outline, or tap start + tap end for precision |
-| **Pan & Zoom** | 2-finger drag / pinch, or **Move** tool + `%` menu (**100%** / **Fit**) |
-| **Undo / Redo** | Swipe left/right in top or bottom band, toolbar arrows, or Prev/Next keys |
-| **Move / Resize Photo or Label** | **+ → Image / Text / Select** → drag body to move, **drag any corner** to resize, tap **Done** |
+| **Show / Hide Dock** | Tap the floating bottom-right corner badge (auto-hides while drawing), bottom edge, or Menu key |
+| **Brushes** | Tap **Pen** icon to open Brush Studio (*Pen, Brush, Pencil, Marker, Highlighter*, 3 shades, live preview, width slider) |
+| **Erase** | **Erase** popover (*Stroke* or *Brush* mode) or stylus rubber / side button |
+| **Shapes** | **Shapes** card (*Line, Arrow, Rect, Circle, Triangle, Axes*) — drag for live preview or tap start + end |
+| **Pan & Zoom** | 2-finger drag / pinch, 1-finger pan (when stylus active), or `%` zoom pill (**100%** / **Fit**) |
+| **Undo / Redo** | **2-finger tap** = Undo, **3-finger tap** = Redo, dock arrows, or Prev/Next keys |
+| **Insert & Arrange** | **+ → Text / Image / Sticky / Select** → drag body to move, **drag any corner** to resize, tap **Done** |
 
 ---
 
