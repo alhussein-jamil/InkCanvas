@@ -22,7 +22,7 @@ public:
     };
     enum class Panel { None, Menu, Scale };
     Panel panel = Panel::None;
-    bool hidden = false;
+    bool hidden = true;
     int tool = art::Pen;
     std::string hint;
     static constexpr int height = 128;
@@ -36,11 +36,10 @@ public:
 
     void draw(Surface8 &s, float zoom, bool dots, const std::string &name) {
         buttons.clear();
-        int w = s.width, center = w / 2;
+        int w = s.width;
         if (hidden) {
-            box(s, {12, 12, 108, 108}, false);
-            stamp(s, 60, 60, art::Menu);
-            buttons.push_back({{0, 0, 120, 120}, art::Menu});
+            if (!hint.empty())
+                drawHint(s);
             return;
         }
         s.fillRect(0, 0, w, height, 255);
@@ -84,14 +83,19 @@ public:
             button(s, c - 156, 626, 296, Export, "Export SVG + PNG");
             button(s, c + 156, 626, 296, Leave, "Save & exit");
         } else if (!hint.empty()) {
-            int y = s.height - 90;
-            int half = std::min(w / 2 - 12, measure(hint) / 2 + 42);
-            box(s, {center - half, y - 45, center + half, y + 45}, false);
-            label(s, center, y, hint);
+            drawHint(s);
         }
     }
 
 private:
+    void drawHint(Surface8 &s) {
+        int w = s.width, center = w / 2;
+        int y = s.height - 90;
+        int half = std::min(w / 2 - 12, measure(hint) / 2 + 42);
+        box(s, {center - half, y - 45, center + half, y + 45}, false);
+        label(s, center, y, hint);
+    }
+
     struct Button {
         RectI rect;
         int action;

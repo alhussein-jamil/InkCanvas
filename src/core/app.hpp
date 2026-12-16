@@ -54,6 +54,7 @@ public:
         surface.resize(w, h);
         std::error_code ec;
         std::filesystem::create_directories(data, ec);
+        seenPen = std::filesystem::exists(data + "/digitizer", ec);
         auto names = Storage::listNotebooks(data);
         std::string last;
         std::getline(std::ifstream(data + "/last-board"), last);
@@ -80,13 +81,17 @@ public:
 
     RefreshRequest consumeRefresh() {
         if (navigationPending)
-            rebuildFull(RefreshKind::Fast);
+            presentNavigation();
         auto result = pending;
         pending.clear();
         return result;
     }
 
     bool forceSave() {
+        if (rememberPen) {
+            std::ofstream(data + "/digitizer") << "1";
+            rememberPen = false;
+        }
         if (guideRead) {
             std::ofstream(data + "/guided") << "1";
             guideRead = false;
@@ -107,6 +112,13 @@ public:
     }
 
     void onTick(int64_t now) {
+        if ((mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase || mode == Mode::Pan) &&
+            ui.hidden && cornerHold && now - downTime >= 650) {
+            cancelPreview();
+            mode = Mode::Button;
+            execute(art::Menu);
+            return;
+        }
         if (mode != Mode::Idle && mode != Mode::Ignore && mode != Mode::IgnorePalm)
             return;
         if (canvas.dirty_flag && now - lastInput >= 2000) {
@@ -137,12 +149,13 @@ public:
         if (key == 25)
             execute(art::Redo);
         if (key == 23)
-            execute(art::Menu);
+            toggleTools();
         if (key == 27)
             execute(ui.panel == Controls::Panel::None ? int(Controls::Leave) : -1);
     }
 
     void onPointerFrame(const std::vector<PointerSample> &frame, int64_t now) {
+        int touches = 0;
         const PointerSample *pen = nullptr, *first = nullptr, *second = nullptr;
         for (auto &p : frame) {
             if (!p.active)
@@ -151,6 +164,7 @@ public:
                 pen = &p;
                 break;
             }
+            ++touches;
             if (!first)
                 first = &p;
             else
@@ -159,11 +173,15 @@ public:
         if (pen) {
             lastInput = now;
             if (!penDown) {
-                if (mode == Mode::Ink || mode == Mode::Shape)
+                if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
                     cancelPreview();
+                else if (mode == Mode::Pinch && !moved)
+                    mode = Mode::Idle;
                 else
                     finish();
                 penDown = true;
+                if (!seenPen && pen->dev == InputDevKind::Digitizer)
+                    rememberPen = true;
                 seenPen = true;
             }
             contact(*pen, true);
@@ -172,37 +190,56 @@ public:
         if (penDown) {
             lastInput = now;
             penDown = false;
-            rejectUntil = now + 500;
+            rejectUntil = now + 180;
             finish();
             if (first)
                 mode = Mode::Ignore;
             return;
         }
         if (!first) {
-            finish();
+            if (mode == Mode::TouchButton) {
+                mode = Mode::Idle;
+                if (now - downTime < 500)
+                    execute(touchAction);
+                return;
+            }
+            if (mode == Mode::Pinch && !moved && now - downTime <= 320) {
+                mode = Mode::Idle;
+                toggleTools();
+            } else
+                finish();
             return;
         }
         if (mode == Mode::Ignore || mode == Mode::Button)
             return;
+        // A palm that landed during writing cannot become a gesture by waiting.
+        if (now < rejectUntil || touches > 2) {
+            if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
+                cancelPreview();
+            else
+                finish();
+            mode = Mode::Ignore;
+            return;
+        }
         if (second) {
-            if (now < rejectUntil)
+            if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
+                cancelPreview();
+            float span = std::hypot(first->x - second->x, first->y - second->y);
+            if (mode != Mode::Pinch && (span < 50 || (mode == Mode::IgnorePalm && now - downTime > 200))) {
+                finish();
+                mode = Mode::Ignore;
                 return;
-            if (mode == Mode::Ink || mode == Mode::Shape)
-                cancelPreview();
-            if (mode == Mode::Erase) {
-                for (auto &s : erased)
-                    canvas.addStroke(std::move(s), false);
-                erased.clear();
-                cancelPreview();
             }
             lastInput = now;
-            navigate({(first->x + second->x) * .5f, (first->y + second->y) * .5f},
-                     std::hypot(first->x - second->x, first->y - second->y), Mode::Pinch);
+            navigate({(first->x + second->x) * .5f, (first->y + second->y) * .5f}, span, Mode::Pinch);
+            return;
+        }
+        if (mode == Mode::TouchButton) {
+            if ((Vec2{first->x, first->y} - origin).lengthSq() > 625)
+                mode = Mode::Ignore;
             return;
         }
         if (mode == Mode::Pinch || mode == Mode::IgnorePalm)
-            return;
-        if (now < rejectUntil && ui.hit({first->x, first->y}) < 0)
             return;
         lastInput = now;
         contact(*first, false);
@@ -215,10 +252,10 @@ public:
     }
 
 private:
-    enum class Mode { Idle, Button, IgnorePalm, Ignore, Ink, Shape, Erase, Pan, Pinch };
+    enum class Mode { Idle, Button, TouchButton, IgnorePalm, Ignore, Ink, Shape, Erase, Pan, Pinch };
     Mode mode = Mode::Idle;
     static constexpr auto guide =
-        "Draw with the pen.  Drag two fingers to move.  Pinch to zoom.  Tap Fit to see all.";
+        "Two fingers: tap for tools, drag to move, pinch to zoom.  Or hold pen at top left.";
     std::string data, current = "notebook_1";
     bool navigationPending = false, guideRead = false, saved = false, penDown = false, seenPen = false;
     int64_t lastInput = 0, rejectUntil = 0, expire = 0;
@@ -226,7 +263,11 @@ private:
     std::vector<Stroke> erased;
     Surface8 background;
     RefreshRequest pending;
-    Vec2 origin, last, anchor;
+    Vec2 origin, last, anchor, gestureStart;
+    int64_t downTime = 0;
+    bool moved = false, cornerHold = false, rememberPen = false;
+    int touchAction = -1;
+    void toggleTools() { execute(ui.hidden ? int(art::Menu) : int(Controls::Hide)); }
     float initialSpan = 1, initialZoom = 1;
     RectI preview;
     std::string path() const { return data + "/" + current + ".inkc"; }
@@ -382,21 +423,30 @@ private:
         if (mode == Mode::Button || mode == Mode::Ignore)
             return;
         if (mode == Mode::Idle) {
+            downTime = lastInput;
             int action = ui.hit(pos);
             if (action >= 0 || ui.panel != Controls::Panel::None || (!ui.hidden && p.y < Controls::height)) {
-                mode = Mode::Button;
-                execute(action);
+                if (!pen) {
+                    origin = pos;
+                    mode = Mode::TouchButton;
+                    touchAction = action;
+                } else {
+                    mode = Mode::Button;
+                    execute(action);
+                }
                 return;
             }
             if (!pen && seenPen && ui.tool != art::Move) {
                 mode = Mode::IgnorePalm;
                 return;
             }
+            origin = last = pos;
+            cornerHold = ui.hidden && pos.x < 100 && pos.y < 100;
             if (ui.tool == art::Move) {
                 navigate(pos, 1, Mode::Pan);
                 return;
             }
-            origin = last = pos;
+
             if (ui.tool == art::Erase || (p.tools & (kToolRubber | kBtnStylus)))
                 mode = Mode::Erase;
             else {
@@ -414,6 +464,8 @@ private:
                 mode = Mode::Ink;
             }
         }
+        if (cornerHold && (pos - origin).lengthSq() > 64)
+            cornerHold = false;
         if (mode == Mode::Pan) {
             navigate(pos, 1, Mode::Pan);
             return;
@@ -422,6 +474,7 @@ private:
             erase(pos);
             return;
         }
+
         if ((pos - last).lengthSq() < 1.5f && (mode == Mode::Shape || !stroke.points.empty()))
             return;
         if (mode == Mode::Shape)
@@ -442,7 +495,7 @@ private:
         auto dirty = surface.drawCapsule(last.x, last.y, previous, pos.x, pos.y, radius, 0)
                          .expanded(2)
                          .clipped(surface.width, surface.height);
-        if (dirty.y0 < Controls::height)
+        if (!ui.hidden && dirty.y0 < Controls::height)
             overlay();
         pending.merge(RefreshKind::Handwrite, dirty);
     }
@@ -477,7 +530,7 @@ private:
                       .expanded(2)
                       .clipped(surface.width, surface.height);
         dirty.include(preview);
-        if (dirty.y0 < Controls::height)
+        if (!ui.hidden && dirty.y0 < Controls::height)
             overlay();
         pending.merge(RefreshKind::Fast, dirty);
     }
@@ -497,15 +550,61 @@ private:
             rebuildFull(RefreshKind::Fast);
     }
 
+    Camera renderedCamera;
+
+    // Reuse the overlapping pixels for fullscreen pans. Render only exposed
+    // strips from the spatial index. Zoom and final settle use exact geometry.
+    void presentNavigation() {
+        auto &cam = canvas.camera;
+        int w = surface.width, h = surface.height;
+        int dx = std::lround((renderedCamera.x - cam.x) * cam.zoom);
+        int dy = std::lround((renderedCamera.y - cam.y) * cam.zoom);
+        if (!ui.hidden || !ui.hint.empty() || renderedCamera.zoom != cam.zoom || std::abs(dx) >= w / 2 ||
+            std::abs(dy) >= h / 2 || canvas.strokeCount() < 100) {
+            rebuildFull(RefreshKind::Fast);
+            renderedCamera = cam;
+            return;
+        }
+        navigationPending = false;
+        if (!dx && !dy)
+            return;
+        auto *pixels = surface.pixels.data();
+        int left = std::max(0, dx), top = std::max(0, dy);
+        for (int i = 0; i < h - std::abs(dy); ++i) {
+            int y = dy > 0 ? h - 1 - i : top + i;
+            auto *dst = pixels + y * w + left;
+            std::memmove(dst, dst - dy * w - dx, w - std::abs(dx));
+        }
+        if (dx)
+            canvas.render(surface, dx > 0 ? RectI{0, 0, dx, h} : RectI{w + dx, 0, w, h});
+        if (dy)
+            canvas.render(surface, dy > 0 ? RectI{0, 0, w, dy} : RectI{0, h + dy, w, h});
+        renderedCamera.x -= dx / cam.zoom;
+        renderedCamera.y -= dy / cam.zoom;
+        pending.merge(RefreshKind::Fast, {0, 0, w, h});
+    }
+
     void navigate(Vec2 center, float distance, Mode type) {
         auto &cam = canvas.camera;
         if (mode != type) {
             mode = type;
+            if (navigationPending)
+                presentNavigation();
+            renderedCamera = cam;
+            gestureStart = center;
+            moved = false;
+            downTime = lastInput;
             initialSpan = std::max(1.f, distance);
             initialZoom = cam.zoom;
             anchor = cam.screenToWorld(center.x, center.y);
             return;
         }
+        float change = std::abs(distance - initialSpan);
+        if (!moved && (center - gestureStart).lengthSq() < 81 && change < 12)
+            return;
+        moved = true;
+        if (change < 10)
+            distance = initialSpan;
         cam.zoom = std::clamp(initialZoom * distance / initialSpan, Camera::kMinZoom, Camera::kMaxZoom);
         cam.x = anchor.x - center.x / cam.zoom;
         cam.y = anchor.y - center.y / cam.zoom;
@@ -515,6 +614,9 @@ private:
     }
 
     void cancelPreview() {
+        for (auto &s : erased)
+            canvas.addStroke(std::move(s), false);
+        erased.clear();
         mode = Mode::Idle;
         stroke = {};
         rebuildFull(RefreshKind::Fast);
@@ -523,7 +625,10 @@ private:
     void finish() {
         Mode done = mode;
         mode = Mode::Idle;
-        if (done == Mode::IgnorePalm || done == Mode::Idle || done == Mode::Button || done == Mode::Ignore)
+        if (done == Mode::TouchButton || done == Mode::IgnorePalm || done == Mode::Idle ||
+            done == Mode::Button || done == Mode::Ignore)
+            return;
+        if ((done == Mode::Pinch || done == Mode::Pan) && !moved)
             return;
         if (done == Mode::Erase) {
             canvas.recordErasure(std::move(erased));
@@ -537,11 +642,18 @@ private:
         }
         if (ui.hint == guide)
             guideRead = true;
-        bool settle = done != Mode::Ink || !ui.hint.empty();
+        // Dismiss onboarding without replaying the whole board after the first stroke.
+        bool dismissHint = done == Mode::Ink && !ui.hint.empty();
+        bool settle = done != Mode::Ink;
         ui.hint.clear();
         expire = 0;
         if (settle)
             rebuildFull();
+        else if (dismissHint) {
+            RectI strip{0, surface.height - 140, surface.width, surface.height};
+            canvas.render(surface, strip);
+            pending.merge(RefreshKind::Partial, strip);
+        }
     }
 };
 } // namespace inkcanvas

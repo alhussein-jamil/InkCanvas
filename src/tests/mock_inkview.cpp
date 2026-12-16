@@ -161,12 +161,13 @@ void InkViewMain(IvHandler handler) {
     }
     assert(palm_ink == 0);
 
-    // 4. Tap Menu, then Exit
+    // Reveal the tools and open the menu.
+    handler(kEvtKeyPress,23,0);
     std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
     g_mt_frame[0].active = true;
     g_mt_frame[0].x = kW - 60;
     g_mt_frame[0].y = 35;
-    g_mt_frame[0].devtype = 1;
+    g_mt_frame[0].devtype = 2;
     g_mt_frame[0].timems = 2500;
     handler(kEvtMtSync, 0, 0);
     assert(g_partial_calls >= 2);

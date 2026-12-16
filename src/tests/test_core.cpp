@@ -163,6 +163,10 @@ static void testBoardWorkflow() {
         return PointerSample{0, true, x, y, 0, 0, 0, InputDevKind::Capacitive};
     };
 
+    assert(app.ui.hidden);
+    app.onPointerFrame({finger(100, 300), finger(300, 300)}, ++t);
+    lift();
+    assert(!app.ui.hidden);
     // Holding or sliding on the control strip never leaks ink into the board.
     pen(440, 60);
     pen(620, 450);
@@ -230,7 +234,11 @@ static void testBoardWorkflow() {
     tap(1340, 60);
     tap(1195, 522);
     assert(app.ui.hidden);
-    tap(50, 55);
+    pen(50, 55);
+    t += 750;
+    app.onTick(t);
+    lift();
+    assert(app.canvas.strokeCount() == 3);
     assert(!app.ui.hidden);
     fs::remove_all(dir);
 
@@ -245,7 +253,74 @@ static void testBoardWorkflow() {
     std::puts("[PASS] Drawing, shapes, eraser history, navigation, autosave, recovery and board switching");
 }
 
+static void testFullscreen() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_fullscreen_test";
+    fs::remove_all(dir);
+    InkCanvasApp app;
+    app.init(1404, 1872, dir);
+    auto finger = [](float x, float y) {
+        return PointerSample{0, true, x, y, 0, 0, 0, InputDevKind::Capacitive};
+    };
+    auto pen = finger(1, 1);
+    pen.dev = InputDevKind::Digitizer;
+    auto palm = finger(950, 1200);
+    app.onPointerFrame({palm, pen}, 10);
+    app.onPointerFrame({palm}, 20);
+    app.onPointerFrame({palm, finger(700, 1100)}, 1000);
+    app.onPointerFrame({palm, finger(400, 1100)}, 1100);
+    app.onPointerFrame({}, 1120);
+    assert(app.ui.hidden && app.canvas.camera.zoom == 1 && app.canvas.strokeCount() == 1);
+    assert(app.surface.pixels[1405] == 0);
+    app.consumeRefresh();
+    pen.x = 1403;
+    pen.y = 1871;
+    app.onPointerFrame({pen}, 1300);
+    app.onPointerFrame({}, 1310);
+    auto dirty = app.consumeRefresh();
+    assert(dirty.kind == RefreshKind::Handwrite && dirty.rect.width() < 12 && app.surface.pixels.back() == 0);
+    app.onPointerFrame({palm}, 1600);
+    app.onPointerFrame({palm, finger(750, 1000)}, 2100);
+    app.onPointerFrame({}, 2150);
+    assert(app.ui.hidden && app.canvas.strokeCount() == 2);
+    for (int i = 0; i < 5000; i++) {
+        float x = (i % 80) * 20 - 90, y = (i / 80) * 32 - 50;
+        Stroke s;
+        s.points = {{x, y}, {x + 12, y + 6}, {x + 23, y - 5}};
+        app.canvas.addStroke(std::move(s), false);
+    }
+    app.rebuildFull();
+    app.consumeRefresh();
+    Surface8 reference;
+    reference.resize(1404, 1872);
+    int t = 3000;
+    auto pan = [&](int x, int y) {
+        app.onPointerFrame({finger(400 + x, 500 + y), finger(700 + x, 500 + y)}, ++t);
+        return app.consumeRefresh();
+    };
+    pan(0, 0);
+    assert(pan(1, 1).kind == RefreshKind::None);
+    using namespace std::chrono;
+    long long fast = 0, full = 0;
+    for (auto offset : {Vec2{60, 0}, Vec2{54, 60}, Vec2{-12, 22}, Vec2{24, -32}, Vec2{0, 0}}) {
+        auto start = steady_clock::now();
+        auto req = pan(offset.x, offset.y);
+        assert(req.kind == RefreshKind::Fast);
+        auto mid = steady_clock::now();
+        app.canvas.render(reference, {0, 0, 1404, 1872});
+        auto end = steady_clock::now();
+        assert(app.surface.pixels == reference.pixels);
+        fast += duration_cast<microseconds>(mid - start).count();
+        full += duration_cast<microseconds>(end - mid).count();
+    }
+    std::printf("[PASS] Fullscreen edges, lingering palms, 5 dense pans %lld us vs %lld us full redraw\n",
+                fast, full);
+    app.onPointerFrame({}, ++t);
+    fs::remove_all(dir);
+}
+
 int main() {
+    testFullscreen();
     testBoardWorkflow();
     testSpatialIndexAndPerf();
     testWristGuard();
