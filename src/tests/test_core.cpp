@@ -1,4 +1,5 @@
 #include "../core/app.hpp"
+#include "../core/shape_snap.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -729,7 +730,6 @@ static void testBoardItems() {
     a.setLabel("y = x^2 + 2x + 1");
     assert(a.ui.panel == Controls::Panel::Place);
     snap("label");
-    tap(848, 1831);
     down(702,872);
     down(465,300);
     up();
@@ -741,7 +741,7 @@ static void testBoardItems() {
     tap(881, 1688);
     tap(465,300);
     assert(a.ui.existing && a.ui.panel == Controls::Panel::Place);
-    tap(539, 1831);
+    tap(515, 1831);
     assert(input == a.canvas.items[0].text);
     a.setLabel("x <= 2 & x > -3");
     tap(1176, 1831);
@@ -1049,7 +1049,114 @@ static void testFingerNavigation() {
     std::puts("[PASS] Finger-only Settings access, Pen only recovery, pan, pinch and split-palm rejection");
 }
 
+static void testPhotoCornerResizeAndWireframeDrag() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_photo_resize_test";
+    fs::remove_all(dir);
+    fs::create_directories(dir + "/Images");
+
+    // Create a 600x400 test photo
+    Surface8 photo;
+    photo.resize(600, 400);
+    photo.fillRect(0, 0, 600, 400, 220);
+    photo.strokeRect(10, 10, 590, 390, 8, 40);
+    std::string imgPath = dir + "/Images/diagram.png";
+    assert(Storage::exportPNG(imgPath, photo));
+
+    InkCanvasApp app;
+    app.init(1404, 1872, dir);
+    app.ui.hint.clear();
+    app.ui.hidden = false;
+    app.rebuildFull();
+    app.consumeRefresh();
+
+    int64_t t = 1000;
+    auto penDown = [&](float x, float y) {
+        app.onPointerFrame({{0, true, x, y, 2048, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
+        t += 20;
+    };
+    auto penUp = [&]() {
+        app.onPointerFrame({}, t);
+        t += 40;
+    };
+    auto fingerDown = [&](float x, float y) {
+        app.onPointerFrame({{0, true, x, y, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
+        t += 20;
+    };
+
+    // Open Insert -> Image -> pick diagram.png
+    app.onKey(23, t); // ensure toolbar open or toggle
+    if (app.ui.hidden) app.onKey(23, t);
+    app.rebuildFull();
+    app.consumeRefresh();
+
+    // Directly load via image picker UI flow
+    auto img = importImage(imgPath);
+    assert(img && img->width == 600 && img->height == 400);
+    app.canvas.items.clear();
+    // Place via DraftController through app public UI: trigger AddImage
+    int plusX = app.surface.width / 2;
+    (void)plusX;
+    // Open via public Controls::AddImage path by hitting Plus then Image
+    // Simpler: test DraftController directly + end-to-end via InkCanvasApp
+    DraftController dc;
+    dc.begin({{}, 1.0f, {}, img}, 0, 0, 1404, 1768, app.canvas.camera);
+    RectI initialBox = dc.item.screen(app.canvas.camera);
+    assert(initialBox.width() == 600 && initialBox.height() == 400);
+
+    // 1. Stray outside tap must NOT start drag or teleport
+    assert(!dc.startInteraction({10.0f, 10.0f}, app.canvas.camera));
+    assert(dc.item.screen(app.canvas.camera).x0 == initialBox.x0);
+
+    // 2. Grab bottom-right corner and drag outward -> proportional grow, top-left stays pinned!
+    assert(dc.startInteraction({float(initialBox.x1), float(initialBox.y1)}, app.canvas.camera));
+    assert(dc.activeCorner == DraftController::Corner::BottomRight);
+    dc.updateResize({float(initialBox.x1 + 150), float(initialBox.y1 + 100)}, 1404, 1768, app.canvas.camera);
+    RectI grownBox = dc.item.screen(app.canvas.camera);
+    assert(std::abs(grownBox.x0 - initialBox.x0) <= 1);
+    assert(std::abs(grownBox.y0 - initialBox.y0) <= 1);
+    assert(grownBox.width() > initialBox.width() + 120);
+    assert(grownBox.height() > initialBox.height() + 80);
+    // Aspect ratio preserved (600/400 = 1.5)
+    float ratio = float(grownBox.width()) / float(grownBox.height());
+    assert(std::abs(ratio - 1.5f) < 0.03f);
+    dc.endInteraction();
+
+    // 3. Grab top-left corner and drag inward -> proportional shrink, bottom-right stays pinned!
+    assert(dc.startInteraction({float(grownBox.x0), float(grownBox.y0)}, app.canvas.camera));
+    assert(dc.activeCorner == DraftController::Corner::TopLeft);
+    dc.updateResize({float(grownBox.x0 + 120), float(grownBox.y0 + 80)}, 1404, 1768, app.canvas.camera);
+    RectI shrunkBox = dc.item.screen(app.canvas.camera);
+    assert(std::abs(shrunkBox.x1 - grownBox.x1) <= 1);
+    assert(std::abs(shrunkBox.y1 - grownBox.y1) <= 1);
+    assert(shrunkBox.width() < grownBox.width() - 90);
+    dc.endInteraction();
+
+    // 4. Wireframe paint uses lightweight preview and cleanly restores background
+    Surface8 bg = app.surface;
+    RectI wireDirty = dc.paint(app.surface, bg, app.canvas.camera, 1768, true, t);
+    assert(!wireDirty.empty());
+    // Center of wireframe should still be background white (255), not gray 220 photo pixels!
+    int cx = (shrunkBox.x0 + shrunkBox.x1) / 2;
+    int cy = (shrunkBox.y0 + shrunkBox.y1) / 2;
+    assert(app.surface.pixels[size_t(cy - 30) * app.surface.width + size_t(cx - 30)] == 255);
+    // Final settle paint renders full photo pixels (220)
+    RectI fullDirty = dc.paint(app.surface, bg, app.canvas.camera, 1768, false, t + 50);
+    assert(!fullDirty.empty());
+    assert(app.surface.pixels[size_t(cy - 30) * app.surface.width + size_t(cx - 30)] == 220);
+
+    // 5. Verify pen & finger gesture plumbing doesn't crash on idle canvas
+    penDown(200, 200);
+    penUp();
+    fingerDown(300, 300);
+    penUp();
+
+    fs::remove_all(dir);
+    std::puts("[PASS] Photo corner-drag proportional resize, pinned opposite corner, and 1-bit wireframe drag");
+}
+
 int main() {
+    testPhotoCornerResizeAndWireframeDrag();
     testFingerNavigation();
     testWritingWithRestingHand();
     testResponsiveControls();

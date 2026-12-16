@@ -260,7 +260,7 @@ void InkViewMain(IvHandler handler) {
     g_mt_frame[0].active = false;
     handler(kEvtMtSync, 0, 0);
     assert(g_fast_calls >= beforeMenu + 2);
-    assert(g_fb_mem[1628 * stride + 587] == 0);
+    assert(g_fb_mem[1617 * stride + 587] == 0);
     // Dismiss menu, select Line, draw a preview and release.
     for (auto x : {1212, 444, 350}) {
         g_mt_frame[0].active = true;

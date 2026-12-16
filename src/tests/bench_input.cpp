@@ -58,5 +58,30 @@ int main() {
                tool == art::Move ? "pan" : tool == art::Line ? "line" : "circle",
                us(start,rendered),us(rendered,lift),us(lift,done),us(done,saved),updates,area);
     }
+    // Benchmark photo drag + corner-resize wireframe vs final settle
+    {
+        Surface8 surf, bg;
+        surf.resize(1404, 1872);
+        bg = surf;
+        auto photo = std::make_shared<Surface8>();
+        photo->resize(1200, 900);
+        photo->fillRect(0, 0, 1200, 900, 210);
+        Camera cam;
+        DraftController dc;
+        dc.begin({{}, 1.0f, {}, photo}, 0, 0, 1404, 1768, cam);
+        auto b0 = dc.item.screen(cam);
+        dc.startInteraction({float(b0.x0 + 100), float(b0.y0 + 100)}, cam);
+        auto t0 = Clock::now();
+        for (int i = 0; i < 60; ++i) {
+            dc.updateMove({float(b0.x0 + 100 + i * 3), float(b0.y0 + 100 + i * 2)}, 1404, 1768, cam);
+            dc.paint(surf, bg, cam, 1768, true, 1000 + i * 25);
+        }
+        auto t1 = Clock::now();
+        dc.endInteraction();
+        dc.paint(surf, bg, cam, 1768, false, 3000);
+        auto t2 = Clock::now();
+        auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+        printf("%-7s wire60 %.0f settle %.0f us\n", "photo", us(t0, t1), us(t1, t2));
+    }
     std::filesystem::remove_all(dir);
 }
