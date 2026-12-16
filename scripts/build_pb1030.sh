@@ -16,7 +16,7 @@ make check-icons
 python3 src/tests/test_launcher.py
 
 BIN="${ROOT}/build/InkCanvas.bin"
-echo "=== 5. Verifying ELF ABI, Stack NX, and GLIBC Compatibility ==="
+echo "=== 5. Reporting ELF ABI, stack flags, and GLIBC requirements ==="
 file "${BIN}"
 readelf -h -A "${BIN}" | grep -E "Class:|Machine:|Flags:|Tag_CPU_arch:|Tag_ABI_VFP_args:"
 readelf -l "${BIN}" | grep GNU_STACK
@@ -24,4 +24,4 @@ readelf -d "${BIN}" | grep NEEDED
 MAX_GLIBC=$(readelf -V "${BIN}" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -n 1)
 echo "MAX_GLIBC=${MAX_GLIBC}"
 sh -n "${ROOT}/build/InkCanvas.app"
-echo "=== ALL BUILD, TEST, QEMU-ARM, AND ABI CHECKS PASSED ==="
+echo "=== BUILD AND TESTS PASSED; ABI DETAILS REPORTED ABOVE ==="

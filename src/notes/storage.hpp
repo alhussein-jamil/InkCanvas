@@ -796,6 +796,13 @@ public:
         done_cv_.wait(lk, [&] { return !has_pending_ && !in_flight_; });
     }
 
+    bool takeFailure() {
+        std::lock_guard<std::mutex> lk(mu_);
+        bool failed = failed_;
+        failed_ = false;
+        return failed;
+    }
+
 private:
     struct Job {
         std::string inkcPath;
@@ -816,14 +823,13 @@ private:
                 has_pending_ = false;
                 in_flight_ = true;
             }
-            if (!job.inkcPath.empty()) {
-                Storage::saveNotebook(job.inkcPath, job.snapshot);
-            }
-            if (!job.thumbPath.empty()) {
-                Storage::saveFittedThumbnail(job.thumbPath, job.snapshot);
-            }
+            bool failed = !job.inkcPath.empty() && !Storage::saveNotebook(job.inkcPath, job.snapshot);
+            if (failed) std::fprintf(stderr, "InkCanvas: background note save failed: %s\n", job.inkcPath.c_str());
+            if (!job.thumbPath.empty() && !Storage::saveFittedThumbnail(job.thumbPath, job.snapshot))
+                std::fprintf(stderr, "InkCanvas: thumbnail save failed: %s\n", job.thumbPath.c_str());
             {
                 std::lock_guard<std::mutex> lk(mu_);
+                failed_ = failed_ || failed;
                 in_flight_ = false;
             }
             done_cv_.notify_all();
@@ -837,6 +843,7 @@ private:
     Job pending_;
     bool has_pending_ = false;
     bool in_flight_ = false;
+    bool failed_ = false;
     bool stop_ = false;
 };
 

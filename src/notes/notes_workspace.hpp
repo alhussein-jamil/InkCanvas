@@ -165,6 +165,7 @@ public:
 
     bool forceSave() {
         saver.flush();
+        if (saver.takeFailure()) canvas.dirty_flag = true;
         if (rememberPen) {
             Storage::writeTextAtomic(data + "/digitizer", "1");
             rememberPen = false;
@@ -174,6 +175,7 @@ public:
                 ui.panel = Controls::Panel::None;
                 ui.hidden = false;
                 ui.hint = "Save failed. Check free space and try again.";
+                expire = 0;
                 rebuildFull();
                 return false;
             }
@@ -227,6 +229,15 @@ public:
 
         if (mode != Mode::Idle && mode != Mode::Ignore)
             return;
+        if (saver.takeFailure()) {
+            canvas.dirty_flag = true;
+            lastInput = now;
+            ui.panel = Controls::Panel::None;
+            ui.hidden = false;
+            ui.hint = "Save failed. Check free space and try again.";
+            expire = 0;
+            rebuildFull();
+        }
         if (canvas.dirty_flag && now - lastInput >= 2000) {
             lastInput = now;
             if (rememberPen) {

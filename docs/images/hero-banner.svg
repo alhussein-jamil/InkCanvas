@@ -31,6 +31,6 @@
     <text x="664" y="177" text-anchor="middle" fill="#141414">Palm Rejection</text>
 
     <rect x="756" y="156" width="156" height="32" rx="16" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <text x="834" y="177" text-anchor="middle" fill="#141414">Zero Dependencies</text>
+    <text x="834" y="177" text-anchor="middle" fill="#141414">Offline Notes</text>
   </g>
 </svg>

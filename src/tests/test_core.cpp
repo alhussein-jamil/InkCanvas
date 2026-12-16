@@ -11,6 +11,19 @@
 
 using namespace inkcanvas;
 
+struct TestDirectory {
+    char path[32] = "/tmp/inkcanvas-test-XXXXXX";
+
+    TestDirectory() {
+        if (!mkdtemp(path)) {
+            std::perror("mkdtemp");
+            std::abort();
+        }
+    }
+
+    ~TestDirectory() { std::filesystem::remove_all(path); }
+};
+
 static void testSpatialIndexAndPerf() {
     Canvas c;
     auto t0 = std::chrono::steady_clock::now();
@@ -150,9 +163,8 @@ static void testLassoToolbar() {
 }
 
 static void testAllFiveBrushesAndSixShapes() {
-    namespace fs = std::filesystem;
-    std::string dir = "/tmp/inkcanvas_v2_brushes_shapes";
-    fs::remove_all(dir);
+    TestDirectory temp;
+    std::string dir = temp.path;
 
     InkCanvasApp app;
     app.init(1404, 1872, dir);
@@ -217,14 +229,12 @@ static void testAllFiveBrushesAndSixShapes() {
         snap("v2-settings");
     }
 
-    fs::remove_all(dir);
     std::puts("[PASS] Auto-hiding corner badge, all 5 brushes (incl. Pencil/Marker/Highlighter), and all 6 shapes");
 }
 
 static void testUnifiedGesturesAndPalmRejection() {
-    namespace fs = std::filesystem;
-    std::string dir = "/tmp/inkcanvas_v2_gestures";
-    fs::remove_all(dir);
+    TestDirectory temp;
+    std::string dir = temp.path;
 
     InkCanvasApp app;
     app.init(1404, 1872, dir);
@@ -316,14 +326,13 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.onPointerFrame({}, t);
     assert(!app.ui.hidden);
 
-    fs::remove_all(dir);
     std::puts("[PASS] Unified gestures (2-finger tap Undo, 3-finger tap Redo, pinch, 1-finger pan, palm rejection, corner badge)");
 }
 
 static void testPhotoCornerResizeStickyAndPersistence() {
     namespace fs = std::filesystem;
-    std::string dir = "/tmp/inkcanvas_v2_objects";
-    fs::remove_all(dir);
+    TestDirectory temp;
+    std::string dir = temp.path;
     fs::create_directories(dir + "/Images");
 
     // Text label bitmap
@@ -362,14 +371,12 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     assert(Storage::exportSVG(dir + "/out.svg", loaded));
     assert(Storage::exportPNG(dir + "/out.png", app.surface));
 
-    fs::remove_all(dir);
     std::puts("[PASS] Sticky notes, 4-corner photo resize, wireframe drag, and atomic persistence/export");
 }
 
 static void testAppShellAndStylusClassifier() {
-    namespace fs = std::filesystem;
-    std::string dir = "/tmp/inkcanvas_test_shell";
-    fs::remove_all(dir);
+    TestDirectory temp;
+    std::string dir = temp.path;
 
     AppShell shell;
     bool exitCalled = false;
@@ -412,14 +419,12 @@ static void testAppShellAndStylusClassifier() {
     (void)lastPromptId;
     (void)lastPromptTitle;
 
-    fs::remove_all(dir);
     std::puts("[PASS] AppShell, WorkspaceView, PlatformHost & StylusClassifier checks");
 }
 
 static void testNotesFlowAndCleanList() {
-    namespace fs = std::filesystem;
-    std::string dir = "/tmp/inkcanvas_test_v2_notes";
-    fs::remove_all(dir);
+    TestDirectory temp;
+    std::string dir = temp.path;
     InkCanvasApp app;
     PlatformHost host;
     int titlePrompts = 0;
@@ -522,14 +527,13 @@ static void testNotesFlowAndCleanList() {
     assert(app.ui.hidden);
     assert(app.canvas.strokeCount() == beforeStrokes + 1);
 
-    fs::remove_all(dir);
     std::puts("[PASS] Instant new note, inline Rename, safe 2-tap Delete, hold tooltips & instant draw-from-menu");
 }
 
 static void testRobustnessAndStress() {
     namespace fs = std::filesystem;
-    std::string dir = "/tmp/inkcanvas_test_robust";
-    fs::remove_all(dir);
+    TestDirectory temp;
+    std::string dir = temp.path;
     fs::create_directories(dir);
 
     // 1. Text label save/load round-trip preserves label bitmap
@@ -665,8 +669,35 @@ static void testRobustnessAndStress() {
         assert(a.canvas.camera.x > origX + 400.0f);
     }
 
-    fs::remove_all(dir);
     std::puts("[PASS] Sticky round-trip, corrupt/NaN rejection, 3000-stroke erase, Hold-to-Snap, Lasso, PDF & AsyncSaver");
+}
+
+static void testFailedAsyncSaveRetry() {
+    TestDirectory temp;
+    std::string dir = std::string(temp.path) + "/blocked";
+    std::ofstream(dir).put('x');
+    InkCanvasApp app;
+    app.init(1404, 1872, dir);
+    Stroke stroke;
+    stroke.points = {{100, 100}, {200, 200}};
+    app.canvas.addStroke(std::move(stroke));
+    app.onTick(3000);
+    for (int i = 0; i < 1000 && app.ui.hint.find("Save failed") == std::string::npos; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        app.onTick(3001);
+    }
+    assert(app.ui.hint.find("Save failed") != std::string::npos);
+    assert(app.canvas.dirty_flag);
+    assert(!app.forceSave());
+    assert(app.canvas.dirty_flag);
+    assert(app.ui.hint.find("Save failed") != std::string::npos);
+    assert(std::filesystem::remove(dir));
+    assert(std::filesystem::create_directory(dir));
+    assert(app.forceSave());
+    Canvas loaded;
+    assert(Storage::loadNotebook(dir + "/notebook_1.inkc", loaded));
+    assert(loaded.strokeCount() == 1);
+    std::puts("[PASS] Failed background save remains dirty and can be retried");
 }
 
 int main() {
@@ -679,6 +710,7 @@ int main() {
     testAppShellAndStylusClassifier();
     testNotesFlowAndCleanList();
     testRobustnessAndStress();
+    testFailedAsyncSaveRetry();
     std::puts("ALL V2 INKCANVAS TESTS PASSED!");
     return 0;
 }
