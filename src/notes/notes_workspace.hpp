@@ -755,7 +755,7 @@ private:
         expire = 0;
 
         // Lasso selection toolbar actions
-        if (ui.panel == Controls::Panel::Lasso) {
+        if (old == Panel::Lasso) {
             if (action == Controls::LassoDup) {
                 canvas.duplicateSelection({36.0f / canvas.camera.zoom, 36.0f / canvas.camera.zoom});
                 ui.panel = Controls::Panel::Lasso;

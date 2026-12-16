@@ -36,6 +36,74 @@ static void testSpatialIndexAndPerf() {
     assert(render_ms < 200);
 }
 
+static void testLassoToolbar() {
+    char dir[] = "/tmp/inkcanvas_lasso_test_XXXXXX";
+    char* created = mkdtemp(dir);
+    assert(created);
+    {
+        InkCanvasApp app;
+        app.init(1404, 1872, dir);
+        Stroke selected;
+        selected.points = {{200, 400, 2000, 0}, {400, 400, 2000, 0}};
+        uint32_t selectedId = app.canvas.addStroke(std::move(selected));
+        Stroke outside;
+        outside.points = {{800, 700, 2000, 0}, {900, 700, 2000, 0}};
+        uint32_t outsideId = app.canvas.addStroke(std::move(outside));
+
+        auto select = [&](int64_t t) {
+            app.ui.hidden = false;
+            app.ui.panel = Controls::Panel::Pick;
+            app.rebuildFull();
+            for (Vec2 p : {Vec2{150, 320}, Vec2{450, 320}, Vec2{450, 480},
+                           Vec2{150, 480}, Vec2{150, 320}}) {
+                app.onPointerFrame({{0, true, p.x, p.y, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
+                t += 20;
+            }
+            app.onPointerFrame({}, t);
+            assert(app.ui.panel == Controls::Panel::Lasso);
+            assert(app.canvas.hasSelection());
+        };
+        auto tap = [&](int action, int64_t t) {
+            auto it = std::find_if(app.ui.buttons.begin(), app.ui.buttons.end(),
+                                   [&](const auto& button) { return button.action == action; });
+            assert(it != app.ui.buttons.end());
+            float x = float(it->rect.x0 + it->rect.x1) / 2;
+            float y = float(it->rect.y0 + it->rect.y1) / 2;
+            app.onPointerFrame({{0, true, x, y, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
+            app.onPointerFrame({}, t + 20);
+        };
+
+        select(1000);
+        tap(Controls::LassoDup, 1200);
+        assert(app.canvas.strokeCount() == 3 && app.canvas.hasSelection());
+        assert(app.ui.panel == Controls::Panel::Lasso);
+        tap(Controls::LassoDelete, 1300);
+        assert(app.canvas.strokeCount() == 2 && !app.canvas.hasSelection());
+        assert(app.canvas.findStroke(selectedId) && app.canvas.findStroke(outsideId));
+        assert(app.canvas.undo() && app.canvas.strokeCount() == 3);
+        assert(app.canvas.redo() && app.canvas.strokeCount() == 2);
+
+        select(1600);
+        tap(Controls::LassoDelete, 1800);
+        assert(app.canvas.strokeCount() == 1 && !app.canvas.findStroke(selectedId));
+        assert(app.canvas.findStroke(outsideId));
+        assert(app.forceSave());
+        Canvas saved;
+        assert(Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
+        assert(!saved.findStroke(selectedId) && saved.findStroke(outsideId));
+        assert(app.canvas.undo() && app.canvas.findStroke(selectedId));
+        assert(app.canvas.redo() && !app.canvas.findStroke(selectedId));
+        assert(app.canvas.undo() && app.canvas.findStroke(selectedId));
+
+        select(2000);
+        tap(Controls::LassoDone, 2200);
+        assert(!app.canvas.hasSelection() && app.ui.panel == Controls::Panel::None);
+        assert(app.canvas.strokeCount() == 2);
+    }
+    std::filesystem::remove_all(dir);
+    std::puts("[PASS] Lasso toolbar duplicate, delete, done and undo/redo");
+}
+
 static void testAllFiveBrushesAndSixShapes() {
     namespace fs = std::filesystem;
     std::string dir = "/tmp/inkcanvas_v2_brushes_shapes";
@@ -558,6 +626,7 @@ static void testRobustnessAndStress() {
 
 int main() {
     testSpatialIndexAndPerf();
+    testLassoToolbar();
     testAllFiveBrushesAndSixShapes();
     testUnifiedGesturesAndPalmRejection();
     testPhotoCornerResizeStickyAndPersistence();
