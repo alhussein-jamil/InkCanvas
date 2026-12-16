@@ -2,6 +2,7 @@
 
 #include "canvas.hpp"
 
+#include <array>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -34,7 +35,7 @@ public:
         };
 
         writePod(kMagic);
-        writePod(kVersion);
+        writePod(canvas.items.empty() ? kVersion : 2u);
         writePod(canvas.camera.x);
         writePod(canvas.camera.y);
         writePod(canvas.camera.zoom);
@@ -72,10 +73,28 @@ public:
             }
         }
 
+        // Preserve the original format for ink-only notes. Embedded pixels
+        // keep imported references portable when their source is removed.
+        if (!canvas.items.empty()) {
+            writePod(uint32_t(canvas.items.size()));
+            for (const auto& item : canvas.items) {
+                writePod(item.origin.x);
+                writePod(item.origin.y);
+                writePod(item.scale);
+                writePod(uint32_t(item.text.size()));
+                if (!item.text.empty()) out.write(item.text.data(), item.text.size());
+                else {
+                    writePod(uint32_t(item.bitmap->width));
+                    writePod(uint32_t(item.bitmap->height));
+                    out.write(reinterpret_cast<const char*>(item.bitmap->pixels.data()), item.bitmap->pixels.size());
+                }
+            }
+        }
         out.flush();
         if (!out.good()) return false;
         out.close();
 
+        if (!out) return false;
         fs::rename(tmp_path, path, ec);
         return !ec;
     }
@@ -91,7 +110,7 @@ public:
 
         uint32_t magic = 0, version = 0;
         if (!readPod(magic) || magic != kMagic) return false;
-        if (!readPod(version) || version != kVersion) return false;
+        if (!readPod(version) || (version != kVersion && version != 2)) return false;
 
         canvas.resetEmpty();
         if (!readPod(canvas.camera.x) || !readPod(canvas.camera.y) || !readPod(canvas.camera.zoom)) {
@@ -134,6 +153,36 @@ public:
             }
             canvas.addStroke(std::move(s), false);
         }
+        if (version == 2) {
+            uint32_t count;
+            if (!readPod(count) || count > Canvas::maxItems) return false;
+            size_t pixels = 0;
+            for (uint32_t i = 0; i < count; ++i) {
+                BoardItem item;
+                uint32_t bytes;
+                if (!readPod(item.origin.x) || !readPod(item.origin.y) || !readPod(item.scale) ||
+                    !readPod(bytes) || bytes > 512 || !(std::abs(item.origin.x) < 1e8f) ||
+                    !(std::abs(item.origin.y) < 1e8f) || !(item.scale > 0 && item.scale <= 512)) return false;
+                if (bytes) {
+                    item.text.resize(bytes);
+                    if (!in.read(item.text.data(), bytes)) return false;
+                    item.bitmap = labelBitmap(item.text);
+                    if (!item.bitmap) return false;
+                    pixels += item.bitmap->pixels.size();
+                } else {
+                    uint32_t w, h;
+                    if (!readPod(w) || !readPod(h) || !w || !h || w > 1792 || h > 1792) return false;
+                    pixels += w*h;
+                    if (pixels > Canvas::maxPixels) return false;
+                    auto image = std::make_shared<Surface8>();
+                    image->resize(w, h);
+                    if (!in.read(reinterpret_cast<char*>(image->pixels.data()), w*h)) return false;
+                    item.bitmap = image;
+                }
+                if (pixels > Canvas::maxPixels) return false;
+                canvas.items.push_back(std::move(item));
+            }
+        }
         canvas.dirty_flag = false;
         return true;
     }
@@ -156,6 +205,43 @@ public:
             << "\" width=\"" << bb.width() << "\" height=\"" << bb.height() << "\">\n";
         out << "<rect x=\"" << bb.x0 << "\" y=\"" << bb.y0 << "\" width=\""
             << bb.width() << "\" height=\"" << bb.height() << "\" fill=\"#ffffff\"/>\n";
+
+        for (const auto& item : canvas.items) {
+            auto b = item.bounds();
+            if (!item.text.empty()) {
+                out << "<text xml:space=\"preserve\" x=\"" << b.x0 << "\" y=\"" << b.y0 + 26*item.scale
+                    << "\" font-family=\"sans-serif\" font-weight=\"bold\" font-size=\"" << 28*item.scale
+                    << "\" textLength=\"" << b.width() << "\" lengthAdjust=\"spacingAndGlyphs\">";
+                for (char c : item.text) {
+                    if (c == '&') out << "&amp;";
+                    else if (c == '<') out << "&lt;";
+                    else if (c == '>') out << "&gt;";
+                    else out << c;
+                }
+                out << "</text>\n";
+                continue;
+            }
+            std::ostringstream png;
+            if (!writePNG(png, *item.bitmap)) return false;
+            out << "<image x=\"" << b.x0 << "\" y=\"" << b.y0 << "\" width=\"" << b.width()
+                << "\" height=\"" << b.height() << "\" href=\"data:image/png;base64,";
+            static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            uint32_t bits = 0;
+            int n = 0;
+            for (unsigned char c : png.view()) {
+                bits = (bits << 8) | c;
+                n += 8;
+                while (n >= 6) {
+                    n -= 6;
+                    out.put(alphabet[(bits >> n) & 63]);
+                }
+            }
+            if (n) {
+                out.put(alphabet[(bits << (6-n)) & 63]);
+                out << (n == 2 ? "==" : "=");
+            }
+            out << "\"/>\n";
+        }
 
         auto emitPass = [&](bool highlighters) {
             for (uint32_t id : canvas.strokeOrder()) {
@@ -191,6 +277,10 @@ public:
         std::ofstream out(path, std::ios::binary | std::ios::trunc);
         if (!out) return false;
 
+        return writePNG(out, surf);
+    }
+
+    static bool writePNG(std::ostream& out, const Surface8& surf) {
         static const uint8_t kSig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
         out.write(reinterpret_cast<const char*>(kSig), 8);
 
@@ -201,16 +291,16 @@ public:
             buf.push_back(static_cast<uint8_t>(v & 0xFF));
         };
 
-        auto crc32 = [](const uint8_t* data, size_t len) -> uint32_t {
-            uint32_t c = 0xFFFFFFFFu;
-            for (size_t i = 0; i < len; ++i) {
-                c ^= data[i];
-                for (int k = 0; k < 8; ++k) {
-                    c = (c >> 1) ^ (0xEDB88320u & (-(c & 1u)));
-                }
+        static constexpr auto table = [] {
+            std::array<uint32_t,256> entries{};
+            for (uint32_t i=0; i<entries.size(); ++i) {
+                uint32_t v = i;
+                for (int k=0; k<8; ++k)
+                    v = (v >> 1) ^ (0xEDB88320u & (-(v & 1u)));
+                entries[i] = v;
             }
-            return ~c;
-        };
+            return entries;
+        }();
 
         auto writeChunk = [&](const char type[4], const std::vector<uint8_t>& data) {
             std::vector<uint8_t> hdr;
@@ -220,10 +310,11 @@ public:
             if (!data.empty()) {
                 out.write(reinterpret_cast<const char*>(data.data()), static_cast<std::streamsize>(data.size()));
             }
-            std::vector<uint8_t> crc_buf(4 + data.size());
-            std::memcpy(crc_buf.data(), type, 4);
-            if (!data.empty()) std::memcpy(crc_buf.data() + 4, data.data(), data.size());
-            uint32_t crc = crc32(crc_buf.data(), crc_buf.size());
+            uint32_t crc = 0xffffffffu;
+            auto update = [&](uint8_t b) { crc = (crc >> 8) ^ table[(crc ^ b) & 255]; };
+            for (int i = 0; i < 4; ++i) update(type[i]);
+            for (auto b : data) update(b);
+            crc = ~crc;
             std::vector<uint8_t> cbytes;
             writeBE32(cbytes, crc);
             out.write(reinterpret_cast<const char*>(cbytes.data()), 4);
@@ -248,14 +339,20 @@ public:
 
         // Zlib wrapper with uncompressed DEFLATE blocks (65535-byte max per block)
         std::vector<uint8_t> idat;
-        idat.reserve(raw.size() + 64);
+        idat.reserve(raw.size() + 6 + 5*((raw.size()+65534)/65535));
         idat.push_back(0x78); // CMF
         idat.push_back(0x01); // FLG (no dict, fastest)
 
         uint32_t adler_a = 1, adler_b = 0;
-        for (uint8_t b : raw) {
-            adler_a = (adler_a + b) % 65521u;
-            adler_b = (adler_b + adler_a) % 65521u;
+        // Reduce in blocks small enough to prevent 32-bit overflow.
+        for (size_t i = 0; i < raw.size();) {
+            size_t end = std::min(raw.size(), i + 5552);
+            while (i < end) {
+                adler_a += raw[i++];
+                adler_b += adler_a;
+            }
+            adler_a %= 65521u;
+            adler_b %= 65521u;
         }
 
         size_t offset = 0;

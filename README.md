@@ -1,6 +1,8 @@
 # InkCanvas for PocketBook InkPad One (PB1030)
 
-InkCanvas opens the last note fullscreen. **Tap the middle of the bottom edge** to reveal the toolbar, then tap the notebook icon at the far right. Tap the down arrow to return to edge-to-edge writing. A two-finger tap also toggles the toolbar. You can also hold the pen in the lower-left corner for 650 ms.
+InkCanvas opens the last note fullscreen. **Tap the middle of the bottom edge with one finger or the pen** to reveal the toolbar, then tap the notebook icon at the far right. Tap the down arrow to return to edge-to-edge writing. In Finger ink mode a two-finger tap also toggles the toolbar. You can also hold the pen in the lower-left corner for 650 ms.
+
+The toolbar scales with the screen and orientation. On a 1404 × 1872 InkPad One it occupies 83 pixels in portrait or 77 pixels in landscape. The visible icons are smaller than their tap targets. Short note and image lists shrink to fit their contents. Scaling leaves the board, imported content and pen width unchanged.
 
 ## Notes and paper
 
@@ -11,18 +13,39 @@ InkCanvas opens the last note fullscreen. **Tap the middle of the bottom edge** 
 - The app saves locally after two idle seconds, on note switches, and on hide or exit. Back up the entire `/mnt/ext1/InkCanvas/` directory. The original version 1 `.inkc` files retain stable filenames. Matching `.title` files store names separately.
 - **Gear → Export** saves the whole drawing as SVG and the current view as PNG without controls. Exit from the gear menu requires confirmation.
 
+## Text and reference images
+
+Tap **+** between Move and the zoom percentage.
+
+- **Text** opens the PocketBook keyboard. Enter a single line of up to 120 characters. The built-in font covers printable ASCII, Latin-1, Greek letters and common math symbols. Shortcuts include `^2`, `^3`, `+/-`, `<=`, `>=`, `!=`, `->`, `\pi`, `\theta`, `\sqrt` and `\sum`. For example, `x^2 + y^2 <= 25` displays as **x² + y² ≤ 25**.
+- **Image** opens a paged list. Copy PNG, JPEG or BMP files to `InkCanvas/Images` over USB. The picker also checks `InkCanvas`, `Downloads`, `My pictures` and `Photo` on the reader. It scans only those folders, up to 1,000 files, and decodes only the chosen file. Images are converted to grayscale with transparent areas on white.
+- Drag the selection, or tap a new location. **−** and **+** resize proportionally. **Done** commits the change and returns to Pen. **Cancel** discards the preview. Use **+ → Select** to move, resize, edit a label or delete an object. Each committed edit is one undo step.
+- Ink is always above labels and images. Annotate freely and erase only your handwriting. Labels stay above reference pictures. Tap the zoom percentage and **Fit** to see the whole board.
+
+Ink-only notes retain format version 1. Notes with objects use version 2 and embed the resized image pixels so the source file can be removed. Earlier builds cannot read version 2. Images are limited to 24 MiB input, 16 megapixels and 8,192 pixels per side. The stored longest side is at most 1,792 pixels. Each board supports up to 64 objects and 12 MiB of grayscale object pixels. History shares unchanged bitmaps and discards older actions under memory pressure. The bundled `third_party/stb/stb_image.h` contains the decoder license. No system image libraries or network access are required.
+
 ## Drawing
 
 - **Pen** draws a fine, even line. **Brush** varies width with pressure when InkView supplies it.
 - **Erase** uses the mode selected under the gear. **Stroke** removes whole strokes. **Brush** cuts only the ink under a 32-pixel round tip and leaves editable pieces. One undo restores an entire eraser drag. The pen eraser or side button can erase when reported by the digitizer.
 - **Line** runs from touch-down to lift. **Circle** starts at its center. Drag to see a live outline and lift to finish. For precision, tap once to mark the start or center and tap again to finish. Undo cancels a pending first point. Both tools return to Pen after one shape.
-- Swipe two fingers horizontally in the top or bottom 400 pixels (portrait) for **left to undo, right to redo**. Start in the middle to pan. You can also swipe one finger across the toolbar, tap its arrows or use the previous/next keys. With finger drawing off, a single finger can swipe either band on the canvas too, except in Move mode.
+- Use the undo and redo arrows or the previous and next keys. One action reverses one drawing operation.
+
+## Input and palm rejection
+
+Tap the bottom center to show the toolbar, then tap **Gear → Input**. Your choice persists across notes and restarts. The bottom-center shortcut and Settings accept finger taps even in Pen only mode.
+
+- **Gestures** is the default after pen detection. Draw with the pen, use a finger on controls, and pan or pinch with two fingers. Two-finger taps on the board do nothing. Start with fingers about a finger-width apart and move both to zoom. Close contacts and brief one-sided jumps are filtered to reduce unintended pinches.
+- **Pen only** blocks finger navigation and drawing. The Settings shortcut stays available so you can switch modes without the pen.
+- **Finger ink** allows gestures and single-finger drawing. A palm touching the canvas alone may draw. Readers without a detected pen retain touch access.
+
+The digitizer has priority in every mode. A hand that remains after the pen lifts is ignored until fully lifted. New touches within 180 ms of pen lift are also ignored until released.
 
 ## Moving around
 
-Drag two fingers to pan. Pinch around the point you want to keep in view. **Move** lets you drag with the pen or one finger. Select Pen to resume drawing. The percentage opens zoom controls from 15% to 600%. Tap 100% inside those controls to reset magnification. **Fit** centers the drawing within the zoom limits.
+In any mode, select **Move** and drag with the pen to pan. Tap the percentage for zoom controls from 15% to 600%. **100%** resets magnification and **Fit** centers the drawing. Select Pen to resume writing.
 
-Open the gear and tap **Finger drawing** to turn it on or off. Your choice and eraser mode persist across notes and restarts. With finger drawing on, a palm touching the canvas alone can leave a mark. The digitizer takes priority over fingers. Until you choose a setting, after a hardware pen is detected, a single finger can operate controls without leaving ink. Explicit digitizer detection is remembered on subsequent launches. Before detection, touch drawing is available for firmware that does not distinguish pen input. Contacts still down after pen lift or arriving within 180 ms are ignored until lifted. Single-pointer firmware can use Move and the zoom controls.
+With touch enabled, drag two fingers in the middle to pan or pinch to zoom. Swipe two fingers horizontally in the top or bottom 400 pixels (portrait) for left to undo and right to redo. You can also swipe one finger across the toolbar. In Gestures mode a single finger can swipe either band on the canvas too, except in Move mode.
 
 ## Build and installation
 
@@ -46,3 +69,10 @@ The [InkView 6.11 RK SDK](https://download.pocketbook-int.com/TestFW/SDK/SDK-RK-
 InkCanvas draws new segments directly into an 8-bit surface, copies the changed rectangle to the task framebuffer and requests the InkView handwriting waveform. It retains one framebuffer attachment while visible and reacquires it after display changes. Navigation batches camera updates per InkView event. Pans reuse overlapping pixels and render newly exposed strips both fullscreen and above the stationary toolbar. Intermediate updates are spaced by at least 35 ms. Undo and redo repaint the changed strokes’ bounds. Diagonal lines limit pixel tests to a narrow strip along the ink. Lifting the fingers restores an exact render. Tests exercise rendering and event handling. Physical pen latency, ghosting and launcher presentation require the reader itself.
 
 Freehand samples go directly to the handwriting path. Shape drags show full outlines spaced 50 to 110 ms apart depending on area. Pen lift commits the last position immediately. Erasing combines damaged bounds per input event. The native keyboard and system font are dynamically resolved from InkView. Without the keyboard API, notes retain numbered titles.
+
+
+### Replaying input performance
+
+Run `make bench` to replay pen, line, circle, pan, whole-stroke erase and brush erase against the same 1,808-stroke drawing at 1404 × 1872. Each drag has 300 samples with five samples per display event. Compare repeated runs on the same host. The benchmark reports elapsed microseconds for rendering, dragging, lifting and saving, plus update counts and requested pixels. It excludes framebuffer transfer and physical E Ink refresh time.
+
+Both erasers send the first contact immediately through the handwriting update path. During rapid movement they group samples into batches at least 12 ms apart and flush remaining cuts on lift. Each batch queries the spatial index once, merges overlapping cuts on each segment and redraws only the affected area. The whole drag remains one undo action.

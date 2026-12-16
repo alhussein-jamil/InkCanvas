@@ -168,11 +168,11 @@ static void testBoardWorkflow() {
     lift();
     assert(!app.ui.hidden);
     // Holding or sliding on the control strip never leaks ink into the board.
-    pen(380, 1810);
+    pen(444, 1831);
     pen(620, 450);
     lift();
     assert(app.ui.tool == art::Pen && !app.canvas.strokeCount());
-    tap(380, 1810);
+    tap(444, 1831);
     assert(app.ui.tool == art::Line);
     pen(200, 300);
     pen(800, 800);
@@ -183,7 +183,7 @@ static void testBoardWorkflow() {
     assert(line && line->points.size() == 2 && line->points.back().x == 300);
     assert(app.surface.pixels[800 * 1404 + 800] == 255);
 
-    tap(480, 1810);
+    tap(524, 1831);
     pen(260, 450);
     pen(350, 570);
     lift();
@@ -193,14 +193,14 @@ static void testBoardWorkflow() {
         assert(std::abs(std::hypot(p.x - 260, p.y - 450) - 150) < .001f);
     assert(circle->points.front().x == circle->points.back().x);
     assert(circle->points.front().y == circle->points.back().y);
-    tap(260, 1810);
+    tap(348, 1831);
     pen(120, 300);
     pen(450, 300);
     lift();
     assert(app.canvas.strokeCount() == 0);
     app.onKey(24, ++t);
     assert(app.canvas.strokeCount() == 2);
-    tap(60, 1810);
+    tap(188, 1831);
     app.consumeRefresh();
     pen(300, 900);
     pen(304, 901);
@@ -208,6 +208,10 @@ static void testBoardWorkflow() {
     assert(req.kind == RefreshKind::Handwrite && req.rect.width() < 30);
     lift();
     assert(app.canvas.strokeCount() == 3);
+    tap(1134, 1831);
+    tap(548, 1170);
+    tap(1134, 1831);
+    assert(app.ui.input == Controls::Input::Gestures);
     t += 600;
     app.onPointerFrame({finger(420, 500)}, ++t);
     app.onPointerFrame({finger(400, 500), finger(600, 500)}, ++t);
@@ -222,8 +226,8 @@ static void testBoardWorkflow() {
     Canvas loaded;
     assert(Storage::loadNotebook(dir + "/notebook_1.inkc", loaded));
     assert(loaded.camera.zoom == 2 && loaded.strokeCount() == 3);
-    tap(1340, 1810);
-    tap(558, 1064);
+    tap(1212, 1831);
+    tap(587, 1647);
     app.setTitle("Integral practice");
     assert(app.canvas.strokeCount() == 0);
     tap(400, 500);
@@ -231,12 +235,12 @@ static void testBoardWorkflow() {
     InkCanvasApp resume;
     resume.init(1404, 1872, dir);
     assert(resume.canvas.strokeCount() == 1 && resume.ui.hint.empty());
-    tap(1340, 1810);
+    tap(1212, 1831);
     assert(app.ui.notes.size() == 2 && app.ui.notes[1].title == "Integral practice");
-    tap(702, 1170);
+    tap(702, 1654);
     assert(app.canvas.strokeCount() == 3);
-    tap(1340, 1810);
-    tap(1141, 1810);
+    tap(1212, 1831);
+    tap(1053, 1831);
     assert(app.ui.hidden);
     pen(50, 1820);
     t += 750;
@@ -297,6 +301,7 @@ static void testFullscreen() {
     app.consumeRefresh();
     Surface8 reference;
     reference.resize(1404, 1872);
+    app.ui.input = Controls::Input::Gestures;
     int t = 3000;
     auto pan = [&](int x, int y) {
         app.onPointerFrame({finger(400 + x, 500 + y), finger(700 + x, 500 + y)}, t += 40);
@@ -342,19 +347,19 @@ static void testPreciseTools() {
     a.onKey(24, ++t);
     tap(700, 1852);
     assert(!a.ui.hidden && a.canvas.strokeCount() == 0);
-    tap(1242, 1810);
-    tap(702, 1454);
+    tap(1134, 1831);
+    tap(702, 1557);
     assert(a.canvas.bg_template == TemplateType::SquareGrid);
-    tap(1242, 1810);
-    pen(702, 1159);
+    tap(1134, 1831);
+    pen(702, 1321);
     assert(a.ui.inkWidth() == 6.5f);
-    pen(1132, 1159);
+    pen(1046, 1321);
     assert(a.ui.inkWidth() == 12.f);
-    pen(310, 1159);
+    pen(388, 1321);
     up();
     assert(a.ui.inkWidth() == 1.5f);
-    tap(1242, 1810);
-    tap(380, 1810);
+    tap(1134, 1831);
+    tap(444, 1831);
     a.consumeRefresh();
     pen(420, 420);
     int previews = 0;
@@ -369,13 +374,14 @@ static void testPreciseTools() {
     up();
     auto s = a.canvas.findStroke(a.canvas.strokeOrder().back());
     assert(s && s->base_width < 2 && s->points.back().x == 620 && previews > 0 && previews <= 7);
-    tap(260, 1810);
+    tap(348, 1831);
     a.consumeRefresh();
     pen(500, 500);
     auto dirty = a.consumeRefresh();
-    assert(dirty.kind == RefreshKind::Fast && dirty.rect.width() < 240 && dirty.rect.height() < 240);
+    assert(dirty.kind == RefreshKind::Handwrite && dirty.rect.width() < 240 && dirty.rect.height() < 240);
     up();
     assert(a.canvas.strokeCount() == 0 && a.consumeRefresh().kind == RefreshKind::None);
+    a.ui.input = Controls::Input::Gestures;
     auto swipe = [&](float delta) {
         t += 500;
         for (float dx : {0.f, delta * .4f, delta}) {
@@ -390,17 +396,17 @@ static void testPreciseTools() {
     swipe(150);
     assert(a.canvas.strokeCount() == 0);
     assert(a.canvas.camera.x == 0 && a.canvas.camera.zoom == 1);
-    tap(380, 1810);
+    tap(444, 1831);
     tap(550, 570);
     assert(a.canvas.strokeCount() == 0);
     tap(615, 610);
     assert(a.canvas.strokeCount() == 1);
     auto segment = a.canvas.findStroke(a.canvas.strokeOrder().back());
     assert(segment->points.front().x == 550 && segment->points.back().y == 610);
-    tap(480, 1810);
+    tap(524, 1831);
     auto clean = a.surface.pixels;
     tap(360, 440);
-    tap(940, 1810);
+    tap(892, 1831);
     assert(a.surface.pixels == clean && a.canvas.strokeCount() == 1);
     pen(360, 440);
     pen(396, 488);
@@ -468,39 +474,39 @@ static void testGesturePaths() {
     two(400, 600);
     up();
     assert(!a.ui.hidden);
-    tap(921, 1810);
+    tap(877, 1831);
     assert(count() == 1);
-    tap(1022, 1810);
+    tap(958, 1831);
     assert(count() == 2);
     a.onKey(24, ++t);
     assert(count() == 1);
     a.onKey(25, ++t);
     assert(count() == 2);
-    touch(921, 1810);
+    touch(877, 1831);
     touch(921, 1300);
     up();
     assert(count() == 2);
     bool closed = false;
     a.on_exit_requested = [&] { closed = true; };
-    tap(1242, 1810);
-    touch(1050, 1640);
+    tap(1134, 1831);
+    touch(980, 1706);
     touch(1050, 1100);
     up();
     assert(!closed && a.ui.panel == Controls::Panel::Settings);
-    tap(1050, 1640);
+    tap(980, 1706);
     assert(!closed && a.ui.panel == Controls::Panel::ConfirmExit);
-    touch(857, 1668);
+    touch(826, 1728);
     touch(857, 900);
     up();
     assert(!closed);
-    tap(547, 1668);
+    tap(578, 1728);
     assert(!closed && a.ui.panel == Controls::Panel::None);
-    tap(600, 1810);
+    tap(620, 1831);
     a.consumeRefresh();
     touch(400, 600);
     touch(440, 630);
     auto pan = a.consumeRefresh();
-    assert(pan.kind == RefreshKind::Fast && pan.rect.y1 == 1872 - Controls::height);
+    assert(pan.kind == RefreshKind::Fast && pan.rect.y1 == 1872 - a.ui.dockHeight());
     touch(458, 630);
     assert(a.consumeRefresh().kind == RefreshKind::None);
     up();
@@ -512,9 +518,9 @@ static void testGesturePaths() {
     two(420, 610, 300);
     up();
     assert(a.canvas.camera.zoom == 1.5f && count() == 2);
-    tap(1242, 1810);
-    tap(1050, 1640);
-    tap(857, 1668);
+    tap(1134, 1831);
+    tap(980, 1706);
+    tap(826, 1728);
     assert(closed);
     fs::remove_all(dir);
     std::puts("[PASS] Swipe, toolbar and key undo/redo, palm slides, exit confirmation, docked pan, pinch");
@@ -536,17 +542,22 @@ static void testTouchSettingsAndBrush() {
     auto touch = [&](float x, float y) { a.onPointerFrame({finger(x, y)}, t += 10); };
     auto up = [&] { a.onPointerFrame({}, t += 10); };
     auto tap = [&](float x, float y) { touch(x, y); up(); };
-    assert(!a.ui.fingers && !a.ui.brushErase);
+    assert(a.ui.input == Controls::Input::Gestures && !a.ui.brushErase);
     touch(200, 600);
     touch(300, 600);
     up();
     assert(a.canvas.strokeCount() == 0);
     a.onKey(23, ++t);
-    tap(1242, 1810);
-    tap(403, 970);
-    tap(1041, 970);
-    assert(a.ui.fingers && a.ui.brushErase && a.ui.panel == Controls::Panel::Settings);
-    tap(1242, 1810);
+    auto penTap = [&](float x,float y) {
+        a.onPointerFrame({{2,true,x,y,2048,0,0,InputDevKind::Digitizer}},++t);
+        up();
+    };
+    penTap(1134, 1831);
+    penTap(694, 1170);
+    penTap(1014, 1170);
+    assert(a.ui.input == Controls::Input::Draw && a.ui.brushErase && a.ui.panel == Controls::Panel::Settings);
+    penTap(1134, 1831);
+    t += 300;
     touch(200, 600);
     touch(1200, 600);
     up();
@@ -558,7 +569,7 @@ static void testTouchSettingsAndBrush() {
     assert(request.rect.height() < 40 && a.canvas.strokeCount() == 0);
     a.onKey(25, ++t);
     assert(a.surface.pixels == original);
-    tap(260, 1810);
+    tap(348, 1831);
     assert(a.ui.tool == art::Erase);
     a.consumeRefresh();
     touch(520, 600);
@@ -584,14 +595,14 @@ static void testTouchSettingsAndBrush() {
     assert(a.forceSave());
     InkCanvasApp loaded;
     loaded.init(1404, 1872, dir);
-    assert(loaded.ui.fingers && loaded.ui.brushErase && loaded.canvas.strokeCount() == 2);
+    assert(loaded.ui.input == Controls::Input::Draw && loaded.ui.brushErase && loaded.canvas.strokeCount() == 2);
     assert(loaded.surface.pixels[600 * 1404 + 580] != 0);
-    tap(1242, 1810);
-    tap(756, 970);
-    tap(403, 970);
-    tap(1242, 1810);
-    assert(!a.ui.fingers && !a.ui.brushErase);
-    tap(56, 1810);
+    tap(1134, 1831);
+    tap(864, 1170);
+    tap(548, 1170);
+    tap(1134, 1831);
+    assert(a.ui.input == Controls::Input::Gestures && !a.ui.brushErase);
+    tap(185, 1831);
     assert(a.ui.tool == art::Pen);
     for (int i = 0; i < 50; ++i) {
         float y = i % 2 ? 10 + i * 6 : 1860 - i * 6;
@@ -620,7 +631,430 @@ static void testTouchSettingsAndBrush() {
     std::puts("[PASS] 100 staggered edge swipes, one-finger history, drawing toggle, brush cuts, cancellation and reload");
 }
 
+static void testErasureBatch() {
+    Canvas c;
+    Stroke line;
+    line.points = {{0, 100}, {1000, 100}};
+    c.addStroke(line);
+    Canvas::Erasure drag;
+    c.eraseBatch(drag, {{800, 100}, {100, 100}, {110, 100}, {800, 100}}, 16, true);
+    assert(c.strokeCount() == 3);
+    c.eraseBatch(drag, {{500, 100}}, 16, true);
+    assert(c.strokeCount() == 4);
+    c.finishErasure(drag);
+    assert(c.undo() && c.strokeCount() == 1);
+    assert(c.redo() && c.strokeCount() == 4);
+    Surface8 board;
+    board.resize(1024, 240);
+    c.bg_template = TemplateType::Blank;
+    c.render(board, {0, 0, 1024, 240});
+    auto row = board.pixels.data() + 100 * 1024;
+    for (int x : {100, 110, 500, 800}) assert(row[x] == 255);
+    for (int x : {50, 400, 700, 900}) assert(row[x] == 0);
+    // A clipped redraw must not overwrite nearby toolbar pixels.
+    board.fillRect(0, 0, 1024, 240, 77);
+    c.render(board, {300, 50, 430, 150});
+    assert(row[299] == 77 && row[400] == 0 && row[430] == 77);
+    SpatialIndex index;
+    index.insert(42, {-200000, -1000, 200000, 1000});
+    index.insert(43, {199800, 1, 199810, 10});
+    std::vector<uint32_t> ids;
+    index.query({199800, 1, 199810, 10}, ids);
+    assert(ids.size() == 2);
+    index.remove(42);
+    index.query({199800, 1, 199810, 10}, ids);
+    assert(ids.size() == 1 && ids[0] == 43);
+
+    std::string dir = "/tmp/inkcanvas_erase_timing";
+    std::filesystem::remove_all(dir);
+    InkCanvasApp a;
+    a.init(1404, 1872, dir);
+    a.ui.hint.clear();
+    a.ui.tool = art::Erase;
+    a.ui.brushErase = true;
+    a.canvas.addStroke(line);
+    a.rebuildFull();
+    a.consumeRefresh();
+    auto sample = [&](float x, int t) {
+        a.onPointerFrame({{0, true, x, 100, 2048, 0, 0, InputDevKind::Digitizer}}, t);
+        return a.consumeRefresh().kind;
+    };
+    assert(sample(80, 10) == RefreshKind::Handwrite);
+    assert(sample(150, 12) == RefreshKind::None);
+    a.onTick(30);
+    assert(a.consumeRefresh().kind == RefreshKind::Handwrite);
+    assert(sample(190, 31) == RefreshKind::Handwrite);
+    assert(sample(300, 32) == RefreshKind::None);
+    a.onPointerFrame({}, 33);
+    assert(a.consumeRefresh().kind == RefreshKind::Handwrite);
+    auto pixels = a.surface.pixels;
+    a.rebuildFull();
+    assert(pixels == a.surface.pixels && a.canvas.strokeCount() == 2);
+    assert(a.canvas.undo() && a.canvas.strokeCount() == 1);
+    std::filesystem::remove_all(dir);
+    std::puts("[PASS] Batched brush cuts, clipped redraw, oversized index, timer and lift flush");
+}
+
+static void testBoardItems() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_item_tests";
+    fs::remove_all(dir);
+    fs::create_directories(dir + "/Images");
+    std::ofstream(dir + "/dock-guide") << 1;
+    InkCanvasApp a;
+    a.init(1404,1872,dir);
+    int t = 500;
+    auto down = [&](float x,float y) {
+        a.onPointerFrame({{0,true,x,y,2200,0,0,InputDevKind::Digitizer}}, t+=50);
+        a.consumeRefresh();
+    };
+    auto up = [&] { a.onPointerFrame({},++t); a.consumeRefresh(); };
+    auto tap = [&](float x,float y) { down(x,y); up(); };
+    auto plus = [&] { tap(704, 1831); assert(a.ui.panel == Controls::Panel::Insert); };
+    auto check = [&] {
+        auto pixels = a.surface.pixels;
+        a.rebuildFull();
+        assert(a.surface.pixels == pixels);
+    };
+    auto snap = [&](const char* name) {
+        if (std::getenv("INK_PREVIEWS"))
+            assert(Storage::exportPNG(std::string("build/") + name + ".png", a.surface));
+    };
+    a.onKey(23,++t);
+    std::string input;
+    a.requestLabel = [&](const std::string& value) { input = value; };
+    plus();
+    snap("insert");
+    tap(523, 1688);
+    a.setLabel("y = x^2 + 2x + 1");
+    assert(a.ui.panel == Controls::Panel::Place);
+    snap("label");
+    tap(848, 1831);
+    down(702,872);
+    down(465,300);
+    up();
+    check();
+    tap(1176, 1831);
+    assert(a.canvas.items.size() == 1 && a.canvas.items[0].text == "y = x² + 2x + 1");
+    assert(a.canvas.items[0].screen(a.canvas.camera).contains(465,300));
+    plus();
+    tap(881, 1688);
+    tap(465,300);
+    assert(a.ui.existing && a.ui.panel == Controls::Panel::Place);
+    tap(539, 1831);
+    assert(input == a.canvas.items[0].text);
+    a.setLabel("x <= 2 & x > -3");
+    tap(1176, 1831);
+    assert(a.canvas.items[0].text == "x ≤ 2 & x > -3");
+    tap(877, 1831);
+    assert(a.canvas.items[0].text == input);
+    check();
+    tap(958, 1831);
+    assert(a.canvas.items[0].text == "x ≤ 2 & x > -3");
+    check();
+    Surface8 image;
+    image.resize(640,420);
+    image.fillRect(0,0,640,420,244);
+    image.drawCapsule(48,210,1,592,210,1,90);
+    image.drawCapsule(320,25,1,320,395,1,90);
+    for (int x=-220;x<=220;++x)
+        image.fillCircle(320+x,350-x*x*.006f,3,0);
+    auto file = dir + "/Images/Graph.PNG";
+    assert(Storage::exportPNG(file,image));
+    std::ofstream(dir + "/Images/bad.jpg") << "invalid image";
+    assert(!importImage(dir + "/Images/bad.jpg"));
+    plus();
+    tap(702, 1688);
+    snap("images");
+    assert(a.ui.files.size()==2 && a.ui.panel == Controls::Panel::Images);
+    tap(702, 1641);
+    assert(a.ui.panel == Controls::Panel::Place);
+    snap("place");
+    tap(1176, 1831);
+    assert(a.canvas.items.size()==2 && a.canvas.items[0].bitmap->pixels==image.pixels);
+    fs::remove(file);
+    down(500,800);
+    down(900,920);
+    up();
+    assert(a.canvas.strokeCount()==1);
+    tap(348, 1831);
+    tap(700,860);
+    assert(a.canvas.strokeCount()==0 && a.canvas.items.size()==2);
+    check();
+    snap("annotations");
+    assert(a.forceSave());
+    InkCanvasApp loaded;
+    loaded.init(1404,1872,dir);
+    assert(loaded.canvas.items.size()==2 && loaded.canvas.items[0].bitmap->pixels==image.pixels);
+    assert(loaded.canvas.items[1].text==a.canvas.items[1].text);
+    assert(Storage::exportSVG(dir+"/test.svg",loaded.canvas));
+    std::ifstream svg(dir+"/test.svg");
+    std::string xml((std::istreambuf_iterator<char>(svg)),{});
+    assert(xml.find("x ≤ 2 &amp; x &gt; -3")!=std::string::npos && xml.find("data:image/png;base64,iVBOR")!=std::string::npos);
+    plus();
+    tap(881, 1688);
+    tap(702,872);
+    tap(368, 1831);
+    assert(a.canvas.items.size()==1);
+    tap(877, 1831);
+    assert(a.canvas.items.size()==2);
+    check();
+    plus();
+    tap(881, 1688);
+    tap(702,872);
+    tap(420,420);
+    tap(220, 1831);
+    assert(a.canvas.items[0].screen(a.canvas.camera).contains(702,872));
+    tap(620, 1831);
+    down(600,800);
+    down(680,870);
+    up();
+    check();
+    tap(785, 1831);
+    tap(902, 1724);
+    check();
+    assert(a.canvas.camera.zoom != 1);
+    assert(!labelBitmap(std::string(500,'a')));
+    fs::resize_file(dir+"/notebook_1.inkc",100);
+    Canvas truncated;
+    assert(!Storage::loadNotebook(dir+"/notebook_1.inkc",truncated));
+    if (!std::getenv("INK_PREVIEWS")) fs::remove_all(dir);
+    std::puts("[PASS] Label edit, math symbols, image decode, placement, erase, pan, fit, undo, reload and SVG");
+}
+
+static void testResponsiveControls() {
+    Controls ui;
+    ui.hidden = false;
+    ui.input = Controls::Input::Gestures;
+    ui.notes = {{"n1","Geometry"},{"n2","Sketches"}};
+    Surface8 s;
+    using P = Controls::Panel;
+    for (auto [w,h] : {std::pair{1404,1872}, {1872,1404}, {1072,1448}, {758,1024}, {1024,758}, {1404,1872}}) {
+        s.resize(w,h);
+        auto draw = [&](P panel, const std::string& name) {
+            s.drawTemplate(TemplateType::DotGrid, Camera{}, {0,0,w,h});
+            ui.panel = panel;
+            ui.draw(s, 1, TemplateType::DotGrid, "n1");
+            assert(ui.panelTop(panel) >= 0);
+            if (std::getenv("INK_PREVIEWS") && std::min(w,h)==1404 && !name.empty())
+                assert(Storage::exportPNG("build/" + name + (w>h ? "-landscape" : "") + ".png",s));
+        };
+        draw(P::None, "tools");
+        assert(ui.dockHeight() <= h/12);
+        int y = h - ui.dockHeight()/2;
+        for (auto action : {int(art::Pen), int(art::Brush), int(art::Erase), int(art::Line),
+                            int(art::Circle), int(art::Move), int(art::Plus), int(art::Zoom),
+                            int(art::Undo), int(art::Redo), int(Controls::Hide), int(art::Gear), int(art::Menu)}) {
+            int taps = 0;
+            for (int x=0; x<w; ++x)
+                if (ui.hit({float(x),float(y)})==action) ++taps;
+            assert(taps >= ui.dockHeight()*9/10);
+        }
+        draw(P::Settings, "settings");
+        auto slider = ui.widthArea();
+        int mid = slider.y0 + slider.height()/4;
+        assert(ui.hit({float(w/2),float(mid)}) == Controls::Slider);
+        assert(ui.widthAt(w/2) == 13 && ui.widthAt(slider.x0) == Controls::minWidth &&
+               ui.widthAt(slider.x1) == Controls::maxWidth);
+        auto old = s.pixels;
+        ui.halfPixels = 22;
+        ui.drawWidth(s);
+        for (int j=0; j<h; ++j)
+            for (int x=0; x<w; ++x)
+                if (old[j*w+x] != s.pixels[j*w+x]) assert(slider.contains(x,j));
+        auto updated = s.pixels;
+        draw(P::Settings, "");
+        assert(s.pixels == updated);
+        ui.halfPixels = 6;
+        draw(P::Menu, "menu");
+        int shortTop = ui.panelTop(P::Menu);
+        ui.notes.resize(7);
+        draw(P::Menu, "");
+        assert(ui.panelTop(P::Menu) < shortTop);
+        ui.notes.resize(2);
+        draw(P::Insert, "");
+        draw(P::Scale, "");
+        draw(P::ConfirmExit, "");
+        draw(P::Place, "");
+    }
+    std::puts("[PASS] Portrait and landscape dock, tap targets, panels and slider refresh across sizes");
+}
+
+static void testWritingWithRestingHand() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_pen_only";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    std::ofstream(dir + "/digitizer") << '1';
+    std::ofstream(dir + "/finger-drawing") << '0'; // Existing reader preference.
+    std::ofstream(dir + "/dock-guide") << '1';
+    InkCanvasApp app;
+    app.init(1404,1872,dir);
+    using Input = Controls::Input;
+    assert(app.ui.input == Input::Pen);
+    int t = 500;
+    auto palm = [](float x,float y,int slot = 0) {
+        return PointerSample{slot,true,x,y,0,0,0,InputDevKind::Capacitive,kBtnTouch};
+    };
+    auto pen = [](float x,float y) {
+        return PointerSample{3,true,x,y,1800,0,0,InputDevKind::Digitizer,kToolPen};
+    };
+    auto send = [&](std::vector<PointerSample> points,int delay=15) {
+        app.onPointerFrame(points,t+=delay);
+    };
+    auto noise = [&](int n) {
+        auto a = palm(200+n%420, n%2 ? 110 : 1340);
+        auto b = palm(a.x+72,a.y+37,1);
+        send({a});
+        send({});
+        send({a,b});
+        send({});
+        send({b,a});
+        send({palm(a.x-150,a.y),palm(b.x+350,b.y+80,1)});
+        send({b},700);
+        send({b,a,palm(400,1300,2)});
+        send({});
+        send({palm(1134,1831)});
+        send({});
+        auto stale = palm(1134,1831);
+        stale.tools |= kToolPen;
+        stale.pressure = 2000;
+        send({stale});
+        send({});
+        auto unknown = palm(100,1850);
+        unknown.dev = InputDevKind::Unknown;
+        unknown.pressure = 2048;
+        send({unknown},700);
+        app.onTick(t+=800);
+        send({});
+    };
+    app.consumeRefresh();
+    for (int i=0; i<100; ++i) noise(i);
+    assert(app.idle() && app.ui.hidden && app.canvas.strokeCount()==0);
+    assert(app.consumeRefresh().kind==RefreshKind::None);
+    for (int i=0; i<100; ++i) {
+        auto a = palm(800,1400), b = palm(1000,1390,1);
+        send({a,b});
+        send({a,pen(250,300+i*5),b});
+        send({pen(450,300+i*5),b,a});
+        send({a,b});
+        send({b},500);
+        send({});
+        noise(i);
+        assert(app.ui.hidden && app.idle() && app.canvas.strokeCount()==size_t(i+1));
+        assert(app.canvas.camera.zoom==1 && app.canvas.camera.x==0 && app.canvas.camera.y==0);
+    }
+    auto hand = palm(1060,1260);
+    auto penTap = [&](float x,float y) {
+        send({hand,pen(x,y)});
+        send({hand});
+    };
+    penTap(702,1852);
+    assert(!app.ui.hidden);
+    noise(0);
+    assert(app.ui.panel == Controls::Panel::None);
+    penTap(1134,1831);
+    assert(app.ui.panel == Controls::Panel::Settings);
+    send({palm(694,1170)},900);
+    send({});
+    assert(app.ui.input == Input::Pen);
+    penTap(548,1170);
+    assert(app.ui.input == Input::Gestures);
+    penTap(1134,1831);
+    send({hand,palm(540,1250,1)},1000);
+    send({hand,palm(200,1000,1)});
+    send({});
+    assert(app.canvas.camera.zoom==1 && !app.ui.hidden);
+    send({palm(500,500),palm(700,500,1)});
+    send({palm(400,500),palm(800,500,1)});
+    send({});
+    assert(app.canvas.camera.zoom==2);
+    penTap(1134,1831);
+    penTap(395,1170);
+    send({});
+    assert(app.ui.input==Input::Pen);
+    app.suspend();
+    InkCanvasApp reopened;
+    reopened.init(1404,1872,dir);
+    assert(reopened.ui.input==Input::Pen && reopened.canvas.strokeCount()==100);
+    fs::remove_all(dir);
+    std::puts("[PASS] 100 pen strokes with split palms, false taps, pinches, toolbar hits and input mode changes");
+}
+
+static void testFingerNavigation() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_finger_nav";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    std::ofstream(dir + "/digitizer") << '1';
+    std::ofstream(dir + "/dock-guide") << '1';
+    InkCanvasApp app;
+    app.init(1404,1872,dir);
+    using Input = Controls::Input;
+    using Panel = Controls::Panel;
+    assert(app.ui.input == Input::Gestures);
+    int t = 500;
+    auto finger = [](float x,float y,int slot=0) {
+        return PointerSample{slot,true,x,y,0,0,0,InputDevKind::Capacitive,kBtnTouch};
+    };
+    auto send = [&](std::vector<PointerSample> points) {
+        app.onPointerFrame(points,t+=15);
+        app.consumeRefresh();
+    };
+    auto tap = [&](float x,float y) { send({finger(x,y)}); send({}); };
+    for (int i=0; i<100; ++i) {
+        tap(330,1240);
+        send({finger(400,1100),finger(550,1100,1)});
+        send({});
+        send({finger(500,1100),finger(550,1100,1)});
+        send({finger(400,1100),finger(850,1100,1)});
+        send({});
+        send({finger(500,1100),finger(650,1100,1)});
+        send({finger(500,1100),finger(910,1100,1)});
+        send({});
+        assert(app.ui.hidden && app.canvas.camera.zoom==1 && app.canvas.camera.x==0);
+    }
+    send({finger(702,1850)});
+    send({finger(702,1850),finger(850,1850,1)});
+    send({});
+    assert(app.ui.hidden);
+    tap(702,1850);
+    assert(!app.ui.hidden);
+    tap(1134,1831);
+    assert(app.ui.panel == Panel::Settings);
+    tap(395,1170);
+    assert(app.ui.input == Input::Pen);
+    tap(1134,1831);
+    assert(app.ui.panel == Panel::None);
+    app.onKey(23,++t);
+    assert(app.ui.hidden);
+    tap(702,1850);
+    tap(1134,1831);
+    assert(app.ui.panel == Panel::Settings);
+    tap(548,1170);
+    tap(1134,1831);
+    assert(app.ui.input == Input::Gestures && app.ui.panel == Panel::None);
+    send({finger(300,600),finger(600,600,1)});
+    send({finger(370,650),finger(670,650,1)});
+    send({});
+    assert(app.canvas.camera.x==-70 && app.canvas.camera.y==-50);
+    send({finger(300,600),finger(600,600,1)});
+    send({finger(150,600),finger(750,600,1)});
+    send({});
+    assert(app.canvas.camera.zoom==2 && !app.canvas.strokeCount());
+    InkCanvasApp reopened;
+    reopened.init(1404,1872,dir);
+    assert(reopened.ui.input==Input::Gestures);
+    fs::remove_all(dir);
+    std::puts("[PASS] Finger-only Settings access, Pen only recovery, pan, pinch and split-palm rejection");
+}
+
 int main() {
+    testFingerNavigation();
+    testWritingWithRestingHand();
+    testResponsiveControls();
+    testBoardItems();
+    testErasureBatch();
     testTouchSettingsAndBrush();
     testGesturePaths();
     testPreciseTools();

@@ -74,9 +74,16 @@ public:
     void resetStats() { rejected_count_ = 0; }
 
     // Classify whether a pointer sample comes from hardware stylus
+    static bool explicitStylus(const PointerSample& s) {
+        // An explicitly capacitive slot remains touch even if the driver
+        // leaves pressure or a tool bit behind when recycling a slot.
+        if (s.dev == InputDevKind::Capacitive) return false;
+        return s.dev == InputDevKind::Digitizer ||
+               (s.tools & (kToolPen | kToolRubber | kBtnStylus | kBtnStylus2)) != 0;
+    }
+
     static bool isHardwareStylus(const PointerSample& s) {
-        if (s.dev == InputDevKind::Digitizer) return true;
-        if ((s.tools & (kToolPen | kToolRubber | kBtnStylus | kBtnStylus2)) != 0) return true;
+        if (explicitStylus(s)) return true;
         // InkView active stylus often reports fine pressure > 0 when capacitive reports 0
         if (s.dev == InputDevKind::Unknown && s.pressure > 0 && s.pressure <= 4095) return true;
         return false;

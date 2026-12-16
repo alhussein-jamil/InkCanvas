@@ -44,13 +44,16 @@ void releaseEdges() {
     }
 }
 
-char titleBuffer[256]{};
+char titleBuffer[512]{};
+bool editingLabel = false;
 bool titleRequested = false;
 void *noteFont = nullptr;
 
 void flushToScreen();
 void titleEntered(char *text) {
-    if (text && *text)
+    if (editingLabel)
+        g_app.setLabel(text ? text : "");
+    else if (text && *text)
         g_app.setTitle(text);
     else
         g_app.rebuildFull();
@@ -79,7 +82,7 @@ void flushToScreen() {
     if (titleRequested && g_app.idle()) {
         titleRequested = false;
         flushToScreen();
-        g_iv.OpenKeyboard("Note title", titleBuffer, 48, 0, titleEntered);
+        g_iv.OpenKeyboard(editingLabel ? "Canvas text" : "Note title", titleBuffer, editingLabel ? 120 : 48, 0, titleEntered);
         return;
     }
     RefreshRequest req = g_app.consumeRefresh();
@@ -139,12 +142,24 @@ void onTimerTick() {
     }
 }
 
+void sizeLabelFont(int w, int h) {
+    if (!g_iv.DefaultFont || !g_iv.OpenFont || !g_iv.CloseFont || !g_iv.SetFont || !g_iv.GetFont ||
+        !g_iv.DrawTextRect) return;
+    g_app.ui.layout.resize(w,h);
+    if (noteFont) g_iv.CloseFont(noteFont);
+    noteFont = nullptr;
+    if (auto *name = g_iv.DefaultFont(0))
+        noteFont = g_iv.OpenFont(name, g_app.ui.layout.px(30), 1);
+    g_app.ui.nativeText = noteFont != nullptr;
+}
+
 void syncScreenSize() {
     if (!g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
         return;
     IvCanvas *fb = acquireFramebuffer();
     if (fb && fb->width > 0 && fb->height > 0) {
         if (fb->width != g_app.surface.width || fb->height != g_app.surface.height) {
+            sizeLabelFont(fb->width, fb->height);
             g_app.resize(fb->width, fb->height);
         }
     }
@@ -158,17 +173,19 @@ int mainHandler(int type, int par1, int par2) {
         g_iv.OpenScreen();
         if (g_iv.SetPanelType)
             g_iv.SetPanelType(0);
-        if (g_iv.DefaultFont && g_iv.OpenFont && g_iv.CloseFont && g_iv.SetFont && g_iv.GetFont &&
-            g_iv.DrawTextRect) {
-            if (auto *name = g_iv.DefaultFont(0))
-                noteFont = g_iv.OpenFont(name, 30, 1);
-            g_app.ui.nativeText = noteFont != nullptr;
-        }
-        if (g_iv.OpenKeyboard)
+        g_app.presentLoading = flushToScreen;
+        if (g_iv.OpenKeyboard) {
             g_app.requestTitle = [](const std::string &value) {
                 std::snprintf(titleBuffer, sizeof(titleBuffer), "%s", value.c_str());
+                editingLabel = false;
                 titleRequested = true;
             };
+            g_app.requestLabel = [](const std::string &value) {
+                std::snprintf(titleBuffer, sizeof(titleBuffer), "%s", value.c_str());
+                editingLabel = true;
+                titleRequested = true;
+            };
+        }
         int w = g_iv.ScreenWidth ? g_iv.ScreenWidth() : 1404;
         int h = g_iv.ScreenHeight ? g_iv.ScreenHeight() : 1872;
         if (g_iv.GetTaskFramebuffer && g_iv.GetCurrentTask) {
@@ -186,6 +203,7 @@ int mainHandler(int type, int par1, int par2) {
         visible = true;
         claimEdges();
         const char *env_dir = std::getenv("INKCANVAS_DATA_DIR");
+        sizeLabelFont(w,h);
         g_app.init(w, h, (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas");
         g_initialized = true;
         flushToScreen();
@@ -194,6 +212,7 @@ int mainHandler(int type, int par1, int par2) {
                          area ? "bottom" : "top", savedEdgeFlags[area],
                          savedEdgeFlags[area] < 0 ? -1 : g_iv.GetGestureFlags(area, enabledVisible));
         std::fprintf(stderr, "InkCanvas: initial frame ready (%dx%d)\n", w, h);
+        std::fflush(stderr);
 
         if (g_iv.SetWeakTimer) {
             g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
@@ -302,6 +321,10 @@ int mainHandler(int type, int par1, int par2) {
 } // namespace
 
 int main() {
+    // InkView can emit thousands of input warnings per session. Batch
+    // writes to the USB storage log and explicitly flush startup diagnostics.
+    static char diagnostics[16384];
+    std::setvbuf(stderr, diagnostics, _IOFBF, sizeof(diagnostics));
     if (!g_iv.load()) {
         std::fprintf(stderr, "InkCanvas: failed to load libinkview.so (%s)\n", dlerror());
         return 1;

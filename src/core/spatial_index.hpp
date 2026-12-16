@@ -5,7 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
-#include <unordered_set>
+#include <algorithm>
 #include <vector>
 
 namespace inkcanvas {
@@ -13,9 +13,10 @@ namespace inkcanvas {
 // Spatial hash grid for O(k) queries on an unbounded infinite canvas.
 class SpatialIndex {
 public:
-    static constexpr float kCellSize = 512.0f;
+    static constexpr float kCellSize = 192.0f;
 
     void clear() {
+        large_.clear();
         cells_.clear();
         stroke_cells_.clear();
     }
@@ -27,11 +28,12 @@ public:
         int cx1 = cellCoord(bounds.x1);
         int cy1 = cellCoord(bounds.y1);
 
-        // Guard against pathological gigantic bounds
-        constexpr int kMaxSpan = 128;
-        if (cx1 - cx0 > kMaxSpan) cx1 = cx0 + kMaxSpan;
-        if (cy1 - cy0 > kMaxSpan) cy1 = cy0 + kMaxSpan;
-
+        // A very large stroke can cover thousands of cells. Store its
+        // bounds once instead of allocating or truncating the grid.
+        if ((int64_t(cx1) - cx0 + 1) * (int64_t(cy1) - cy0 + 1) > 1024) {
+            large_[stroke_id] = bounds;
+            return;
+        }
         auto& keys = stroke_cells_[stroke_id];
         keys.clear();
         keys.reserve(static_cast<size_t>((cx1 - cx0 + 1) * (cy1 - cy0 + 1)));
@@ -46,7 +48,10 @@ public:
 
     void remove(uint32_t stroke_id) {
         auto it = stroke_cells_.find(stroke_id);
-        if (it == stroke_cells_.end()) return;
+        if (it == stroke_cells_.end()) {
+            large_.erase(stroke_id);
+            return;
+        }
         for (uint64_t k : it->second) {
             auto cit = cells_.find(k);
             if (cit == cells_.end()) continue;
@@ -72,7 +77,10 @@ public:
 
     void query(const RectF& area, std::vector<uint32_t>& out_ids) const {
         out_ids.clear();
-        if (area.empty() || cells_.empty()) return;
+        if (area.empty()) return;
+        for (const auto& [id, bounds] : large_)
+            if (bounds.intersects(area)) out_ids.push_back(id);
+        if (cells_.empty()) return;
 
         int cx0 = cellCoord(area.x0);
         int cy0 = cellCoord(area.y0);
@@ -89,22 +97,26 @@ public:
             return;
         }
 
-        std::unordered_set<uint32_t> seen;
-        seen.reserve(256);
+        // Most nib queries stay in one cell. The IDs are already unique there.
+        if (cell_count == 1) {
+            auto it = cells_.find(packKey(cx0, cy0));
+            if (it != cells_.end()) out_ids.insert(out_ids.end(), it->second.begin(), it->second.end());
+            return;
+        }
         for (int cy = cy0; cy <= cy1; ++cy) {
             for (int cx = cx0; cx <= cx1; ++cx) {
                 auto cit = cells_.find(packKey(cx, cy));
                 if (cit == cells_.end()) continue;
-                for (uint32_t id : cit->second) {
-                    if (seen.insert(id).second) {
-                        out_ids.push_back(id);
-                    }
-                }
+                out_ids.insert(out_ids.end(), cit->second.begin(), cit->second.end());
             }
         }
+        std::sort(out_ids.begin(), out_ids.end());
+        out_ids.erase(std::unique(out_ids.begin(), out_ids.end()), out_ids.end());
     }
 
 private:
+    std::unordered_map<uint32_t, RectF> large_;
+
     static int cellCoord(float v) {
         return static_cast<int>(std::floor(v / kCellSize));
     }

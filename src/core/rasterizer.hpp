@@ -53,6 +53,10 @@ public:
         y1 = std::min(height, y1);
         if (x1 <= x0 || y1 <= y0) return;
         size_t span = static_cast<size_t>(x1 - x0);
+        if (x1 - x0 == width) {
+            std::memset(pixels.data() + size_t(y0) * width, gray, span * (y1 - y0));
+            return;
+        }
         for (int y = y0; y < y1; ++y) {
             std::memset(pixels.data() + static_cast<size_t>(y) * width + x0, gray, span);
         }
@@ -65,11 +69,17 @@ public:
         fillRect(x1 - thickness, y0, x1, y1, gray);
     }
 
-    void fillCircle(float cx, float cy, float r, uint8_t gray, bool multiply = false) {
+    void fillCircle(float cx, float cy, float r, uint8_t gray, bool multiply = false, const RectI* clip = nullptr) {
         int ix0 = std::max(0, static_cast<int>(std::floor(cx - r)));
         int iy0 = std::max(0, static_cast<int>(std::floor(cy - r)));
         int ix1 = std::min(width - 1, static_cast<int>(std::ceil(cx + r)));
         int iy1 = std::min(height - 1, static_cast<int>(std::ceil(cy + r)));
+        if (clip) {
+            ix0 = std::max(ix0, clip->x0);
+            ix1 = std::min(ix1, clip->x1 - 1);
+            iy0 = std::max(iy0, clip->y0);
+            iy1 = std::min(iy1, clip->y1 - 1);
+        }
         float r2 = r * r;
         for (int y = iy0; y <= iy1; ++y) {
             float dy = static_cast<float>(y) + 0.5f - cy;
@@ -91,12 +101,18 @@ public:
     // Ultra-fast tapered capsule segment rasterizer (returns dirty screen RectI)
     RectI drawCapsule(float x0, float y0, float r0,
                       float x1, float y1, float r1,
-                      uint8_t gray, bool multiply = false) {
+                      uint8_t gray, bool multiply = false, const RectI* clip = nullptr) {
         float max_r = std::max(r0, r1);
         int bx0 = std::max(0, static_cast<int>(std::floor(std::min(x0, x1) - max_r - 1.0f)));
         int by0 = std::max(0, static_cast<int>(std::floor(std::min(y0, y1) - max_r - 1.0f)));
         int bx1 = std::min(width, static_cast<int>(std::ceil(std::max(x0, x1) + max_r + 1.0f)));
         int by1 = std::min(height, static_cast<int>(std::ceil(std::max(y0, y1) + max_r + 1.0f)));
+        if (clip) {
+            bx0 = std::max(bx0, clip->x0);
+            by0 = std::max(by0, clip->y0);
+            bx1 = std::min(bx1, clip->x1);
+            by1 = std::min(by1, clip->y1);
+        }
         if (bx1 <= bx0 || by1 <= by0) return {};
 
         float vx = x1 - x0;
@@ -104,7 +120,7 @@ public:
         float len2 = vx * vx + vy * vy;
 
         if (len2 < 0.01f) {
-            fillCircle(x0, y0, max_r, gray, multiply);
+            fillCircle(x0, y0, max_r, gray, multiply, clip);
             return {bx0, by0, bx1, by1};
         }
 
@@ -125,13 +141,24 @@ public:
                 left = std::max(left, int(center - extent));
                 right = std::min(right, int(center + extent) + 1);
             }
-            for (int x = left; x < right; ++x) {
+            auto covers = [&](int x) {
                 float px = static_cast<float>(x) + 0.5f - x0;
                 float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
                 float dx = px - vx * t;
                 float dy = py - vy * t;
                 float r = r0 + dr * t;
-                if (dx * dx + dy * dy <= r * r) {
+                return dx * dx + dy * dy <= r * r;
+            };
+            // A constant-width capsule is convex. Find the two boundary
+            // pixels and fill their span without testing every interior pixel.
+            if (!multiply && dr == 0 && right - left >= 10) {
+                while (left < right && !covers(left)) ++left;
+                while (right > left && !covers(right - 1)) --right;
+                if (right > left) std::memset(row + left, gray, right - left);
+                continue;
+            }
+            for (int x = left; x < right; ++x) {
+                if (covers(x)) {
                     if (multiply) {
                         if (gray < row[x]) row[x] = gray;
                     } else {
@@ -255,6 +282,11 @@ public:
         int bpp = fb_depth >> 3;
         int rw = r.width();
         if (bpp == 1) {
+            if (rw == width && fb_scanline == width) {
+                auto offset = size_t(r.y0) * width;
+                std::memcpy(fb_addr + offset, pixels.data() + offset, size_t(r.height()) * width);
+                return;
+            }
             for (int y = r.y0; y < r.y1; ++y) {
                 std::memcpy(fb_addr + y * fb_scanline + r.x0,
                             pixels.data() + static_cast<size_t>(y) * width + r.x0,
@@ -295,7 +327,7 @@ inline float strokePointRadius(const Stroke& s, const StrokePoint& p, float zoom
     return std::max(0.65f, 0.5f * w * zoom);
 }
 
-inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam) {
+inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam, const RectI* clip = nullptr) {
     RectI dirty;
     if (s.points.empty()) return dirty;
     const bool mult = (s.tool == ToolType::Highlighter);
@@ -304,7 +336,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam)
     if (s.points.size() == 1) {
         Vec2 sp = cam.worldToScreen(s.points[0].x, s.points[0].y);
         float r = strokePointRadius(s, s.points[0], cam.zoom);
-        surf.fillCircle(sp.x, sp.y, r, gray, mult);
+        surf.fillCircle(sp.x, sp.y, r, gray, mult, clip);
         dirty = RectI{
             static_cast<int>(std::floor(sp.x - r - 1)),
             static_cast<int>(std::floor(sp.y - r - 1)),
@@ -317,9 +349,15 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam)
     for (size_t i = 1; i < s.points.size(); ++i) {
         Vec2 p0 = cam.worldToScreen(s.points[i - 1].x, s.points[i - 1].y);
         Vec2 p1 = cam.worldToScreen(s.points[i].x, s.points[i].y);
+        if (clip) {
+            float pad = s.base_width * cam.zoom * (mult ? 2.25f : 1.f) + 2;
+            if (std::max(p0.x, p1.x) < clip->x0 - pad || std::min(p0.x, p1.x) > clip->x1 + pad ||
+                std::max(p0.y, p1.y) < clip->y0 - pad || std::min(p0.y, p1.y) > clip->y1 + pad)
+                continue;
+        }
         float r0 = strokePointRadius(s, s.points[i - 1], cam.zoom);
         float r1 = strokePointRadius(s, s.points[i], cam.zoom);
-        dirty.include(surf.drawCapsule(p0.x, p0.y, r0, p1.x, p1.y, r1, gray, mult));
+        dirty.include(surf.drawCapsule(p0.x, p0.y, r0, p1.x, p1.y, r1, gray, mult, clip));
     }
     return dirty;
 }

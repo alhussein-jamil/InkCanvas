@@ -8,19 +8,23 @@ CXXFLAGS_ARM    = $(CXXFLAGS_COMMON) -Wno-psabi -march=armv7-a -mfpu=neon-vfpv4 
 
 BUILD_DIR = build
 
-.PHONY: all test pb1030 qemu-test icons check-icons clean
+.PHONY: all test bench pb1030 qemu-test icons check-icons clean
 
 all: test pb1030 qemu-test check-icons
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
+bench: $(BUILD_DIR)
+	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/bench_input.cpp src/core/image.cpp -o $(BUILD_DIR)/bench_input
+	./$(BUILD_DIR)/bench_input
+
 test: $(BUILD_DIR)
-	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/test_core.cpp -o $(BUILD_DIR)/test_core
+	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/test_core.cpp src/core/image.cpp -o $(BUILD_DIR)/test_core
 	./$(BUILD_DIR)/test_core
 
 pb1030: $(BUILD_DIR)
-	$(CXX_ARM) $(CXXFLAGS_ARM) src/platform/main_pocketbook.cpp -o $(BUILD_DIR)/InkCanvas.bin -ldl -lm
+	$(CXX_ARM) $(CXXFLAGS_ARM) src/platform/main_pocketbook.cpp src/core/image.cpp -o $(BUILD_DIR)/InkCanvas.bin -ldl -lm
 	arm-linux-gnueabihf-strip --strip-unneeded $(BUILD_DIR)/InkCanvas.bin
 	cp scripts/InkCanvas.app $(BUILD_DIR)/InkCanvas.app
 	chmod +x $(BUILD_DIR)/InkCanvas.app
@@ -32,6 +36,8 @@ qemu-test: pb1030
 		-march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard -static-libstdc++ -static-libgcc \
 		-Isrc src/tests/mock_inkview.cpp -o $(BUILD_DIR)/libinkview_mock/libinkview.so
 	rm -rf /tmp/inkcanvas_qemu_test
+	mkdir -p /tmp/inkcanvas_qemu_test/Images
+	cp assets/desktop_app_inkcanvas.bmp /tmp/inkcanvas_qemu_test/Images/example.bmp
 	qemu-arm -L /usr/arm-linux-gnueabihf \
 		-E LD_LIBRARY_PATH=$(CURDIR)/$(BUILD_DIR)/libinkview_mock \
 		-E INKCANVAS_DATA_DIR=/tmp/inkcanvas_qemu_test \

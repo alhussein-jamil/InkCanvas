@@ -40,7 +40,14 @@ void iv_global_gesture_set_state(int area, int flags) {
 void SetPanelType(int type) {
     panel = type;
 }
-void OpenKeyboard(const char *, char *text, int size, int, void (*done)(char *)) {
+void OpenKeyboard(const char *caption, char *text, int size, int, void (*done)(char *)) {
+    if (std::strcmp(caption, "Canvas text") == 0) {
+        assert(size == 120);
+        ++keyboardCalls;
+        std::strcpy(text, "x^2 + 2");
+        done(text);
+        return;
+    }
     assert(size >= 20);
     std::strcpy(text, keyboardCalls++ ? "Revision" : "Lab notes");
     done(text);
@@ -200,21 +207,62 @@ void InkViewMain(IvHandler handler) {
     }
     assert(palm_ink == 0);
 
+    // Outside pen debounce, a hand splitting into two contacts used to
+    // toggle the dock or change zoom before the next pen-down.
+    usleep(220000);
+    const auto beforePalm = g_fb_mem;
+    for (int n : {1,0,2,0,2,3,0}) {
+        std::memset(g_mt_frame,0,sizeof(g_mt_frame));
+        for (int slot = 0; slot < (n == 3 ? 2 : n); ++slot) {
+            g_mt_frame[slot].devtype = 1;
+            g_mt_frame[slot].active = true;
+            g_mt_frame[slot].x = 600 + slot * (n == 3 ? 350 : 100);
+            g_mt_frame[slot].y = 1200;
+        }
+        handler(kEvtMtSync,0,0);
+        assert(g_fb_mem == beforePalm);
+    }
+    std::puts("[QEMU-ARM PASS] Resting hand, split contacts and false pinch leave the framebuffer unchanged");
+
     // Reveal the tools and open the menu.
-    handler(kEvtKeyPress, 23, 0);
+    int beforeMenu = g_fast_calls;
+    auto fingerTap = [&](int x, int y) {
+        std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
+        g_mt_frame[0].devtype = 1;
+        g_mt_frame[0].x = x;
+        g_mt_frame[0].y = y;
+        g_mt_frame[0].active = true;
+        handler(kEvtMtSync, 0, 0);
+        g_mt_frame[0].active = false;
+        handler(kEvtMtSync, 0, 0);
+    };
+    fingerTap(702,1850);
+    auto dock = g_fb_mem;
+    fingerTap(1134,1831);
+    assert(g_fb_mem[1150*stride+505] == 0); // Gestures selected.
+    fingerTap(395,1170);
+    assert(g_fb_mem[1150*stride+345] == 0); // Pen only selected.
+    fingerTap(1134,1831);
+    assert(g_fb_mem == dock);
+    fingerTap(1134,1831);
+    fingerTap(548,1170);
+    assert(g_fb_mem[1150*stride+505] == 0);
+    fingerTap(1134,1831);
+    assert(g_fb_mem == dock);
+    std::puts("[QEMU-ARM PASS] Finger toolbar, Settings and switching out of Pen only");
     std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
     g_mt_frame[0].active = true;
-    g_mt_frame[0].x = kW - 60;
+    g_mt_frame[0].x = 1212;
     g_mt_frame[0].y = kH - 60;
     g_mt_frame[0].devtype = 2;
     g_mt_frame[0].timems = 2500;
     handler(kEvtMtSync, 0, 0);
     g_mt_frame[0].active = false;
     handler(kEvtMtSync, 0, 0);
-    assert(g_partial_calls >= 2);
-    assert(g_fb_mem[1041 * stride + 558] == 0);
+    assert(g_fast_calls >= beforeMenu + 2);
+    assert(g_fb_mem[1628 * stride + 587] == 0);
     // Dismiss menu, select Line, draw a preview and release.
-    for (auto x : {kW - 60, 380, 350}) {
+    for (auto x : {1212, 444, 350}) {
         g_mt_frame[0].active = true;
         g_mt_frame[0].devtype = 2;
         g_mt_frame[0].x = x;
@@ -243,14 +291,16 @@ void InkViewMain(IvHandler handler) {
         g_mt_frame[0].active = false;
         handler(kEvtMtSync, 0, 0);
     };
-    tap(1242, 1810);
-    tap(403, 970);  // Enable finger drawing after digitizer detection.
-    tap(1041, 970); // Brush eraser.
-    tap(1242, 1810);
-    tap(260, 1810);
+    tap(1134, 1831);
+    tap(694, 1170);  // Enable finger drawing after digitizer detection.
+    tap(1014, 1170); // Brush eraser.
+    tap(1134, 1831);
+    tap(348, 1831);
     usleep(220000); // Wait for pen-lift palm rejection.
     g_mt_frame[0].devtype = 1;
+    int beforeErase = g_handwrite_calls;
     tap(600, 800);
+    assert(g_handwrite_calls == beforeErase + 1);
     auto inkAt = [&](int x) { return g_fb_mem[800 * stride + x] == 0; };
     assert(!inkAt(600) && inkAt(550) && inkAt(650));
     for (int sign : {-1, 1}) {
@@ -272,11 +322,34 @@ void InkViewMain(IvHandler handler) {
     }
     std::puts("[QEMU-ARM PASS] Finger brush erase, top undo and bottom redo on the framebuffer");
     g_mt_frame[0].devtype = 2;
-    tap(1340, 1810);
-    tap(558, 1064);
-    tap(1340, 1810);
-    tap(847, 1064);
+    tap(1212, 1831);
+    tap(587, 1647);
+    tap(1212, 1831);
+    tap(818, 1570);
     assert(keyboardCalls == 2);
+    tap(704, 1831);
+    tap(523, 1688);
+    assert(keyboardCalls == 3);
+    tap(430,360);
+    tap(1176, 1831);
+    auto dark = [&](int x, int y, int w, int h) {
+        int n = 0;
+        for (int j = y; j < y+h; ++j)
+            for (int i = x; i < x+w; ++i)
+                n += g_fb_mem[j*stride+i] < 60;
+        return n;
+    };
+    assert(dark(330,320,200,80) > 80);
+    tap(704, 1831);
+    tap(702, 1688);
+    tap(702, 1728);
+    tap(1176, 1831);
+    assert(dark(649,808,106,128) > 150);
+    tap(877, 1831);
+    assert(dark(649,808,106,128) == 0);
+    tap(958, 1831);
+    assert(dark(649,808,106,128) > 150);
+    std::puts("[QEMU-ARM PASS] Native label keyboard, image import, placement, undo and redo");
     // Trigger clean hide + exit (auto-save)
     handler(kEvtHide, 0, 0);
     assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);

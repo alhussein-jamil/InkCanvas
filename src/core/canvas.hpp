@@ -1,6 +1,7 @@
 #pragma once
 
 #include "rasterizer.hpp"
+#include "objects.hpp"
 #include "shape_snap.hpp"
 #include "spatial_index.hpp"
 #include "types.hpp"
@@ -20,7 +21,10 @@ struct HistoryAction {
         AddStrokes,
         RemoveStrokes,
         TranslateStrokes,
+        Items,
     };
+    std::vector<BoardItem> items;
+    RectF itemBounds;
     Kind kind = Kind::AddStrokes;
     std::vector<Stroke> strokes;      // for Add / Remove
     std::vector<uint32_t> stroke_ids; // for Translate
@@ -33,6 +37,37 @@ public:
     Camera camera;
     TemplateType bg_template = TemplateType::DotGrid;
     std::vector<Bookmark> bookmarks;
+
+    static constexpr size_t maxItems = 64, maxPixels = 12 * 1024 * 1024;
+    std::vector<BoardItem> items;
+
+    // index == size appends. A null replacement deletes the selected item.
+    bool changeItem(size_t index, const BoardItem* replacement) {
+        if (index > items.size() || (index == items.size() && (!replacement || index >= maxItems)))
+            return false;
+        size_t pixels = replacement ? replacement->bitmap->pixels.size() : 0;
+        for (size_t i = 0; i < items.size(); ++i)
+            if (i != index) pixels += items[i].bitmap->pixels.size();
+        if (pixels > maxPixels) return false;
+        HistoryAction act;
+        act.kind = HistoryAction::Kind::Items;
+        act.items = items;
+        if (index < items.size()) act.itemBounds = items[index].bounds();
+        if (replacement) {
+            act.itemBounds.include(replacement->bounds());
+            if (index < items.size()) items[index] = *replacement;
+            else if (!replacement->text.empty()) items.push_back(*replacement);
+            else {
+                // A reference added later must never hide an existing label.
+                auto firstLabel = std::find_if(items.begin(), items.end(),
+                    [](const BoardItem& item) { return !item.text.empty(); });
+                items.insert(firstLabel, *replacement);
+            }
+        } else items.erase(items.begin() + index);
+        pushUndo(std::move(act));
+        dirty_flag = true;
+        return true;
+    }
 
     bool dirty_flag = false; // unsaved changes
 
@@ -48,10 +83,12 @@ public:
     }
 
     void clearAll(bool record_undo = true) {
-        if (stroke_order_.empty()) return;
+        if (stroke_order_.empty() && items.empty()) return;
         if (record_undo) {
             HistoryAction act;
             act.kind = HistoryAction::Kind::RemoveStrokes;
+            act.items = items;
+            for (auto& obj : items) act.itemBounds.include(obj.bounds());
             act.strokes.reserve(stroke_order_.size());
             for (uint32_t id : stroke_order_) {
                 auto it = strokes_.find(id);
@@ -59,6 +96,7 @@ public:
             }
             pushUndo(std::move(act));
         }
+        items.clear();
         strokes_.clear();
         stroke_order_.clear();
         index_.clear();
@@ -67,6 +105,7 @@ public:
     }
 
     void resetEmpty() {
+        items.clear();
         strokes_.clear();
         stroke_order_.clear();
         index_.clear();
@@ -139,17 +178,34 @@ public:
         std::unordered_set<uint32_t> pieces;
     };
 
-    RectF eraseSample(Erasure& drag, Vec2 center, float radius, bool brush) {
-        RectF affected;
-        auto removed = eraseAt(center, radius, false);
-        for (auto& s : removed) {
+    // One spatial query and at most one split per stroke per input batch.
+    RectF eraseBatch(Erasure& drag, const std::vector<Vec2>& centers, float radius, bool brush) {
+        RectF area, affected;
+        for (auto p : centers) area.include(p.x, p.y, radius);
+        std::vector<uint32_t> ids;
+        index_.query(area, ids);
+        for (auto id : ids) {
+            auto& source = strokes_.at(id);
+            if (!source.bounds.intersects(area)) continue;
+            bool hit = false;
+            for (auto p : centers) {
+                if (hitTestStroke(source, p, radius)) {
+                    hit = true;
+                    break;
+                }
+            }
+            if (!hit) continue;
+            Stroke s = std::move(source);
+            removeStrokeInternal(id);
+            dirty_flag = true;
             if (brush) {
-                cutStroke(s, center, radius + s.base_width * .6f, drag);
-                affected.include(center.x, center.y, radius + s.base_width * 3);
+                cutStroke(s, centers, radius + s.base_width * .6f, drag);
+                affected.include(area.x0, area.y0, s.base_width * 3);
+                affected.include(area.x1, area.y1, s.base_width * 3);
             } else {
                 affected.include(s.bounds);
             }
-            if (!drag.pieces.erase(s.id))
+            if (!drag.pieces.erase(id))
                 drag.originals.push_back(std::move(s));
         }
         return affected;
@@ -273,8 +329,10 @@ public:
     RectF historyBounds(bool redo) const {
         const auto& stack = redo ? redo_stack_ : undo_stack_;
         RectF r;
-        if (!stack.empty())
+        if (!stack.empty()) {
+            r.include(stack.back().itemBounds);
             for (const auto& s : stack.back().strokes) r.include(s.bounds);
+        }
         return r;
     }
 
@@ -282,6 +340,7 @@ public:
         if (undo_stack_.empty()) return false;
         HistoryAction act = std::move(undo_stack_.back());
         undo_stack_.pop_back();
+        if (!act.itemBounds.empty()) items.swap(act.items);
         if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
@@ -299,6 +358,7 @@ public:
         if (redo_stack_.empty()) return false;
         HistoryAction act = std::move(redo_stack_.back());
         redo_stack_.pop_back();
+        if (!act.itemBounds.empty()) items.swap(act.items);
         if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) restoreStrokeInternal(s);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
@@ -315,6 +375,7 @@ public:
     RectF contentBounds() const {
         RectF bb;
         for (const auto& kv : strokes_) bb.include(kv.second.bounds);
+        for (const auto& item : items) bb.include(item.bounds());
         return bb;
     }
 
@@ -336,11 +397,13 @@ public:
     }
 
     // Render full or clipped viewport into `surf` using SpatialIndex O(k) query
-    void render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr) const {
+    void render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr, int skipItem = -1) const {
         RectI r = clip.clipped(surf.width, surf.height);
         if (r.empty()) return;
 
         surf.drawTemplate(bg_template, camera, r);
+        for (size_t i = 0; i < items.size(); ++i)
+            if (int(i) != skipItem) items[i].draw(surf, camera, r);
 
         RectF world_clip;
         Vec2 w0 = camera.screenToWorld(static_cast<float>(r.x0), static_cast<float>(r.y0));
@@ -352,21 +415,23 @@ public:
         index_.query(world_clip, visible_ids);
 
         // Preserve draw order (ascending id approximates creation order nicely & fast)
-        std::sort(visible_ids.begin(), visible_ids.end());
+        if (!std::is_sorted(visible_ids.begin(), visible_ids.end()))
+            std::sort(visible_ids.begin(), visible_ids.end());
 
+        const RectI* clipPixels = r.width() == surf.width && r.height() == surf.height ? nullptr : &r;
         // Pass 1: highlighters underneath
         for (uint32_t id : visible_ids) {
             auto it = strokes_.find(id);
             if (it == strokes_.end() || it->second.tool != ToolType::Highlighter) continue;
             if (!it->second.bounds.intersects(world_clip)) continue;
-            rasterizeStroke(surf, it->second, camera);
+            rasterizeStroke(surf, it->second, camera, clipPixels);
         }
         // Pass 2: opaque ink strokes on top
         for (uint32_t id : visible_ids) {
             auto it = strokes_.find(id);
             if (it == strokes_.end() || it->second.tool == ToolType::Highlighter) continue;
             if (!it->second.bounds.intersects(world_clip)) continue;
-            rasterizeStroke(surf, it->second, camera);
+            rasterizeStroke(surf, it->second, camera, clipPixels);
         }
 
         if (active_stroke && !active_stroke->points.empty()) {
@@ -386,10 +451,14 @@ public:
     }
 
 private:
-    // Clip each segment against the circular nib, including two-point
-    // lines whose endpoints both lie outside it.
-    void cutStroke(const Stroke& s, Vec2 center, float radius, Erasure& drag) {
+    // Union the erased intervals along each original segment. A single
+    // batch can cross a long line several times in either direction.
+    void cutStroke(const Stroke& s, const std::vector<Vec2>& centers, float radius, Erasure& drag) {
+        if (s.points.size() == 1) return;
+        RectF area;
+        for (auto p : centers) area.include(p.x, p.y, radius);
         Stroke part;
+        part.points.reserve(s.points.size());
         auto emit = [&] {
             if (part.points.empty()) return;
             part.tool = s.tool;
@@ -398,29 +467,46 @@ private:
             drag.pieces.insert(addStroke(std::move(part), false));
             part = {};
         };
+        std::vector<std::pair<float, float>> cuts;
         const float rr = radius * radius;
-        const auto& start = s.points.front();
-        if ((Vec2{start.x, start.y} - center).lengthSq() > rr)
-            part.points.push_back(start);
         for (size_t i = 1; i < s.points.size(); ++i) {
-            auto a = s.points[i - 1], b = s.points[i];
-            Vec2 v{b.x - a.x, b.y - a.y}, d{center.x - a.x, center.y - a.y};
+            const auto& a = s.points[i - 1];
+            const auto& b = s.points[i];
+            Vec2 v{b.x - a.x, b.y - a.y};
             float length2 = v.lengthSq();
-            float t = length2 > 0 ? (v.x*d.x + v.y*d.y) / length2 : 0;
-            if ((d - v * std::clamp(t, 0.f, 1.f)).lengthSq() >= rr) {
+            if (length2 == 0) continue;
+            cuts.clear();
+            if (std::max(a.x,b.x) >= area.x0 && std::min(a.x,b.x) <= area.x1 &&
+                std::max(a.y,b.y) >= area.y0 && std::min(a.y,b.y) <= area.y1) {
+                for (auto p : centers) {
+                    Vec2 d{p.x - a.x, p.y - a.y};
+                    float t = (v.x*d.x + v.y*d.y) / length2;
+                    if ((d - v * std::clamp(t, 0.f, 1.f)).lengthSq() >= rr) continue;
+                    float half = std::sqrt(std::max(0.f, rr - (d - v*t).lengthSq()) / length2);
+                    cuts.emplace_back(std::max(0.f, t - half), std::min(1.f, t + half));
+                }
+            }
+            if (cuts.empty()) {
+                if (part.points.empty()) part.points.push_back(a);
                 part.points.push_back(b);
                 continue;
             }
-            if (length2 == 0) continue;
-            float half = std::sqrt(std::max(0.f, rr - (d - v*t).lengthSq()) / length2);
             auto at = [&](float u) {
                 return StrokePoint{a.x + u*v.x, a.y + u*v.y,
                     uint16_t(std::lround(a.pressure + u*(b.pressure - a.pressure))), 0};
             };
-            if (t - half > 0) part.points.push_back(at(t - half));
-            emit();
-            if (t + half < 1) {
-                part.points.push_back(at(t + half));
+            std::sort(cuts.begin(), cuts.end());
+            float start = 0;
+            for (auto [lo, hi] : cuts) {
+                if (lo > start) {
+                    if (part.points.empty()) part.points.push_back(at(start));
+                    part.points.push_back(at(lo));
+                }
+                emit();
+                start = std::max(start, hi);
+            }
+            if (start < 1) {
+                part.points.push_back(at(start));
                 part.points.push_back(b);
             }
         }
@@ -500,6 +586,23 @@ private:
         }
         undo_stack_.push_back(std::move(act));
         redo_stack_.clear();
+        // Keep deleted photos from pinning unbounded memory in history.
+        if (!undo_stack_.back().itemBounds.empty()) {
+            std::unordered_set<const Surface8*> seen;
+            size_t bytes = 0;
+            auto account = [&](const auto& list) {
+                for (auto& item : list)
+                    if (seen.insert(item.bitmap.get()).second) bytes += item.bitmap->pixels.size();
+            };
+            account(items);
+            for (size_t n = undo_stack_.size(); n > 0; --n) {
+                account(undo_stack_[n-1].items);
+                if (bytes > maxPixels * 2) {
+                    undo_stack_.erase(undo_stack_.begin(), undo_stack_.begin() + n);
+                    break;
+                }
+            }
+        }
     }
 
     uint32_t next_id_ = 1;
