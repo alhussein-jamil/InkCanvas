@@ -36,6 +36,51 @@ static void testSpatialIndexAndPerf() {
     assert(render_ms < 200);
 }
 
+static void testNotesPaginationRedraw() {
+    char dir[] = "/tmp/inkcanvas_pagination_test_XXXXXX";
+    char* created = mkdtemp(dir);
+    assert(created);
+    {
+        InkCanvasApp app;
+        app.init(1404, 1872, dir);
+        for (int count : {7, 9, 10, 12, 13}) {
+            app.ui.notes.clear();
+            for (int i = 0; i < count; ++i)
+                app.ui.notes.push_back({"note_" + std::to_string(i), "Note " + std::to_string(i), "", nullptr});
+            app.ui.hidden = false;
+            app.ui.panel = Controls::Panel::Menu;
+            app.ui.page = 0;
+            app.ui.hint.clear();
+            app.rebuildFull();
+            app.consumeRefresh();
+            int64_t t = 1000;
+            auto turnPage = [&](int action, int expectedPage) {
+                int oldTop = app.ui.panelTop(Controls::Panel::Menu);
+                auto it = std::find_if(app.ui.buttons.begin(), app.ui.buttons.end(),
+                                       [&](const auto& button) { return button.action == action; });
+                assert(it != app.ui.buttons.end());
+                float x = float(it->rect.x0 + it->rect.x1) / 2;
+                float y = float(it->rect.y0 + it->rect.y1) / 2;
+                app.onPointerFrame({{0, true, x, y, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
+                app.onPointerFrame({}, t + 20);
+                t += 100;
+                assert(app.ui.page == expectedPage);
+                auto refresh = app.consumeRefresh();
+                assert(refresh.rect.y0 <= std::min(oldTop, app.ui.panelTop(Controls::Panel::Menu)));
+                auto incremental = app.surface.pixels;
+                app.rebuildFull();
+                assert(incremental == app.surface.pixels);
+                app.consumeRefresh();
+            };
+            int lastPage = (count - 1) / Controls::notesPageSize;
+            for (int page = 1; page <= lastPage; ++page) turnPage(Controls::Next, page);
+            for (int page = lastPage - 1; page >= 0; --page) turnPage(Controls::Previous, page);
+        }
+    }
+    std::filesystem::remove_all(dir);
+    std::puts("[PASS] Notes pagination redraws old and new page bounds");
+}
+
 static void testLassoToolbar() {
     char dir[] = "/tmp/inkcanvas_lasso_test_XXXXXX";
     char* created = mkdtemp(dir);
@@ -626,6 +671,7 @@ static void testRobustnessAndStress() {
 
 int main() {
     testSpatialIndexAndPerf();
+    testNotesPaginationRedraw();
     testLassoToolbar();
     testAllFiveBrushesAndSixShapes();
     testUnifiedGesturesAndPalmRejection();

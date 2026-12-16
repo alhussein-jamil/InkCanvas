@@ -750,6 +750,7 @@ private:
         using Panel = Controls::Panel;
         bool hadHint = !ui.hint.empty();
         Panel old = ui.panel;
+        int oldPanelTop = ui.panelTop(old);
         ui.panel = Panel::None;
         ui.hint.clear();
         expire = 0;
@@ -1100,7 +1101,7 @@ private:
         if (!hadHint && ui.hint.empty() &&
             action != Controls::New && action != art::Fit &&
             action != Controls::Smaller && action != Controls::Actual && action != Controls::Larger) {
-            int y = std::min(ui.panelTop(old), ui.panelTop(ui.panel));
+            int y = std::min(oldPanelTop, ui.panelTop(ui.panel));
             y = std::min(y, surface.height - ui.dockHeight() - 16);
             canvas.render(surface, {0, y, surface.width, surface.height});
             overlay();
