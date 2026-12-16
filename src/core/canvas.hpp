@@ -2,7 +2,6 @@
 
 #include "rasterizer.hpp"
 #include "objects.hpp"
-#include "shape_snap.hpp"
 #include "spatial_index.hpp"
 #include "types.hpp"
 
@@ -411,23 +410,22 @@ public:
         world_clip.include(w0.x, w0.y, 16.0f / camera.zoom);
         world_clip.include(w1.x, w1.y, 16.0f / camera.zoom);
 
-        std::vector<uint32_t> visible_ids;
-        index_.query(world_clip, visible_ids);
+        index_.query(world_clip, visible_ids_scratch_);
 
         // Preserve draw order (ascending id approximates creation order nicely & fast)
-        if (!std::is_sorted(visible_ids.begin(), visible_ids.end()))
-            std::sort(visible_ids.begin(), visible_ids.end());
+        if (!std::is_sorted(visible_ids_scratch_.begin(), visible_ids_scratch_.end()))
+            std::sort(visible_ids_scratch_.begin(), visible_ids_scratch_.end());
 
         const RectI* clipPixels = r.width() == surf.width && r.height() == surf.height ? nullptr : &r;
         // Pass 1: highlighters underneath
-        for (uint32_t id : visible_ids) {
+        for (uint32_t id : visible_ids_scratch_) {
             auto it = strokes_.find(id);
             if (it == strokes_.end() || it->second.tool != ToolType::Highlighter) continue;
             if (!it->second.bounds.intersects(world_clip)) continue;
             rasterizeStroke(surf, it->second, camera, clipPixels);
         }
         // Pass 2: opaque ink strokes on top
-        for (uint32_t id : visible_ids) {
+        for (uint32_t id : visible_ids_scratch_) {
             auto it = strokes_.find(id);
             if (it == strokes_.end() || it->second.tool == ToolType::Highlighter) continue;
             if (!it->second.bounds.intersects(world_clip)) continue;
@@ -609,6 +607,7 @@ private:
     std::unordered_map<uint32_t, Stroke> strokes_;
     std::vector<uint32_t> stroke_order_;
     SpatialIndex index_;
+    mutable std::vector<uint32_t> visible_ids_scratch_;
     std::unordered_set<uint32_t> selected_ids_;
     std::vector<HistoryAction> undo_stack_;
     std::vector<HistoryAction> redo_stack_;

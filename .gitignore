@@ -1,5 +1,7 @@
 /backup/
 /build/
+__pycache__/
+*.pyc
 *.o
 *.d
 *.tmp

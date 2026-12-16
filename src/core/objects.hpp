@@ -32,22 +32,44 @@ struct BoardItem {
         int x0 = std::max(box.x0, clip.x0), x1 = std::min(box.x1, clip.x1);
         int y0 = std::max(box.y0, clip.y0), y1 = std::min(box.y1, clip.y1);
         if (x1 <= x0 || y1 <= y0) return;
-        // Fixed-point sampling keeps division out of the per-pixel loop.
-        int64_t step = (int64_t(bitmap->width) << 24) / box.width();
-        for (int y = y0; y < y1; ++y) {
-            int sy = int(int64_t(y - box.y0) * bitmap->height / box.height());
-            auto src = bitmap->pixels.data() + sy * bitmap->width;
-            auto row = dst.pixels.data() + y * dst.width;
-            if (text.empty() && box.width() == bitmap->width) {
-                std::memcpy(row + x0, src + (x0 - box.x0), x1 - x0);
+        const int bw = bitmap->width;
+        const int bh = bitmap->height;
+        const int boxW = box.width();
+        const int boxH = box.height();
+        const bool opaque = text.empty();
+
+        // Fast 1:1 path: direct row memcpy when unscaled
+        if (opaque && boxW == bw && boxH == bh) {
+            const int dx = x0 - box.x0;
+            const size_t span = static_cast<size_t>(x1 - x0);
+            for (int y = y0; y < y1; ++y) {
+                const uint8_t* src = bitmap->pixels.data() + static_cast<size_t>(y - box.y0) * bw + dx;
+                uint8_t* row = dst.pixels.data() + static_cast<size_t>(y) * dst.width + x0;
+                std::memcpy(row, src, span);
+            }
+            return;
+        }
+
+        // Pure 32-bit 16.16 fixed-point sampling: zero divisions in both Y and X loops on ARMv7
+        const uint32_t stepX = (static_cast<uint32_t>(bw) << 16) / static_cast<uint32_t>(boxW);
+        const uint32_t stepY = (static_cast<uint32_t>(bh) << 16) / static_cast<uint32_t>(boxH);
+        uint32_t v = static_cast<uint32_t>(y0 - box.y0) * stepY;
+        const uint32_t uStart = static_cast<uint32_t>(x0 - box.x0) * stepX;
+
+        for (int y = y0; y < y1; ++y, v += stepY) {
+            int sy = std::min(bh - 1, static_cast<int>(v >> 16));
+            const uint8_t* src = bitmap->pixels.data() + static_cast<size_t>(sy) * bw;
+            uint8_t* row = dst.pixels.data() + static_cast<size_t>(y) * dst.width;
+            if (opaque && boxW == bw) {
+                std::memcpy(row + x0, src + (x0 - box.x0), static_cast<size_t>(x1 - x0));
                 continue;
             }
-            int64_t u = (x0 - box.x0) * step;
-            if (text.empty()) {
-                for (int x = x0; x < x1; ++x, u += step) row[x] = src[u >> 24];
+            uint32_t u = uStart;
+            if (opaque) {
+                for (int x = x0; x < x1; ++x, u += stepX) row[x] = src[u >> 16];
             } else {
-                for (int x = x0; x < x1; ++x, u += step)
-                    row[x] = std::min(row[x], src[u >> 24]);
+                for (int x = x0; x < x1; ++x, u += stepX)
+                    row[x] = std::min(row[x], src[u >> 16]);
             }
         }
     }

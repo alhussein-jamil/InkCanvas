@@ -1,6 +1,5 @@
 #pragma once
 
-#include "bitmap_font.hpp"
 #include "types.hpp"
 
 #include <algorithm>
@@ -185,30 +184,6 @@ public:
         }
     }
 
-    void drawText(int x, int y, const char* text, int scale, uint8_t gray) {
-        if (!text || scale < 1) return;
-        int cx = x;
-        for (const char* p = text; *p; ++p) {
-            const uint8_t* g = glyph8x8(*p);
-            for (int row = 0; row < 8; ++row) {
-                uint8_t bits = g[row];
-                if (!bits) continue;
-                for (int col = 0; col < 8; ++col) {
-                    if (bits & (1u << col)) {
-                        fillRect(cx + col * scale, y + row * scale,
-                                 cx + (col + 1) * scale, y + (row + 1) * scale, gray);
-                    }
-                }
-            }
-            cx += 8 * scale;
-        }
-    }
-
-    int measureTextWidth(const char* text, int scale) const {
-        if (!text) return 0;
-        return static_cast<int>(std::strlen(text)) * 8 * scale;
-    }
-
     // Draw infinite world-space background template clipped to dirty screen rect
     void drawTemplate(TemplateType tpl, const Camera& cam, const RectI& clip) {
         RectI r = clip.clipped(width, height);
@@ -346,18 +321,27 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
         return dirty;
     }
 
+    const bool uniformRadius = (s.tool != ToolType::Fountain);
+    const float constR = uniformRadius ? strokePointRadius(s, s.points[0], cam.zoom) : 0.0f;
+    const float clipPad = clip ? (s.base_width * cam.zoom * (mult ? 2.25f : 1.0f) + 2.0f) : 0.0f;
+    const float cx = cam.x, cy = cam.y, cz = cam.zoom;
+
+    float prevX = (s.points[0].x - cx) * cz;
+    float prevY = (s.points[0].y - cy) * cz;
+    float prevR = uniformRadius ? constR : strokePointRadius(s, s.points[0], cz);
+
     for (size_t i = 1; i < s.points.size(); ++i) {
-        Vec2 p0 = cam.worldToScreen(s.points[i - 1].x, s.points[i - 1].y);
-        Vec2 p1 = cam.worldToScreen(s.points[i].x, s.points[i].y);
-        if (clip) {
-            float pad = s.base_width * cam.zoom * (mult ? 2.25f : 1.f) + 2;
-            if (std::max(p0.x, p1.x) < clip->x0 - pad || std::min(p0.x, p1.x) > clip->x1 + pad ||
-                std::max(p0.y, p1.y) < clip->y0 - pad || std::min(p0.y, p1.y) > clip->y1 + pad)
-                continue;
+        float curX = (s.points[i].x - cx) * cz;
+        float curY = (s.points[i].y - cy) * cz;
+        float curR = uniformRadius ? constR : strokePointRadius(s, s.points[i], cz);
+        if (!clip ||
+            !(std::max(prevX, curX) < clip->x0 - clipPad || std::min(prevX, curX) > clip->x1 + clipPad ||
+              std::max(prevY, curY) < clip->y0 - clipPad || std::min(prevY, curY) > clip->y1 + clipPad)) {
+            dirty.include(surf.drawCapsule(prevX, prevY, prevR, curX, curY, curR, gray, mult, clip));
         }
-        float r0 = strokePointRadius(s, s.points[i - 1], cam.zoom);
-        float r1 = strokePointRadius(s, s.points[i], cam.zoom);
-        dirty.include(surf.drawCapsule(p0.x, p0.y, r0, p1.x, p1.y, r1, gray, mult, clip));
+        prevX = curX;
+        prevY = curY;
+        prevR = curR;
     }
     return dirty;
 }

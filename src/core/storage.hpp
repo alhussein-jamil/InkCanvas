@@ -20,6 +20,31 @@ public:
     static constexpr uint32_t kMagic = 0x434B4E49u; // "INKC"
     static constexpr uint32_t kVersion = 1;
 
+    // Atomic text write (temp + flush + rename) so power loss never truncates metadata on FAT32
+    static bool writeTextAtomic(const std::string& path, const std::string& content) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path p(path);
+        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+        std::string tmp = path + ".tmp";
+        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        out.write(content.data(), static_cast<std::streamsize>(content.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp, ec);
+            return false;
+        }
+        out.close();
+        fs::rename(tmp, path, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            return false;
+        }
+        return true;
+    }
+
     static bool saveNotebook(const std::string& path, const Canvas& canvas) {
         namespace fs = std::filesystem;
         std::error_code ec;
@@ -196,7 +221,10 @@ public:
             bb.x0 -= 32.0f; bb.y0 -= 32.0f;
             bb.x1 += 32.0f; bb.y1 += 32.0f;
         }
-        std::ofstream out(path, std::ios::trunc);
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string tmp_path = path + ".tmp";
+        std::ofstream out(tmp_path, std::ios::trunc);
         if (!out) return false;
 
         out << std::fixed << std::setprecision(1);
@@ -268,16 +296,43 @@ public:
         emitPass(true);
         emitPass(false);
         out << "</svg>\n";
-        return out.good();
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        out.close();
+        fs::rename(tmp_path, path, ec);
+        if (ec) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        return true;
     }
 
-    // Zero-dependency 8-bit grayscale PNG exporter (stored DEFLATE blocks + CRC32 + Adler32)
+    // Zero-dependency 8-bit grayscale PNG exporter (atomic write via .tmp + rename)
     static bool exportPNG(const std::string& path, const Surface8& surf) {
         if (surf.width <= 0 || surf.height <= 0 || surf.pixels.empty()) return false;
-        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::string tmp_path = path + ".tmp";
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
         if (!out) return false;
-
-        return writePNG(out, surf);
+        bool ok = writePNG(out, surf);
+        out.flush();
+        ok = ok && out.good();
+        out.close();
+        if (!ok) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        fs::rename(tmp_path, path, ec);
+        if (ec) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        return true;
     }
 
     static bool writePNG(std::ostream& out, const Surface8& surf) {
