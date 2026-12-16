@@ -20,32 +20,59 @@ bool g_seen_mtsync = false;
 IvCanvas* framebuffer = nullptr;
 bool visible = false;
 
-// InkView handles system swipes before dispatching pointer events to the app.
-// Save each edge separately. They can have different indicator settings.
-constexpr int disabled = 0;
-constexpr int enabledVisible = 3;
-int savedEdgeFlags[2] = {-1, -1};
+// Manages PocketBook system top (notification bar) and bottom (home) edge gestures.
+// Blocks system edges ONLY while actively drawing (stylus down/debounce or finger-draw mode),
+// leaving finger edge swipes enabled whenever the user is navigating/idle.
+class EdgeGestureGuard {
+public:
+    static constexpr int kDisabled = 0;
+    static constexpr int kEnabledVisible = 3;
 
-void claimEdges() {
-    if (!g_iv.GetGestureFlags || !g_iv.SetGestureState)
-        return;
-    for (int area = 0; area < 2; ++area) {
-        int flags = g_iv.GetGestureFlags(area, enabledVisible);
-        if (savedEdgeFlags[area] < 0)
-            savedEdgeFlags[area] = flags;
-        if (flags != disabled)
-            g_iv.SetGestureState(area, disabled);
+    void capture(const InkViewAPI& iv) {
+        if (!iv.GetGestureFlags) return;
+        for (int area = 0; area < 2; ++area) {
+            if (savedFlags_[area] < 0)
+                savedFlags_[area] = iv.GetGestureFlags(area, kEnabledVisible);
+        }
     }
-}
 
-void releaseEdges() {
-    for (int area = 0; area < 2; ++area) {
-        if (savedEdgeFlags[area] < 0)
-            continue;
-        g_iv.SetGestureState(area, savedEdgeFlags[area]);
-        savedEdgeFlags[area] = -1;
+    void setBlocked(const InkViewAPI& iv, bool block) {
+        if (!iv.SetGestureState) {
+            blocked_ = block;
+            return;
+        }
+        capture(iv);
+        if (applied_ && blocked_ == block) return;
+        blocked_ = block;
+        applied_ = true;
+        for (int area = 0; area < 2; ++area) {
+            if (savedFlags_[area] < 0) continue;
+            int desired = block ? kDisabled : savedFlags_[area];
+            iv.SetGestureState(area, desired);
+        }
     }
-}
+
+    void restore(const InkViewAPI& iv) {
+        if (!iv.SetGestureState) return;
+        for (int area = 0; area < 2; ++area) {
+            if (savedFlags_[area] < 0) continue;
+            iv.SetGestureState(area, savedFlags_[area]);
+            savedFlags_[area] = -1;
+        }
+        blocked_ = false;
+        applied_ = false;
+    }
+
+    bool isBlocked() const { return blocked_; }
+    int savedFlag(int area) const { return (area >= 0 && area < 2) ? savedFlags_[area] : -1; }
+
+private:
+    int savedFlags_[2] = {-1, -1};
+    bool blocked_ = false;
+    bool applied_ = false;
+};
+
+EdgeGestureGuard g_edges;
 
 char promptBuffer[512]{};
 TextPromptRequest pendingPrompt;
@@ -184,6 +211,9 @@ int mainHandler(int type, int par1, int par2) {
             if (g_iv.CloseApp)
                 g_iv.CloseApp();
         };
+        g_shell.host.setSystemEdgesBlocked = [](bool blocked) {
+            if (visible) g_edges.setBlocked(g_iv, blocked);
+        };
         if (g_iv.OpenKeyboard) {
             g_shell.host.requestTextInput = [](const TextPromptRequest& req) {
                 pendingPrompt = req;
@@ -203,7 +233,7 @@ int mainHandler(int type, int par1, int par2) {
         }
 
         visible = true;
-        claimEdges();
+        g_edges.capture(g_iv);
         const char* env_dir = std::getenv("INKCANVAS_DATA_DIR");
         std::string data_dir = (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas";
 
@@ -215,8 +245,8 @@ int mainHandler(int type, int par1, int par2) {
 
         for (int area = 0; area < 2; ++area)
             std::fprintf(stderr, "InkCanvas: %s gesture flags %d -> %d (-1 if unavailable)\n",
-                         area ? "bottom" : "top", savedEdgeFlags[area],
-                         savedEdgeFlags[area] < 0 ? -1 : g_iv.GetGestureFlags(area, enabledVisible));
+                         area ? "bottom" : "top", g_edges.savedFlag(area),
+                         g_edges.savedFlag(area) < 0 ? -1 : g_iv.GetGestureFlags(area, EdgeGestureGuard::kEnabledVisible));
         std::fprintf(stderr, "InkCanvas: initial frame ready (%dx%d)\n", w, h);
         std::fflush(stderr);
 
@@ -232,7 +262,8 @@ int mainHandler(int type, int par1, int par2) {
         if (!g_initialized || (!visible && type != kEvtShow))
             break;
         visible = true;
-        claimEdges();
+        g_edges.capture(g_iv);
+        g_edges.setBlocked(g_iv, g_edges.isBlocked());
         releaseFramebuffer();
         syncScreenSize();
         g_shell.rebuildFull(RefreshKind::Full);
@@ -241,7 +272,7 @@ int mainHandler(int type, int par1, int par2) {
     }
 
     case kEvtControlPanelAboutToOpen:
-        return g_initialized && visible ? 1 : 0;
+        return (g_initialized && visible && g_edges.isBlocked()) ? 1 : 0;
 
     case kEvtMtSync: {
         if (!g_initialized || !visible)
@@ -306,7 +337,7 @@ int mainHandler(int type, int par1, int par2) {
     case kEvtExit: {
         if (g_initialized) {
             visible = false;
-            releaseEdges();
+            g_edges.restore(g_iv);
             g_shell.suspend();
             releaseFramebuffer();
         }
@@ -335,7 +366,7 @@ int main() {
         return 1;
     }
     g_iv.InkViewMain(mainHandler);
-    releaseEdges();
+    g_edges.restore(g_iv);
     if (noteFont)
         g_iv.CloseFont(noteFont);
     releaseFramebuffer();

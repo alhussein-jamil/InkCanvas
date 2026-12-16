@@ -19,6 +19,7 @@ struct PlatformHost {
     std::function<void()> requestExit;
     std::function<void()> presentImmediate;
     std::function<void(const TextPromptRequest&)> requestTextInput;
+    std::function<void(bool blocked)> setSystemEdgesBlocked;
     bool nativeTextAvailable = false;
 };
 
