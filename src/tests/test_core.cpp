@@ -289,10 +289,8 @@ static void testAppShellAndStylusClassifier() {
     // Stylus down -> system edges blocked (pen cannot open notification bar / quit)
     shell.onPointerFrame({pen, palm}, 1000);
     assert(edgesBlocked);
-    // Stylus lifted -> blocked during 220ms debounce, then unblocked so finger can swipe top/bottom edges!
+    // Stylus lifted -> immediately unblocked so finger can swipe top/bottom system edges!
     shell.onPointerFrame({}, 1040);
-    assert(edgesBlocked);
-    shell.onTick(1300);
     assert(!edgesBlocked);
 
     assert(shell.consumeRefresh().kind != RefreshKind::None);

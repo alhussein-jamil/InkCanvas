@@ -247,6 +247,7 @@ public:
     void rebuildFull(RefreshKind kind = RefreshKind::Partial) override {
         awaitingEnd = false;
         navigationPending = false;
+        miniMapVisible = false;
         RectI full{0, 0, surface.width, surface.height};
         canvas.render(surface, full, (mode == Mode::Ink || mode == Mode::Shape) ? &stroke : nullptr,
                       placing() ? int(draft.index) : -1);
@@ -305,6 +306,7 @@ public:
         if (pen) {
             lastInput = now;
             if (!penDown) {
+                clearMiniMap();
                 if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
                     cancelPreview();
                 else if (mode == Mode::Pinch && !moved)
@@ -467,7 +469,7 @@ private:
     bool fingerPrefSet = false, waitForClear = false, rememberPen = false;
     bool moved = false, awaitingEnd = false, shapePending = false, tooltipShown = false;
     bool staticValid = false, snapped = false, systemEdgesBlocked_ = false;
-    bool anyFingerMoved = false, zoomUnlocked = false;
+    bool anyFingerMoved = false, zoomUnlocked = false, miniMapVisible = false;
     int touchAction = -1, maxTouchCount = 0;
     Vec2 touchStartPos[10]{};
     bool touchSeen[10]{};
@@ -481,13 +483,13 @@ private:
         for (int i = 0; i < 10; ++i) touchSeen[i] = false;
     }
 
-    // Dynamically block PocketBook top/bottom system swipes ONLY when pen is active,
-    // finger-draw mode is ON, or an active draw/placement/lasso drag is underway.
-    void syncSystemEdgePolicy(int64_t now, bool force = false) {
-        bool activeDraw = (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase ||
-                           mode == Mode::DragItem || mode == Mode::ResizeItem ||
-                           mode == Mode::LassoDraw || mode == Mode::LassoDrag || mode == Mode::Sliding);
-        bool shouldBlock = penDown || (now > 0 && now < rejectUntil) || ui.fingerDraws || placing() || activeDraw;
+    // Dynamically block PocketBook top/bottom system swipes ONLY while stylus is touching
+    // or Finger draw mode is explicitly ON — otherwise keep system top/bottom swipes enabled.
+    void syncSystemEdgePolicy(int64_t /*now*/, bool force = false) {
+        bool shouldBlock = penDown || ui.fingerDraws || placing() ||
+                           (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase ||
+                            mode == Mode::DragItem || mode == Mode::ResizeItem ||
+                            mode == Mode::LassoDraw || mode == Mode::LassoDrag || mode == Mode::Sliding);
         if (force || shouldBlock != systemEdgesBlocked_) {
             systemEdgesBlocked_ = shouldBlock;
             if (host_ && host_->setSystemEdgesBlocked) host_->setSystemEdgesBlocked(shouldBlock);
@@ -530,6 +532,16 @@ private:
         ui.canRedo = canvas.canRedo();
         ui.showWhisper = (canvas.strokeCount() == 0 && canvas.items.empty());
         ui.draw(surface, canvas.camera.zoom, canvas.bg_template, current);
+    }
+
+    void clearMiniMap() {
+        if (!miniMapVisible) return;
+        miniMapVisible = false;
+        RectI mm = ui.miniMapRect().clipped(surface.width, surface.height);
+        if (!mm.empty()) {
+            canvas.render(surface, mm);
+            pending.merge(RefreshKind::Fast, mm);
+        }
     }
 
     void setBadgeHidden(bool hide) {
@@ -1415,6 +1427,7 @@ private:
             // Ultra-fast draft render during active pinch-zoom (skips Bezier & dot grid; crisp settle on lift)
             canvas.render(surface, {0, 0, w, h}, nullptr, -1, true);
             ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
+            miniMapVisible = true;
             if (!ui.hidden) overlay();
             pending.merge(RefreshKind::Fast, {0, 0, w, h});
             renderedCamera = cam;
@@ -1429,8 +1442,11 @@ private:
             if (!br.empty()) canvas.render(surface, br);
         }
         // Clear old mini-map before shifting pixels so it never smears
-        RectI mm = ui.miniMapRect().clipped(w, h);
-        if (!mm.empty()) canvas.render(surface, mm);
+        if (miniMapVisible) {
+            RectI mm = ui.miniMapRect().clipped(w, h);
+            if (!mm.empty()) canvas.render(surface, mm);
+            miniMapVisible = false;
+        }
         auto* pixels = surface.pixels.data();
         int left = std::max(0, dx), top = std::max(0, dy);
         for (int i = 0; i < h - std::abs(dy); ++i) {
@@ -1446,6 +1462,7 @@ private:
         renderedCamera.x -= dx / cam.zoom;
         renderedCamera.y -= dy / cam.zoom;
         ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
+        miniMapVisible = true;
         pending.merge(RefreshKind::Fast, {0, 0, w, h});
     }
 
@@ -1482,6 +1499,7 @@ private:
     }
 
     void cancelPreview() {
+        clearMiniMap();
         RectI dirty;
         if (mode == Mode::Ink) {
             stroke.recomputeBounds();
@@ -1507,6 +1525,7 @@ private:
     void finish() {
         Mode done = mode;
         mode = Mode::Idle;
+        clearMiniMap();
         if (done == Mode::DragItem || done == Mode::ResizeItem) {
             draft.endInteraction();
             paintDraft(false);

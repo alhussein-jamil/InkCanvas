@@ -31,8 +31,11 @@ public:
     void capture(const InkViewAPI& iv) {
         if (!iv.GetGestureFlags) return;
         for (int area = 0; area < 2; ++area) {
-            if (savedFlags_[area] < 0)
-                savedFlags_[area] = iv.GetGestureFlags(area, kEnabledVisible);
+            if (savedFlags_[area] < 0) {
+                int f = iv.GetGestureFlags(area, kEnabledVisible);
+                // Self-heal if a prior session left global edge gestures stuck at 0
+                savedFlags_[area] = (f > 0) ? f : (area == 0 ? kEnabledVisible : 1);
+            }
         }
     }
 
@@ -348,8 +351,11 @@ int mainHandler(int type, int par1, int par2) {
         break;
     }
 
-    if (visible && (type == kEvtMtSync || type == kEvtPointerDown || type == kEvtPointerUp ||
-                    type == kEvtPointerMove || type == kEvtPointerDrag || type == kEvtPointerCancel))
+    // Only consume pointer events while edges are blocked (pen/finger-draw active);
+    // otherwise return 0 so InkView's system top/bottom edge swipe recognizers work natively.
+    if (visible && g_edges.isBlocked() &&
+        (type == kEvtMtSync || type == kEvtPointerDown || type == kEvtPointerUp ||
+         type == kEvtPointerMove || type == kEvtPointerDrag || type == kEvtPointerCancel))
         return 1;
     return 0;
 }
