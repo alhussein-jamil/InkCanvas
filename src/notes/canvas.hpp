@@ -11,6 +11,7 @@
 #include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace inkcanvas {
@@ -44,6 +45,7 @@ public:
     bool changeItem(size_t index, const BoardItem* replacement) {
         if (index > items.size() || (index == items.size() && (!replacement || index >= maxItems)))
             return false;
+        if (replacement && !replacement->bitmap) return false;
         size_t pixels = replacement ? replacement->bitmap->pixels.size() : 0;
         for (size_t i = 0; i < items.size(); ++i)
             if (i != index) pixels += items[i].bitmap->pixels.size();
@@ -98,6 +100,7 @@ public:
         items.clear();
         strokes_.clear();
         stroke_order_.clear();
+        stroke_pos_.clear();
         index_.clear();
         selected_ids_.clear();
         dirty_flag = true;
@@ -107,6 +110,7 @@ public:
         items.clear();
         strokes_.clear();
         stroke_order_.clear();
+        stroke_pos_.clear();
         index_.clear();
         undo_stack_.clear();
         redo_stack_.clear();
@@ -129,6 +133,7 @@ public:
         index_.insert(id, s.bounds);
         if (record_undo) strokes_[id] = s;
         else strokes_[id] = std::move(s);
+        stroke_pos_[id] = stroke_order_.size();
         stroke_order_.push_back(id);
         if (record_undo) {
             HistoryAction act;
@@ -138,36 +143,6 @@ public:
         }
         dirty_flag = true;
         return id;
-    }
-
-    // Erase all strokes touched within `world_radius` of world point `wp`
-    std::vector<Stroke> eraseAt(Vec2 wp, float world_radius, bool record_undo = true) {
-        RectF q;
-        q.include(wp.x, wp.y, world_radius);
-        std::vector<uint32_t> candidates;
-        index_.query(q, candidates);
-
-        std::vector<Stroke> removed;
-        for (uint32_t id : candidates) {
-            auto it = strokes_.find(id);
-            if (it == strokes_.end()) continue;
-            if (hitTestStroke(it->second, wp, world_radius)) {
-                removed.push_back(std::move(it->second));
-            }
-        }
-        if (!removed.empty()) {
-            for (const auto& s : removed) {
-                removeStrokeInternal(s.id);
-            }
-            if (record_undo) {
-                HistoryAction act;
-                act.kind = HistoryAction::Kind::RemoveStrokes;
-                act.strokes = removed;
-                pushUndo(std::move(act));
-            }
-            dirty_flag = true;
-        }
-        return removed;
     }
 
     // Keep only the originals and the final pieces, even when the same
@@ -181,10 +156,11 @@ public:
     RectF eraseBatch(Erasure& drag, const std::vector<Vec2>& centers, float radius, bool brush) {
         RectF area, affected;
         for (auto p : centers) area.include(p.x, p.y, radius);
-        std::vector<uint32_t> ids;
-        index_.query(area, ids);
-        for (auto id : ids) {
-            auto& source = strokes_.at(id);
+        index_.query(area, erase_ids_scratch_);
+        for (auto id : erase_ids_scratch_) {
+            auto sit = strokes_.find(id);
+            if (sit == strokes_.end()) continue;
+            auto& source = sit->second;
             if (!source.bounds.intersects(area)) continue;
             bool hit = false;
             for (auto p : centers) {
@@ -218,7 +194,11 @@ public:
 
     void finishErasure(Erasure& drag) {
         std::vector<Stroke> pieces;
-        for (auto id : drag.pieces) pieces.push_back(strokes_.at(id));
+        pieces.reserve(drag.pieces.size());
+        for (auto id : drag.pieces) {
+            auto it = strokes_.find(id);
+            if (it != strokes_.end()) pieces.push_back(it->second);
+        }
         recordErasure(std::move(drag.originals), std::move(pieces));
         drag = {};
     }
@@ -239,9 +219,8 @@ public:
         RectF bb;
         for (const auto& p : poly_world) bb.include(p.x, p.y);
 
-        std::vector<uint32_t> candidates;
-        index_.query(bb, candidates);
-        for (uint32_t id : candidates) {
+        index_.query(bb, erase_ids_scratch_);
+        for (uint32_t id : erase_ids_scratch_) {
             auto it = strokes_.find(id);
             if (it == strokes_.end()) continue;
             const auto& pts = it->second.points;
@@ -396,11 +375,13 @@ public:
     }
 
     // Render full or clipped viewport into `surf` using SpatialIndex O(k) query
-    void render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr, int skipItem = -1) const {
+    void render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr,
+                int skipItem = -1, bool fastDraft = false) const {
         RectI r = clip.clipped(surf.width, surf.height);
         if (r.empty()) return;
 
-        surf.drawTemplate(bg_template, camera, r);
+        if (fastDraft) surf.fillRect(r.x0, r.y0, r.x1, r.y1, 255);
+        else surf.drawTemplate(bg_template, camera, r);
         for (size_t i = 0; i < items.size(); ++i)
             if (int(i) != skipItem) items[i].draw(surf, camera, r);
 
@@ -417,23 +398,22 @@ public:
             std::sort(visible_ids_scratch_.begin(), visible_ids_scratch_.end());
 
         const RectI* clipPixels = r.width() == surf.width && r.height() == surf.height ? nullptr : &r;
-        // Pass 1: highlighters underneath
+        // Single hash-lookup pass split into highlighters (underneath) and ink (on top)
+        hl_scratch_.clear();
+        ink_scratch_.clear();
         for (uint32_t id : visible_ids_scratch_) {
             auto it = strokes_.find(id);
-            if (it == strokes_.end() || it->second.tool != ToolType::Highlighter) continue;
-            if (!it->second.bounds.intersects(world_clip)) continue;
-            rasterizeStroke(surf, it->second, camera, clipPixels);
+            if (it == strokes_.end()) continue;
+            const Stroke& st = it->second;
+            if (!st.bounds.intersects(world_clip)) continue;
+            if (st.tool == ToolType::Highlighter) hl_scratch_.push_back(&st);
+            else ink_scratch_.push_back(&st);
         }
-        // Pass 2: opaque ink strokes on top
-        for (uint32_t id : visible_ids_scratch_) {
-            auto it = strokes_.find(id);
-            if (it == strokes_.end() || it->second.tool == ToolType::Highlighter) continue;
-            if (!it->second.bounds.intersects(world_clip)) continue;
-            rasterizeStroke(surf, it->second, camera, clipPixels);
-        }
+        for (const Stroke* st : hl_scratch_) rasterizeStroke(surf, *st, camera, clipPixels, fastDraft);
+        for (const Stroke* st : ink_scratch_) rasterizeStroke(surf, *st, camera, clipPixels, fastDraft);
 
         if (active_stroke && !active_stroke->points.empty()) {
-            rasterizeStroke(surf, *active_stroke, camera);
+            rasterizeStroke(surf, *active_stroke, camera, clipPixels, fastDraft);
         }
 
         // Draw dashed selection box if lasso selection active
@@ -465,7 +445,7 @@ private:
             drag.pieces.insert(addStroke(std::move(part), false));
             part = {};
         };
-        std::vector<std::pair<float, float>> cuts;
+        auto& cuts = cuts_scratch_;
         const float rr = radius * radius;
         for (size_t i = 1; i < s.points.size(); ++i) {
             const auto& a = s.points[i - 1];
@@ -550,7 +530,18 @@ private:
         index_.remove(id);
         strokes_.erase(id);
         selected_ids_.erase(id);
-        stroke_order_.erase(std::remove(stroke_order_.begin(), stroke_order_.end(), id), stroke_order_.end());
+        auto pit = stroke_pos_.find(id);
+        if (pit != stroke_pos_.end()) {
+            size_t idx = pit->second;
+            size_t lastIdx = stroke_order_.size() - 1;
+            if (idx != lastIdx) {
+                uint32_t movedId = stroke_order_[lastIdx];
+                stroke_order_[idx] = movedId;
+                stroke_pos_[movedId] = idx;
+            }
+            stroke_order_.pop_back();
+            stroke_pos_.erase(pit);
+        }
     }
 
     void restoreStrokeInternal(const Stroke& s) {
@@ -558,7 +549,8 @@ private:
         copy.recomputeBounds();
         index_.insert(copy.id, copy.bounds);
         strokes_[s.id] = std::move(copy);
-        if (std::find(stroke_order_.begin(), stroke_order_.end(), s.id) == stroke_order_.end()) {
+        if (stroke_pos_.find(s.id) == stroke_pos_.end()) {
+            stroke_pos_[s.id] = stroke_order_.size();
             stroke_order_.push_back(s.id);
         }
         next_id_ = std::max(next_id_, s.id + 1);
@@ -606,8 +598,13 @@ private:
     uint32_t next_id_ = 1;
     std::unordered_map<uint32_t, Stroke> strokes_;
     std::vector<uint32_t> stroke_order_;
+    std::unordered_map<uint32_t, size_t> stroke_pos_;
     SpatialIndex index_;
     mutable std::vector<uint32_t> visible_ids_scratch_;
+    mutable std::vector<const Stroke*> hl_scratch_;
+    mutable std::vector<const Stroke*> ink_scratch_;
+    mutable std::vector<uint32_t> erase_ids_scratch_;
+    std::vector<std::pair<float, float>> cuts_scratch_;
     std::unordered_set<uint32_t> selected_ids_;
     std::vector<HistoryAction> undo_stack_;
     std::vector<HistoryAction> redo_stack_;

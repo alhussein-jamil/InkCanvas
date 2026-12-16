@@ -2,8 +2,8 @@ CXX_HOST ?= g++
 CXX_ARM  ?= arm-linux-gnueabihf-g++
 
 CXXFLAGS_COMMON = -std=c++20 -O3 -Wall -Wextra -fno-exceptions -fno-math-errno -Isrc
-CXXFLAGS_ARM    = $(CXXFLAGS_COMMON) -Wno-psabi -march=armv7-a -mfpu=neon-vfpv4 -mfloat-abi=hard \
-                  -ffunction-sections -fdata-sections -Wl,--gc-sections \
+CXXFLAGS_ARM    = $(CXXFLAGS_COMMON) -Wno-psabi -march=armv7-a -mtune=cortex-a55 -mfpu=neon-vfpv4 -mfloat-abi=hard \
+                  -flto -ffunction-sections -fdata-sections -Wl,--gc-sections \
                   -static-libstdc++ -static-libgcc -Wl,-z,noexecstack
 
 BUILD_DIR = build

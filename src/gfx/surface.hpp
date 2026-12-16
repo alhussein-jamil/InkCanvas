@@ -8,6 +8,10 @@
 #include <cstring>
 #include <vector>
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 namespace inkcanvas {
 
 enum class TemplateType : uint8_t {
@@ -74,6 +78,20 @@ public:
             static_cast<unsigned>(y) < static_cast<unsigned>(height)) {
             uint8_t& dst = pixels[static_cast<size_t>(y) * static_cast<size_t>(width) + static_cast<size_t>(x)];
             if (gray < dst) dst = gray;
+        }
+    }
+
+    static inline void darkenSpan(uint8_t* dst, int count, uint8_t gray) {
+        int i = 0;
+#if defined(__ARM_NEON)
+        uint8x16_t vgray = vdupq_n_u8(gray);
+        for (; i + 16 <= count; i += 16) {
+            uint8x16_t vdst = vld1q_u8(dst + i);
+            vst1q_u8(dst + i, vminq_u8(vdst, vgray));
+        }
+#endif
+        for (; i < count; ++i) {
+            if (gray < dst[i]) dst[i] = gray;
         }
     }
 
@@ -180,10 +198,37 @@ public:
                 float r = r0 + dr * t;
                 return dx * dx + dy * dy <= r * r;
             };
-            if (!multiply && !textured && dr == 0 && right - left >= 10) {
-                while (left < right && !covers(left)) ++left;
-                while (right > left && !covers(right - 1)) --right;
-                if (right > left) std::memset(row + left, gray, right - left);
+            const float r0_sq = r0 * r0;
+            if (!multiply && !textured && dr == 0) {
+                if (right - left >= 10) {
+                    while (left < right && !covers(left)) ++left;
+                    while (right > left && !covers(right - 1)) --right;
+                    if (right > left) std::memset(row + left, gray, right - left);
+                    continue;
+                }
+                for (int x = left; x < right; ++x) {
+                    float px = static_cast<float>(x) + 0.5f - x0;
+                    float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
+                    float dx = px - vx * t;
+                    float dy = py - vy * t;
+                    if (dx * dx + dy * dy <= r0_sq) row[x] = gray;
+                }
+                continue;
+            }
+            if (multiply && !textured && dr == 0) {
+                if (right - left >= 16) {
+                    while (left < right && !covers(left)) ++left;
+                    while (right > left && !covers(right - 1)) --right;
+                    if (right > left) darkenSpan(row + left, right - left, gray);
+                    continue;
+                }
+                for (int x = left; x < right; ++x) {
+                    float px = static_cast<float>(x) + 0.5f - x0;
+                    float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
+                    float dx = px - vx * t;
+                    float dy = py - vy * t;
+                    if (dx * dx + dy * dy <= r0_sq && gray < row[x]) row[x] = gray;
+                }
                 continue;
             }
             for (int x = left; x < right; ++x) {
@@ -261,10 +306,19 @@ public:
                 for (float wx = start_x - base_step; wx <= w1.x + base_step; wx += base_step) {
                     int x = std::lround((wx + offset - cam.x) * cam.zoom);
                     if (x + radius < r.x0 || x - radius >= r.x1) continue;
-                    for (int j = -radius; j <= radius; ++j) {
-                        if (y + j < r.y0 || y + j >= r.y1) continue;
-                        int extent = radius - (radius == 2 && std::abs(j) == 2);
-                        fillRect(std::max(r.x0, x - extent), y + j, std::min(r.x1, x + extent + 1), y + j + 1, 105);
+                    if (radius == 1 && x > r.x0 && x + 1 < r.x1 && y > r.y0 && y + 1 < r.y1) {
+                        uint8_t* p0 = pixels.data() + static_cast<size_t>(y - 1) * width + (x - 1);
+                        p0[0] = 105; p0[1] = 105; p0[2] = 105;
+                        p0 += width;
+                        p0[0] = 105; p0[1] = 105; p0[2] = 105;
+                        p0 += width;
+                        p0[0] = 105; p0[1] = 105; p0[2] = 105;
+                    } else {
+                        for (int j = -radius; j <= radius; ++j) {
+                            if (y + j < r.y0 || y + j >= r.y1) continue;
+                            int extent = radius - (radius == 2 && std::abs(j) == 2);
+                            fillRect(std::max(r.x0, x - extent), y + j, std::min(r.x1, x + extent + 1), y + j + 1, 105);
+                        }
                     }
                 }
             }

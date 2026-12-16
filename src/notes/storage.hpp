@@ -2,14 +2,18 @@
 
 #include "canvas.hpp"
 
+#include <algorithm>
 #include <array>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
+#include <mutex>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace inkcanvas {
@@ -19,6 +23,9 @@ class Storage {
 public:
     static constexpr uint32_t kMagic = 0x434B4E49u; // "INKC"
     static constexpr uint32_t kVersion = 1;
+    static constexpr uint32_t kThumbMagic = 0x544B4E49u; // "INKT"
+    static constexpr int kThumbW = 180;
+    static constexpr int kThumbH = 240;
 
     // Atomic text write (temp + flush + rename) so power loss never truncates metadata on FAT32
     static bool writeTextAtomic(const std::string& path, const std::string& content) {
@@ -79,10 +86,14 @@ public:
             writePod(bm.zoom);
         }
 
-        // Strokes in draw order
-        uint32_t scount = static_cast<uint32_t>(canvas.strokeOrder().size());
+        // Strokes in stable ascending ID draw order
+        std::vector<uint32_t> ordered_ids = canvas.strokeOrder();
+        if (!std::is_sorted(ordered_ids.begin(), ordered_ids.end())) {
+            std::sort(ordered_ids.begin(), ordered_ids.end());
+        }
+        uint32_t scount = static_cast<uint32_t>(ordered_ids.size());
         writePod(scount);
-        for (uint32_t id : canvas.strokeOrder()) {
+        for (uint32_t id : ordered_ids) {
             const Stroke* s = canvas.findStroke(id);
             if (!s) continue;
             writePod(s->id);
@@ -116,12 +127,22 @@ public:
             }
         }
         out.flush();
-        if (!out.good()) return false;
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
         out.close();
-
-        if (!out) return false;
+        if (!out) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
         fs::rename(tmp_path, path, ec);
-        return !ec;
+        if (ec) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        return true;
     }
 
     static bool loadNotebook(const std::string& path, Canvas& canvas) {
@@ -141,10 +162,13 @@ public:
         if (!readPod(canvas.camera.x) || !readPod(canvas.camera.y) || !readPod(canvas.camera.zoom)) {
             return false;
         }
+        if (!std::isfinite(canvas.camera.x) || !std::isfinite(canvas.camera.y) || !std::isfinite(canvas.camera.zoom)) {
+            return false;
+        }
         canvas.camera.zoom = std::clamp(canvas.camera.zoom, Camera::kMinZoom, Camera::kMaxZoom);
 
         uint8_t tpl = 0;
-        if (!readPod(tpl)) return false;
+        if (!readPod(tpl) || tpl > static_cast<uint8_t>(TemplateType::Isometric)) return false;
         canvas.bg_template = static_cast<TemplateType>(tpl);
 
         uint32_t bm_count = 0;
@@ -156,6 +180,8 @@ public:
             bm.name.resize(nlen);
             if (nlen) in.read(bm.name.data(), nlen);
             if (!readPod(bm.cam_x) || !readPod(bm.cam_y) || !readPod(bm.zoom)) return false;
+            if (!std::isfinite(bm.cam_x) || !std::isfinite(bm.cam_y) || !std::isfinite(bm.zoom)) return false;
+            bm.zoom = std::clamp(bm.zoom, Camera::kMinZoom, Camera::kMaxZoom);
             canvas.bookmarks.push_back(std::move(bm));
         }
 
@@ -166,15 +192,21 @@ public:
             uint8_t tool = 0;
             uint32_t pcount = 0;
             if (!readPod(s.id) || !readPod(tool) || !readPod(s.gray) ||
-                !readPod(s.base_width) || !readPod(pcount) || pcount > 1000000) {
+                !readPod(s.base_width) || !readPod(pcount) || pcount > 1000000 ||
+                tool > static_cast<uint8_t>(ToolType::Marker) ||
+                !std::isfinite(s.base_width) || s.base_width <= 0.0f) {
                 return false;
             }
+            s.base_width = std::clamp(s.base_width, 0.2f, 128.0f);
             s.tool = static_cast<ToolType>(tool);
             s.points.resize(pcount);
             if (pcount > 0) {
                 in.read(reinterpret_cast<char*>(s.points.data()),
                         static_cast<std::streamsize>(pcount * sizeof(StrokePoint)));
                 if (!in.good()) return false;
+                for (const auto& pt : s.points) {
+                    if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) return false;
+                }
             }
             canvas.addStroke(std::move(s), false);
         }
@@ -186,11 +218,14 @@ public:
                 BoardItem item;
                 uint32_t bytes;
                 if (!readPod(item.origin.x) || !readPod(item.origin.y) || !readPod(item.scale) ||
-                    !readPod(bytes) || bytes > 512 || !(std::abs(item.origin.x) < 1e8f) ||
-                    !(std::abs(item.origin.y) < 1e8f) || !(item.scale > 0 && item.scale <= 512)) return false;
+                    !readPod(bytes) || bytes > 512 || !std::isfinite(item.origin.x) ||
+                    !std::isfinite(item.origin.y) || !std::isfinite(item.scale) ||
+                    !(std::abs(item.origin.x) < 1e8f) || !(std::abs(item.origin.y) < 1e8f) ||
+                    !(item.scale > 0 && item.scale <= 512)) return false;
                 if (bytes) {
                     item.text.resize(bytes);
                     if (!in.read(item.text.data(), bytes)) return false;
+                    if (item.text.rfind("[S]", 0) == 0) item.text = item.text.substr(3);
                     item.bitmap = labelBitmap(item.text);
                     if (!item.bitmap) return false;
                     pixels += item.bitmap->pixels.size();
@@ -271,8 +306,13 @@ public:
             out << "\"/>\n";
         }
 
+        std::vector<uint32_t> ordered_ids = canvas.strokeOrder();
+        if (!std::is_sorted(ordered_ids.begin(), ordered_ids.end())) {
+            std::sort(ordered_ids.begin(), ordered_ids.end());
+        }
+
         auto emitPass = [&](bool highlighters) {
-            for (uint32_t id : canvas.strokeOrder()) {
+            for (uint32_t id : ordered_ids) {
                 const Stroke* s = canvas.findStroke(id);
                 if (!s || s->points.empty()) continue;
                 bool is_hl = (s->tool == ToolType::Highlighter);
@@ -462,8 +502,342 @@ public:
         std::error_code ec;
         bool removed = fs::remove(dir + "/" + id + ".inkc", ec);
         fs::remove(dir + "/" + id + ".title", ec);
+        fs::remove(dir + "/" + id + ".thumb", ec);
         return removed;
     }
+
+    // Render the fitted content area of the entire infinite canvas into a crisp 180x240 thumbnail (atomic write)
+    static bool saveFittedThumbnail(const std::string& path, Canvas& canvas) {
+        Surface8 thumb;
+        thumb.resize(kThumbW, kThumbH);
+
+        Camera savedCam = canvas.camera;
+        RectF bb = canvas.contentBounds();
+        if (!bb.empty()) {
+            float availW = static_cast<float>(kThumbW - 20);
+            float availH = static_cast<float>(kThumbH - 20);
+            float zx = availW / std::max(32.0f, bb.width());
+            float zy = availH / std::max(32.0f, bb.height());
+            canvas.camera.zoom = std::clamp(std::min(zx, zy), 0.005f, 1.5f);
+            float cx = (bb.x0 + bb.x1) * 0.5f;
+            float cy = (bb.y0 + bb.y1) * 0.5f;
+            canvas.camera.x = cx - static_cast<float>(kThumbW) * 0.5f / canvas.camera.zoom;
+            canvas.camera.y = cy - static_cast<float>(kThumbH) * 0.5f / canvas.camera.zoom;
+        } else {
+            canvas.camera = Camera{};
+            canvas.camera.zoom = static_cast<float>(kThumbW) / 1404.0f;
+        }
+        canvas.render(thumb, {0, 0, kThumbW, kThumbH});
+        canvas.camera = savedCam;
+
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path p(path);
+        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+
+        std::string tmp_path = path + ".tmp";
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+        uint32_t hdr[3] = {kThumbMagic, static_cast<uint32_t>(kThumbW), static_cast<uint32_t>(kThumbH)};
+        out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
+        out.write(reinterpret_cast<const char*>(thumb.pixels.data()), static_cast<std::streamsize>(thumb.pixels.size()));
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        out.close();
+        if (!out) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        fs::rename(tmp_path, path, ec);
+        if (ec) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        return true;
+    }
+
+    static std::shared_ptr<Surface8> loadThumbnail(const std::string& path) {
+        std::ifstream in(path, std::ios::binary);
+        if (!in) return {};
+        uint32_t hdr[3] = {0, 0, 0};
+        in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+        if (!in.good() || hdr[0] != kThumbMagic ||
+            hdr[1] == 0 || hdr[2] == 0 || hdr[1] > 1024 || hdr[2] > 1024) {
+            return {};
+        }
+        auto surf = std::make_shared<Surface8>();
+        surf->resize(static_cast<int>(hdr[1]), static_cast<int>(hdr[2]));
+        std::streamsize nbytes = static_cast<std::streamsize>(surf->pixels.size());
+        in.read(reinterpret_cast<char*>(surf->pixels.data()), nbytes);
+        if (!in.good() || in.gcount() != nbytes) {
+            return {};
+        }
+        return surf;
+    }
+
+    // Zero-dependency atomic PDF 1.4 vector exporter (strokes + embedded DeviceGray BoardItem images)
+    static bool exportPDF(const std::string& path, const Canvas& canvas) {
+        RectF bb = canvas.contentBounds();
+        if (bb.empty()) {
+            bb = {0.0f, 0.0f, 1404.0f, 1872.0f};
+        } else {
+            bb.x0 -= 32.0f;
+            bb.y0 -= 32.0f;
+            bb.x1 += 32.0f;
+            bb.y1 += 32.0f;
+        }
+
+        float scale = 0.5f;
+        float maxDim = std::max(bb.width(), bb.height());
+        if (maxDim * scale > 4000.0f && maxDim > 0.0f) {
+            scale = 4000.0f / maxDim;
+        }
+        const float pageW = std::max(72.0f, bb.width() * scale);
+        const float pageH = std::max(72.0f, bb.height() * scale);
+
+        auto toPdfX = [&](float wx) { return (wx - bb.x0) * scale; };
+        auto toPdfY = [&](float wy) { return pageH - (wy - bb.y0) * scale; };
+
+        struct ImgRef {
+            const BoardItem* item;
+            int objId;
+            int idx;
+        };
+        std::vector<ImgRef> imgRefs;
+        imgRefs.reserve(canvas.items.size());
+        for (const auto& item : canvas.items) {
+            if (item.bitmap && item.bitmap->width > 0 && item.bitmap->height > 0 &&
+                item.bitmap->pixels.size() >= static_cast<size_t>(item.bitmap->width) * static_cast<size_t>(item.bitmap->height)) {
+                int idx = static_cast<int>(imgRefs.size());
+                imgRefs.push_back({&item, 5 + idx, idx});
+            }
+        }
+
+        std::ostringstream content;
+        content << std::fixed << std::setprecision(2);
+        // White page background
+        content << "1 g 0 0 " << pageW << " " << pageH << " re f\n";
+
+        // Draw BoardItem bitmaps underneath strokes
+        for (const auto& ref : imgRefs) {
+            RectF ib = ref.item->bounds();
+            float x = toPdfX(ib.x0);
+            float y = toPdfY(ib.y1);
+            float w = ib.width() * scale;
+            float h = ib.height() * scale;
+            content << "q " << w << " 0 0 " << h << " " << x << " " << y << " cm /Im" << ref.idx << " Do Q\n";
+        }
+
+        // Round caps & joins for crisp vector ink
+        content << "1 J 1 j\n";
+
+        std::vector<uint32_t> ordered_ids = canvas.strokeOrder();
+        if (!std::is_sorted(ordered_ids.begin(), ordered_ids.end())) {
+            std::sort(ordered_ids.begin(), ordered_ids.end());
+        }
+
+        auto emitPass = [&](bool highlighters) {
+            for (uint32_t id : ordered_ids) {
+                const Stroke* s = canvas.findStroke(id);
+                if (!s || s->points.empty()) continue;
+                bool is_hl = (s->tool == ToolType::Highlighter);
+                if (is_hl != highlighters) continue;
+                float g = (is_hl ? 195.0f : static_cast<float>(s->gray)) / 255.0f;
+                float rawW = is_hl ? (s->base_width * 4.5f)
+                           : (s->tool == ToolType::Marker ? (s->base_width * 2.2f) : s->base_width);
+                float w = std::max(0.25f, rawW * scale);
+                content << g << " G " << w << " w\n";
+                float x0 = toPdfX(s->points[0].x);
+                float y0 = toPdfY(s->points[0].y);
+                content << x0 << " " << y0 << " m\n";
+                for (size_t i = 1; i < s->points.size(); ++i) {
+                    content << toPdfX(s->points[i].x) << " " << toPdfY(s->points[i].y) << " l\n";
+                }
+                if (s->points.size() == 1) {
+                    content << (x0 + 0.1f) << " " << y0 << " l\n";
+                }
+                content << "S\n";
+            }
+        };
+
+        emitPass(true);
+        emitPass(false);
+        std::string contentStr = content.str();
+
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::path p(path);
+        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+        std::string tmp_path = path + ".tmp";
+        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
+        if (!out) return false;
+
+        out << "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
+
+        const int totalObjs = 4 + static_cast<int>(imgRefs.size());
+        std::vector<uint64_t> offsets(static_cast<size_t>(totalObjs + 1), 0);
+        auto beginObj = [&](int objNum) {
+            offsets[static_cast<size_t>(objNum)] = static_cast<uint64_t>(out.tellp());
+            out << objNum << " 0 obj\n";
+        };
+
+        // 1: Catalog
+        beginObj(1);
+        out << "<< /Type /Catalog /Pages 2 0 R >>\nendobj\n";
+
+        // 2: Pages
+        beginObj(2);
+        out << "<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n";
+
+        // 3: Page
+        beginObj(3);
+        out << std::fixed << std::setprecision(2);
+        out << "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 " << pageW << " " << pageH << "] ";
+        if (imgRefs.empty()) {
+            out << "/Resources << >> ";
+        } else {
+            out << "/Resources << /XObject << ";
+            for (const auto& ref : imgRefs) {
+                out << "/Im" << ref.idx << " " << ref.objId << " 0 R ";
+            }
+            out << ">> >> ";
+        }
+        out << "/Contents 4 0 R >>\nendobj\n";
+
+        // 4: Content stream
+        beginObj(4);
+        out << "<< /Length " << contentStr.size() << " >>\nstream\n";
+        out.write(contentStr.data(), static_cast<std::streamsize>(contentStr.size()));
+        out << "\nendstream\nendobj\n";
+
+        // 5..: DeviceGray Image XObjects
+        for (const auto& ref : imgRefs) {
+            const Surface8& bm = *ref.item->bitmap;
+            const size_t nbytes = static_cast<size_t>(bm.width) * static_cast<size_t>(bm.height);
+            beginObj(ref.objId);
+            out << "<< /Type /XObject /Subtype /Image /Width " << bm.width
+                << " /Height " << bm.height
+                << " /ColorSpace /DeviceGray /BitsPerComponent 8 /Length " << nbytes
+                << " >>\nstream\n";
+            out.write(reinterpret_cast<const char*>(bm.pixels.data()), static_cast<std::streamsize>(nbytes));
+            out << "\nendstream\nendobj\n";
+        }
+
+        uint64_t xrefPos = static_cast<uint64_t>(out.tellp());
+        out << "xref\n0 " << (totalObjs + 1) << "\n";
+        out << "0000000000 65535 f \n";
+        for (int i = 1; i <= totalObjs; ++i) {
+            char line[32];
+            std::snprintf(line, sizeof(line), "%010llu 00000 n \n",
+                          static_cast<unsigned long long>(offsets[static_cast<size_t>(i)]));
+            out.write(line, 20);
+        }
+        out << "trailer\n<< /Size " << (totalObjs + 1) << " /Root 1 0 R >>\n"
+            << "startxref\n" << xrefPos << "\n%%EOF\n";
+
+        out.flush();
+        if (!out.good()) {
+            out.close();
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        out.close();
+        if (!out) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        fs::rename(tmp_path, path, ec);
+        if (ec) {
+            fs::remove(tmp_path, ec);
+            return false;
+        }
+        return true;
+    }
+};
+
+// Thread-safe coalescing background saver for non-blocking auto-save + thumbnail writes.
+class AsyncSaver {
+public:
+    AsyncSaver() = default;
+    AsyncSaver(const AsyncSaver&) = delete;
+    AsyncSaver& operator=(const AsyncSaver&) = delete;
+
+    ~AsyncSaver() {
+        flush();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_.notify_all();
+        if (worker_.joinable()) {
+            worker_.join();
+        }
+    }
+
+    void enqueue(std::string inkcPath, Canvas snapshot, std::string thumbPath = "") {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (!worker_.joinable()) {
+            stop_ = false;
+            worker_ = std::thread(&AsyncSaver::workerLoop, this);
+        }
+        pending_.inkcPath = std::move(inkcPath);
+        pending_.snapshot = std::move(snapshot);
+        pending_.thumbPath = std::move(thumbPath);
+        has_pending_ = true;
+        cv_.notify_one();
+    }
+
+    void flush() {
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [&] { return !has_pending_ && !in_flight_; });
+    }
+
+private:
+    struct Job {
+        std::string inkcPath;
+        Canvas snapshot;
+        std::string thumbPath;
+    };
+
+    void workerLoop() {
+        for (;;) {
+            Job job;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                cv_.wait(lk, [&] { return has_pending_ || stop_; });
+                if (!has_pending_ && stop_) {
+                    return;
+                }
+                job = std::move(pending_);
+                has_pending_ = false;
+                in_flight_ = true;
+            }
+            if (!job.inkcPath.empty()) {
+                Storage::saveNotebook(job.inkcPath, job.snapshot);
+            }
+            if (!job.thumbPath.empty()) {
+                Storage::saveFittedThumbnail(job.thumbPath, job.snapshot);
+            }
+            {
+                std::lock_guard<std::mutex> lk(mu_);
+                in_flight_ = false;
+            }
+            done_cv_.notify_all();
+        }
+    }
+
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::thread worker_;
+    Job pending_;
+    bool has_pending_ = false;
+    bool in_flight_ = false;
+    bool stop_ = false;
 };
 
 } // namespace inkcanvas

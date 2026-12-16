@@ -24,12 +24,13 @@ inline float strokePointRadius(const Stroke& s, const StrokePoint& p, float zoom
     return std::max(0.65f, 0.5f * w * zoom);
 }
 
-inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam, const RectI* clip = nullptr) {
+inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
+                             const RectI* clip = nullptr, bool fastDraft = false) {
     RectI dirty;
     if (s.points.empty()) return dirty;
     const bool mult = (s.tool == ToolType::Highlighter);
-    const bool textured = (s.tool == ToolType::Pencil);
-    const uint8_t gray = (s.tool == ToolType::Highlighter) ? 195 : s.gray;
+    const bool textured = (s.tool == ToolType::Pencil) && !fastDraft;
+    const uint8_t gray = mult ? 195 : s.gray;
 
     if (s.points.size() == 1) {
         Vec2 sp = cam.worldToScreen(s.points[0].x, s.points[0].y);
@@ -49,23 +50,109 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
     const float clipPad = clip ? (s.base_width * cam.zoom * (mult ? 2.25f : (s.tool == ToolType::Marker ? 1.3f : 1.0f)) + 2.0f) : 0.0f;
     const float cx = cam.x, cy = cam.y, cz = cam.zoom;
 
-    float prevX = (s.points[0].x - cx) * cz;
-    float prevY = (s.points[0].y - cy) * cz;
-    float prevR = uniformRadius ? constR : strokePointRadius(s, s.points[0], cz);
-
-    for (size_t i = 1; i < s.points.size(); ++i) {
-        float curX = (s.points[i].x - cx) * cz;
-        float curY = (s.points[i].y - cy) * cz;
-        float curR = uniformRadius ? constR : strokePointRadius(s, s.points[i], cz);
+    auto drawSeg = [&](float x0, float y0, float r0, float x1, float y1, float r1) {
         if (!clip ||
-            !(std::max(prevX, curX) < clip->x0 - clipPad || std::min(prevX, curX) > clip->x1 + clipPad ||
-              std::max(prevY, curY) < clip->y0 - clipPad || std::min(prevY, curY) > clip->y1 + clipPad)) {
-            dirty.include(surf.drawCapsule(prevX, prevY, prevR, curX, curY, curR, gray, mult, clip, textured));
+            !(std::max(x0, x1) < clip->x0 - clipPad || std::min(x0, x1) > clip->x1 + clipPad ||
+              std::max(y0, y1) < clip->y0 - clipPad || std::min(y0, y1) > clip->y1 + clipPad)) {
+            dirty.include(surf.drawCapsule(x0, y0, r0, x1, y1, r1, gray, mult, clip, textured));
         }
-        prevX = curX;
-        prevY = curY;
-        prevR = curR;
+    };
+
+    const size_t n = s.points.size();
+    if (fastDraft) {
+        float px0 = (s.points[0].x - cx) * cz;
+        float py0 = (s.points[0].y - cy) * cz;
+        float pr0 = uniformRadius ? constR : strokePointRadius(s, s.points[0], cz);
+        size_t step = (n > 20) ? 2 : 1;
+        for (size_t i = step; i < n; i += step) {
+            float px1 = (s.points[i].x - cx) * cz;
+            float py1 = (s.points[i].y - cy) * cz;
+            float pr1 = uniformRadius ? constR : strokePointRadius(s, s.points[i], cz);
+            drawSeg(px0, py0, pr0, px1, py1, pr1);
+            px0 = px1; py0 = py1; pr0 = pr1;
+        }
+        if (step > 1 && (n - 1) % step != 0) {
+            float px1 = (s.points[n - 1].x - cx) * cz;
+            float py1 = (s.points[n - 1].y - cy) * cz;
+            float pr1 = uniformRadius ? constR : strokePointRadius(s, s.points[n - 1], cz);
+            drawSeg(px0, py0, pr0, px1, py1, pr1);
+        }
+        return dirty;
     }
+
+    float p0x = (s.points[0].x - cx) * cz;
+    float p0y = (s.points[0].y - cy) * cz;
+    float r0 = uniformRadius ? constR : strokePointRadius(s, s.points[0], cz);
+
+    float p1x = (s.points[1].x - cx) * cz;
+    float p1y = (s.points[1].y - cy) * cz;
+    float r1 = uniformRadius ? constR : strokePointRadius(s, s.points[1], cz);
+
+    if (s.points.size() == 2) {
+        drawSeg(p0x, p0y, r0, p1x, p1y, r1);
+        return dirty;
+    }
+
+    // Zero-allocation midpoint quadratic Bezier smoothing for multi-point strokes.
+    // Sharp corners (dot <= 0) stay crisp; nearly straight bends (<= 0.6 px) emit 1 segment;
+    // smooth curves emit 3 quadratic Bezier sub-segments (t = 1/3, 2/3, 1.0).
+    float m0x = 0.5f * (p0x + p1x);
+    float m0y = 0.5f * (p0y + p1y);
+    float rm0 = 0.5f * (r0 + r1);
+    drawSeg(p0x, p0y, r0, m0x, m0y, rm0);
+
+    for (size_t i = 1; i + 1 < n; ++i) {
+        float p2x = (s.points[i + 1].x - cx) * cz;
+        float p2y = (s.points[i + 1].y - cy) * cz;
+        float r2 = uniformRadius ? constR : strokePointRadius(s, s.points[i + 1], cz);
+
+        float m1x = 0.5f * (p1x + p2x);
+        float m1y = 0.5f * (p1y + p2y);
+        float rm1 = 0.5f * (r1 + r2);
+
+        bool visible = !clip ||
+            !(std::max({m0x, p1x, m1x}) < clip->x0 - clipPad ||
+              std::min({m0x, p1x, m1x}) > clip->x1 + clipPad ||
+              std::max({m0y, p1y, m1y}) < clip->y0 - clipPad ||
+              std::min({m0y, p1y, m1y}) > clip->y1 + clipPad);
+
+        if (visible) {
+            float v0x = p1x - p0x;
+            float v0y = p1y - p0y;
+            float v1x = p2x - p1x;
+            float v1y = p2y - p1y;
+            float cdx = m1x - m0x;
+            float cdy = m1y - m0y;
+            float chordLenSq = cdx * cdx + cdy * cdy;
+            float cross = (p1x - m0x) * cdy - (p1y - m0y) * cdx;
+
+            if (v0x * v1x + v0y * v1y <= 0.0f) {
+                drawSeg(m0x, m0y, rm0, p1x, p1y, r1);
+                drawSeg(p1x, p1y, r1, m1x, m1y, rm1);
+            } else if (cross * cross > 0.36f * chordLenSq) {
+                constexpr float kW0 = 4.0f / 9.0f;
+                constexpr float kW1 = 4.0f / 9.0f;
+                constexpr float kW2 = 1.0f / 9.0f;
+                float q1x = kW0 * m0x + kW1 * p1x + kW2 * m1x;
+                float q1y = kW0 * m0y + kW1 * p1y + kW2 * m1y;
+                float qr1 = rm0 + (rm1 - rm0) * (1.0f / 3.0f);
+                float q2x = kW2 * m0x + kW1 * p1x + kW0 * m1x;
+                float q2y = kW2 * m0y + kW1 * p1y + kW0 * m1y;
+                float qr2 = rm0 + (rm1 - rm0) * (2.0f / 3.0f);
+                drawSeg(m0x, m0y, rm0, q1x, q1y, qr1);
+                drawSeg(q1x, q1y, qr1, q2x, q2y, qr2);
+                drawSeg(q2x, q2y, qr2, m1x, m1y, rm1);
+            } else {
+                drawSeg(m0x, m0y, rm0, m1x, m1y, rm1);
+            }
+        }
+
+        p0x = p1x; p0y = p1y; r0 = r1;
+        p1x = p2x; p1y = p2y; r1 = r2;
+        m0x = m1x; m0y = m1y; rm0 = rm1;
+    }
+
+    drawSeg(m0x, m0y, rm0, p1x, p1y, r1);
     return dirty;
 }
 

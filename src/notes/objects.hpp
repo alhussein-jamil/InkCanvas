@@ -119,30 +119,5 @@ inline std::shared_ptr<const Surface8> labelBitmap(const std::string& value) {
     return img;
 }
 
-// Crisp framed sticky-note card rendered with the same baked font (no external dependencies)
-inline std::shared_ptr<const Surface8> stickyNoteBitmap(const std::string& value) {
-    auto inner = labelBitmap(value);
-    if (!inner) return {};
-    int padX = 28, padTop = 30, padBot = 24;
-    int w = std::max(220, inner->width + padX * 2);
-    int h = std::max(110, inner->height + padTop + padBot);
-    auto card = std::make_shared<Surface8>();
-    card->resize(w, h);
-    card->fillRect(0, 0, w, h, 244);               // Soft paper tint
-    card->fillRect(0, 0, w, 16, 215);              // Subtle top header strip
-    card->strokeRect(0, 0, w, h, 3, 20);           // Crisp border
-    card->fillRect(w - 18, h - 18, w - 3, h - 3, 220); // Folded corner accent
-    int ox = (w - inner->width) / 2;
-    int oy = padTop + (h - padTop - padBot - inner->height) / 2;
-    for (int y = 0; y < inner->height; ++y) {
-        const uint8_t* src = inner->pixels.data() + size_t(y) * inner->width;
-        uint8_t* dst = card->pixels.data() + size_t(oy + y) * w + ox;
-        for (int x = 0; x < inner->width; ++x) {
-            if (src[x] < dst[x]) dst[x] = src[x];
-        }
-    }
-    return card;
-}
-
 std::shared_ptr<const Surface8> importImage(const std::string& path);
 } // namespace inkcanvas
