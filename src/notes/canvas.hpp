@@ -380,7 +380,8 @@ public:
         RectI r = clip.clipped(surf.width, surf.height);
         if (r.empty()) return;
 
-        surf.drawTemplate(bg_template, camera, r);
+        if (fastDraft) surf.fillRect(r.x0, r.y0, r.x1, r.y1, 255);
+        else surf.drawTemplate(bg_template, camera, r);
         for (size_t i = 0; i < items.size(); ++i)
             if (int(i) != skipItem) items[i].draw(surf, camera, r);
 
