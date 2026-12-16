@@ -1,0 +1,8 @@
+/backup/
+/build/
+*.o
+*.d
+*.tmp
+*.log
+*.inkc
+.DS_Store
