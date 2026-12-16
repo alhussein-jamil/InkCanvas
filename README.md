@@ -2,22 +2,28 @@
 
 # InkCanvas
 
-**InkCanvas** is a native C++20 infinite-canvas handwriting and note-taking application engineered for the **PocketBook InkPad One (PB1030, RK3566, Firmware 6.11+)**.
+[![CI](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml/badge.svg)](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml)
+![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+![Target](https://img.shields.io/badge/Target-ARMv7%20NEON%20(Cortex--A55)-141414)
+![Platform](https://img.shields.io/badge/PocketBook-PB1030%20%7C%20InkView%206.11%2B-333333)
+![Dependencies](https://img.shields.io/badge/Runtime%20Deps-Zero-2E7D32)
 
-It writes directly to InkView's task framebuffer and invokes the hardware **`PartialUpdateHandwrite`** waveform for near-instant ink response, with hardware stylus priority, palm rejection, infinite paper templates, math labels, reference images, and offline SVG/PNG export.
+**InkCanvas** is a native C++20 infinite-canvas handwriting and note-taking application engineered for the **PocketBook InkPad One (PB1030, Rockchip RK3566, Firmware 6.11+)**.
+
+It writes directly to InkView's task framebuffer and invokes hardware **`PartialUpdateHandwrite`** / **`DynamicUpdateA2`** waveforms for near-instant E-Ink response, with NEON-accelerated rasterization, live Bézier smoothing, hold-to-snap shapes, Lasso selection, fitted-area thumbnail notes, and offline **PDF / SVG / PNG** export.
 
 ---
 
 ## Highlights
 
-- **Edge-to-Edge Fullscreen**: Opens directly to your last note with a small floating corner badge that auto-hides while drawing. Tap the badge (or bottom edge) to open the sleek floating dock.
-- **Hardware Low-Latency Ink**: Direct 8-bit framebuffer writes + `PartialUpdateHandwrite` / `DynamicUpdateA2` — zero runtime dependencies.
-- **Brush Studio**: 5 distinct brushes (*Pen*, pressure-sensitive *Brush*, graphite-textured *Pencil*, *Marker*, *Highlighter*), 3 ink shades, width slider, and a live stroke preview.
-- **6 Vector Shapes**: *Line*, *Arrow*, *Rectangle*, *Circle*, *Triangle*, and *Coordinate Axes* with instant live preview and drag-or-tap placement.
-- **Zero-Confusion Gestures & Palm Rejection**: Stylus (`TP_DIGITIZER`) always draws with priority; resting palms and 220 ms post-lift touches are auto-rejected. 2-finger drag/pinch pans & zooms, 2-finger tap undoes, 3-finger tap redoes, and 1-finger pans on canvas (optional `Finger draws` toggle in Settings).
-- **True Infinite Canvas**: Unbounded world coordinates (`15%–600%` zoom) backed by a spatial hash grid ($O(k)$ viewport queries) and 5 infinite paper templates (*Blank, Dot Grid, Square Grid, Ruled, Isometric*).
-- **Fluid Photos, Sticky Notes & Math Labels**: Insert PNG/JPG/BMP images, framed Sticky Notes, or single-line text with math shortcuts (`^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`). Drag the body to move or **drag any of the 4 corner handles** to resize proportionally with instant 1-bit wireframe preview.
-- **Complete Offline Persistence**: Atomic binary `.inkc` auto-save (`/mnt/ext1/InkCanvas/`) + vector **SVG** and grayscale **PNG** export.
+- **Edge-to-Edge Fullscreen**: Opens directly to your last note with a small auto-hiding active-tool corner badge. Touching the canvas while any tool popover is open hides the menu and starts drawing immediately.
+- **Hardware Low-Latency Ink**: Direct 8-bit framebuffer blits + `PartialUpdateHandwrite` / `DynamicUpdateA2`, ARM NEON `vminq_u8` darken spans, midpoint quadratic Bézier smoothing, and Cortex-A55 LTO codegen — zero runtime dependencies.
+- **Visual Brush Studio**: 5 distinct brushes (*Pen*, *Pressure Brush*, *Graphite Pencil*, *Chisel Marker*, *Highlighter*), 6 circular grayscale shade swatches, live S-curve preview, and width slider.
+- **6 Vector Shapes + Hold-to-Snap**: Dedicated *Line*, *Arrow*, *Rectangle*, *Circle*, *Triangle*, and *Coordinate Axes* tools — plus pause the stylus `350 ms` at the end of a freehand stroke to auto-snap crisp lines, circles, triangles, and rectangles.
+- **Zero-Confusion Palm Rejection & Gestures**: Stylus (`TP_DIGITIZER`) always draws with priority; resting hands and `220 ms` post-lift touches are ignored. **2-finger drag / pinch** pans & zooms with a transient mini-map, **2-finger tap** undoes, **3-finger tap** redoes, and PocketBook system top/bottom finger swipes remain usable whenever not actively drawing.
+- **Smart Select & Lasso**: Tap any placed text or image to move, resize via 4 corner handles (1-bit wireframe preview), edit, or delete — or drag a loop to lasso strokes to move, duplicate, or delete.
+- **Visual Thumbnail Notes Grid**: 3×2 grid of fitted-area `180×240` page previews, instant 1-tap `+ New` note creation, inline rename, and safe 2-tap delete.
+- **Async Offline Persistence & Export**: Coalescing background `.inkc` + `.thumb` auto-save (`/mnt/ext1/InkCanvas/`) + zero-dependency vector **PDF 1.4**, **SVG**, and grayscale **PNG** export.
 
 ---
 
@@ -27,13 +33,15 @@ It writes directly to InkView's task framebuffer and invokes the hardware **`Par
 
 | Action | Gesture / Control |
 |---|---|
-| **Show / Hide Dock** | Tap the floating bottom-right corner badge (auto-hides while drawing), bottom edge, or Menu key |
-| **Brushes** | Tap **Pen** icon to open Brush Studio (*Pen, Brush, Pencil, Marker, Highlighter*, 3 shades, live preview, width slider) |
-| **Erase** | **Erase** popover (*Stroke* or *Brush* mode) or stylus rubber / side button |
-| **Shapes** | **Shapes** card (*Line, Arrow, Rect, Circle, Triangle, Axes*) — drag for live preview or tap start + end |
-| **Pan & Zoom** | 2-finger drag / pinch, 1-finger pan (when stylus active), or `%` zoom pill (**100%** / **Fit**) |
-| **Undo / Redo** | **2-finger tap** = Undo, **3-finger tap** = Redo, dock arrows, or Prev/Next keys |
-| **Insert & Arrange** | **+ → Text / Image / Sticky / Select** → drag body to move, **drag any corner** to resize, tap **Done** |
+| **Show / Hide Dock** | Tap the auto-hiding bottom-right active-tool badge (or Menu key); start drawing to auto-hide |
+| **Icon Tooltips** | Press and hold any icon (`450 ms`) to preview its description in the top bubble |
+| **Brushes & Shades** | **Pen** icon → 5 brushes, 6 grayscale swatches, live S-curve preview, width slider |
+| **Erase & Clear Canvas** | **Eraser** popover (*Stroke* / *Brush* / safe 2-tap `⊘ Clear`) or stylus rubber / side button |
+| **Shapes** | **Shapes** pill (*Line, Arrow, Rect, Circle, Triangle, Axes*) or hold stylus `350 ms` to snap |
+| **Select / Lasso** | **Select** dock icon → tap text/image to move, resize, edit, or delete; drag loop to lasso strokes |
+| **Insert** | **+** → Text (with math shortcuts `^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`) or Image |
+| **Pan & Zoom** | **2-finger drag / pinch** (`15%–600%`) with transient mini-map, or `%` pill (**100%** / **Fit**) |
+| **Undo / Redo** | **2-finger tap** = Undo, **3-finger tap** = Redo, dock arrows, or Prev/Next hardware keys |
 
 ---
 
@@ -41,30 +49,33 @@ It writes directly to InkView's task framebuffer and invokes the hardware **`Par
 
 ![InkCanvas Architecture](docs/images/architecture.svg)
 
+InkCanvas is structured around a workspace-agnostic `AppShell` + `WorkspaceView` + `PlatformHost` boundary so future workspaces (such as an integrated document reader) can share `gfx/`, `input/`, `ui/`, and `platform/` without coupling to `notes/`.
+
 ```text
 InkCanvas/
+├── .github/workflows/ci.yml   # Automated host test, ARMhf cross-build, QEMU-ARM & ABI CI
 ├── src/
-│   ├── gfx/           # Shared 2D geometry, Camera viewport, Surface8 & E-Ink RefreshRequest
-│   ├── input/         # Shared PointerSample & hardware StylusClassifier
-│   ├── ui/            # Shared E-Ink UiLayout, UiChrome (floating cards, pills, typography) & art atlas
-│   ├── app/           # AppShell, WorkspaceView interface & PlatformHost (multi-workspace ready)
-│   ├── notes/         # NotesWorkspace, Canvas, SpatialIndex, Rasterizer, Shapes, Draft, Storage & UI
-│   ├── platform/      # Dynamic dlopen("libinkview.so") 6.11 bridge & PocketBook AppShell host
-│   └── tests/         # Host unit tests, input benchmark, and ARMhf QEMU mock InkView harness
-├── scripts/           # Cross-compile, QEMU-ARM verify, icon generator, and PB1030 deploy
-├── assets/            # 8-bit PocketBook BMP icons & Lato license
-├── docs/images/       # README graphics & architecture diagrams
-└── third_party/       # InkView 6.11 SDK headers (submodule) & stb_image.h
+│   ├── gfx/                   # Shared 2D geometry, Camera viewport, Surface8 (NEON) & RefreshRequest
+│   ├── input/                 # Shared PointerSample & hardware StylusClassifier
+│   ├── ui/                    # Shared E-Ink UiLayout, UiChrome (floating cards, bubbles) & art atlas
+│   ├── app/                   # AppShell, WorkspaceView interface & PlatformHost
+│   ├── notes/                 # NotesWorkspace, Canvas, SpatialIndex, Rasterizer, Shapes, Draft, Storage & UI
+│   ├── platform/              # Dynamic dlopen("libinkview.so") 6.11 bridge, EdgeGestureGuard & PocketBook host
+│   └── tests/                 # Host unit/stress tests, deterministic benchmark & ARMhf QEMU mock InkView
+├── scripts/                   # Cross-compile, QEMU-ARM verify, icon generator & PB1030 deploy
+├── assets/                    # 8-bit PocketBook BMP icons & Lato license
+├── docs/images/               # README graphics & architecture diagrams
+└── third_party/               # InkView 6.11 SDK headers (submodule) & stb_image.h
 ```
 
 ---
 
 ## Build & Deploy
 
-Requires a C++20 host compiler, `arm-linux-gnueabihf-g++`, `qemu-arm`, and `binutils`.
+Requires a C++20 host compiler, `arm-linux-gnueabihf-g++`, `qemu-arm`, `binutils`, and `python3`.
 
 ```sh
-# 1. Run host unit tests, cross-compile ARMv7 NEON binary, verify under QEMU-ARM & check ABI
+# 1. Run host tests, Cortex-A55 LTO ARMv7 build, QEMU-ARM verification & ELF/GLIBC ABI audit
 ./scripts/build_pb1030.sh
 
 # 2. Deploy launcher, binary, and icons to mounted PocketBook PB1030
@@ -77,7 +88,7 @@ Run `make bench` to execute the deterministic input benchmark (`pen`, `line`, `c
 
 ## Storage & Notes
 
-- Notes are saved automatically after 2 idle seconds, on note switches, and on hide/exit in `/mnt/ext1/InkCanvas/`.
+- Notes and fitted-area thumbnails auto-save asynchronously after 2 idle seconds (and flush synchronously on note switch, hide, or exit) in `/mnt/ext1/InkCanvas/`.
 - Copy PNG, JPG, or BMP files to `/mnt/ext1/InkCanvas/Images/` (or `Downloads`, `My pictures`, `Photo`) to insert them from **+ → Image**.
-- System top/bottom edge swipes are cleanly disabled while InkCanvas is visible and restored on exit.
+- PocketBook system top/bottom edge swipes are dynamically blocked only while actively drawing (stylus down/debounce or *Finger draw* ON) and restored whenever idle or on exit.
 - Third-party attributions: `third_party/stb/stb_image.h` (public domain / MIT) and Lato Bold (`assets/Lato-LICENSE.txt`).

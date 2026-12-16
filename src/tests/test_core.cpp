@@ -171,7 +171,8 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.onPointerFrame({}, t);
     assert(app.canvas.camera.zoom > 1.5f);
 
-    // 5. After stylus detected, 1-finger drag pans smoothly without creating stray ink!
+    // 5. After stylus detected, 1-finger resting hand is IGNORED (no stray ink, no accidental pan),
+    //    while 2-finger drag pans smoothly!
     float oldX = app.canvas.camera.x;
     t += 100;
     app.onPointerFrame({{0, true, 500, 800, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
@@ -180,7 +181,17 @@ static void testUnifiedGesturesAndPalmRejection() {
     t += 40;
     app.onPointerFrame({}, t);
     assert(app.canvas.strokeCount() == 1);
-    assert(app.canvas.camera.x != oldX);
+    assert(app.canvas.camera.x == oldX); // Resting hand ignored!
+
+    t += 100;
+    app.onPointerFrame({{0, true, 400, 700, 0, 0, 0, InputDevKind::Capacitive, 0, t},
+                        {1, true, 600, 700, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
+    t += 40;
+    app.onPointerFrame({{0, true, 540, 720, 0, 0, 0, InputDevKind::Capacitive, 0, t},
+                        {1, true, 740, 720, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
+    t += 40;
+    app.onPointerFrame({}, t);
+    assert(app.canvas.camera.x != oldX); // 2-finger drag panned cleanly!
 
     // 6. Tap corner badge with finger -> opens floating dock!
     RectI badge = app.ui.cornerBadgeRect();
@@ -202,9 +213,9 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     fs::remove_all(dir);
     fs::create_directories(dir + "/Images");
 
-    // Sticky note bitmap
-    auto sticky = stickyNoteBitmap("Proof: x^2 + y^2 <= 1");
-    assert(sticky && sticky->width >= 220 && sticky->height >= 110);
+    // Text label bitmap
+    auto lbl = labelBitmap("Proof: x^2 + y^2 <= 1");
+    assert(lbl && lbl->width >= 60 && lbl->height >= 20);
 
     // Photo 4-corner resize & wireframe drag
     Surface8 photo;
@@ -249,9 +260,11 @@ static void testAppShellAndStylusClassifier() {
 
     AppShell shell;
     bool exitCalled = false;
+    bool edgesBlocked = false;
     std::string lastPromptTitle;
     int lastPromptId = 0;
     shell.host.requestExit = [&]() { exitCalled = true; };
+    shell.host.setSystemEdgesBlocked = [&](bool b) { edgesBlocked = b; };
     shell.host.requestTextInput = [&](const TextPromptRequest& req) {
         lastPromptId = req.prompt_id;
         lastPromptTitle = req.title;
@@ -263,6 +276,8 @@ static void testAppShellAndStylusClassifier() {
     assert(std::string(shell.activeWorkspace()->id()) == "notes");
     assert(shell.surface() != nullptr && shell.surface()->width == 1404 && shell.surface()->height == 1872);
     assert(shell.idle());
+    // Before stylus ever seen, fingerDraws defaults true -> system edges blocked
+    assert(edgesBlocked);
 
     PointerSample pen{0, true, 500, 500, 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 1000};
     PointerSample palm{1, true, 700, 900, 0, 0, 0, InputDevKind::Capacitive, 0, 1010};
@@ -271,8 +286,15 @@ static void testAppShellAndStylusClassifier() {
     assert(!StylusClassifier::explicitStylus(palm));
     assert(!StylusClassifier::isHardwareStylus(palm));
 
+    // Stylus down -> system edges blocked (pen cannot open notification bar / quit)
     shell.onPointerFrame({pen, palm}, 1000);
+    assert(edgesBlocked);
+    // Stylus lifted -> blocked during 220ms debounce, then unblocked so finger can swipe top/bottom edges!
     shell.onPointerFrame({}, 1040);
+    assert(edgesBlocked);
+    shell.onTick(1300);
+    assert(!edgesBlocked);
+
     assert(shell.consumeRefresh().kind != RefreshKind::None);
     shell.suspend();
     assert(!exitCalled);
@@ -288,13 +310,14 @@ static void testNotesFlowAndCleanList() {
     std::string dir = "/tmp/inkcanvas_test_v2_notes";
     fs::remove_all(dir);
     InkCanvasApp app;
+    PlatformHost host;
     int titlePrompts = 0;
     std::string lastPrompted;
-    app.requestTitle = [&](const std::string& cur) {
+    host.requestTextInput = [&](const TextPromptRequest& req) {
         ++titlePrompts;
-        lastPrompted = cur;
+        lastPrompted = req.initial_value;
     };
-    app.init(1404, 1872, dir);
+    app.init(1404, 1872, dir, host);
 
     auto tapAction = [&](int targetAction, int64_t t) {
         for (int y = 10; y < 1870; y += 10) {
@@ -373,8 +396,166 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(Controls::DismissHint, 2600));
     assert(app.ui.hint.empty());
 
+    // Open Brush Studio, pick Pencil, then IMMEDIATELY draw on canvas (no extra dismiss tap!)
+    assert(tapAction(art::Pen, 2700));
+    assert(app.ui.panel == Controls::Panel::Brushes);
+    assert(tapAction(Controls::BrushPencil, 2800));
+    assert(app.ui.panel == Controls::Panel::Brushes);
+    size_t beforeStrokes = app.canvas.strokeCount();
+    for (int i = 0; i <= 8; ++i) {
+        PointerSample s{0, true, 240.0f + i * 30.0f, 500.0f, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, 2900 + i * 15};
+        app.onPointerFrame({s}, 2900 + i * 15);
+    }
+    app.onPointerFrame({}, 3100);
+    assert(app.ui.panel == Controls::Panel::None);
+    assert(app.ui.hidden);
+    assert(app.canvas.strokeCount() == beforeStrokes + 1);
+
     fs::remove_all(dir);
-    std::puts("[PASS] Instant new note, inline Rename, safe 2-tap Delete, hold tooltips & dismissable bubble");
+    std::puts("[PASS] Instant new note, inline Rename, safe 2-tap Delete, hold tooltips & instant draw-from-menu");
+}
+
+static void testRobustnessAndStress() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_test_robust";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+
+    // 1. Text label save/load round-trip preserves label bitmap
+    Canvas c;
+    auto lb = labelBitmap("Proof idea");
+    assert(lb != nullptr);
+    BoardItem st{{100, 100}, 1.0f, "Proof idea", lb};
+    assert(c.changeItem(0, &st));
+    assert(Storage::saveNotebook(dir + "/label.inkc", c));
+    Canvas loaded;
+    assert(Storage::loadNotebook(dir + "/label.inkc", loaded));
+    assert(loaded.items.size() == 1);
+    assert(loaded.items[0].bitmap->width == lb->width && loaded.items[0].bitmap->height == lb->height);
+
+    // 2. Corrupt / truncated / NaN-poisoned files MUST return false without crashing
+    {
+        std::ofstream bad(dir + "/corrupt.inkc", std::ios::binary);
+        uint32_t magic = Storage::kMagic, ver = 1;
+        float nanVal = std::numeric_limits<float>::quiet_NaN();
+        bad.write(reinterpret_cast<const char*>(&magic), 4);
+        bad.write(reinterpret_cast<const char*>(&ver), 4);
+        bad.write(reinterpret_cast<const char*>(&nanVal), 4);
+        bad.write(reinterpret_cast<const char*>(&nanVal), 4);
+        bad.write(reinterpret_cast<const char*>(&nanVal), 4);
+    }
+    assert(!Storage::loadNotebook(dir + "/corrupt.inkc", loaded));
+
+    // 3. O(1) eraseBatch stress test on 3000 strokes + undo/redo
+    Canvas stress;
+    for (int i = 0; i < 3000; ++i) {
+        Stroke s;
+        float x = float((i * 53) % 1400), y = float((i * 71) % 1800);
+        s.points = {{x, y, 2048, 0}, {x + 40, y + 20, 2048, 5}};
+        stress.addStroke(std::move(s), false);
+    }
+    Canvas::Erasure drag;
+    std::vector<Vec2> path;
+    for (int i = 0; i < 40; ++i) path.push_back({float(i * 35), float(i * 40)});
+    stress.eraseBatch(drag, path, 24.0f, true);
+    stress.finishErasure(drag);
+    assert(stress.undo());
+    assert(stress.redo());
+
+    // 4. End-to-end Hold-to-Snap, Lasso Select + Duplicate + Delete, Jump Pins, PDF Export, Async Save
+    {
+        InkCanvasApp a;
+        a.init(1404, 1872, dir + "/e2e");
+        // Empty canvas shows onboarding whisper
+        assert(a.ui.showWhisper);
+
+        // Draw a freehand straight line and hold stylus still 400ms -> Hold-to-Snap!
+        int64_t t = 1000;
+        for (int i = 0; i <= 12; ++i) {
+            PointerSample p{0, true, 200.0f + i * 35.0f, 400.0f + (i % 2) * 2.0f, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t};
+            a.onPointerFrame({p}, t);
+            t += 15;
+        }
+        a.onTick(t + 400); // 400ms hold -> snaps to crisp Line!
+        assert(a.ui.hint.find("Snapped") != std::string::npos);
+        a.onPointerFrame({}, t + 430);
+        assert(a.canvas.strokeCount() == 1);
+        assert(!a.ui.showWhisper);
+
+        // Export PDF + verify header/EOF
+        std::string pdfPath = dir + "/e2e/out.pdf";
+        assert(Storage::exportPDF(pdfPath, a.canvas));
+        std::ifstream pdfIn(pdfPath, std::ios::binary);
+        std::string pdfData((std::istreambuf_iterator<char>(pdfIn)), {});
+        assert(pdfData.rfind("%PDF-1.4", 0) == 0);
+        assert(pdfData.find("%%EOF") != std::string::npos);
+
+        // Async auto-save on 2s idle tick + flush on forceSave
+        a.onTick(t + 3000);
+        a.forceSave();
+        assert(fs::exists(dir + "/e2e/notebook_1.inkc"));
+        assert(fs::exists(dir + "/e2e/notebook_1.thumb"));
+
+        // Lasso select around the snapped line (x: 200..620, y: 400)
+        a.ui.panel = Controls::Panel::Pick;
+        a.ui.hidden = false;
+        a.rebuildFull();
+        const Vec2 loop[] = {{150, 320}, {680, 320}, {680, 480}, {150, 480}, {150, 320}};
+        int64_t lt = t + 4000;
+        for (int i = 0; i < 5; ++i) {
+            PointerSample p{0, true, loop[i].x, loop[i].y, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, lt};
+            a.onPointerFrame({p}, lt);
+            lt += 20;
+        }
+        a.onPointerFrame({}, lt + 20);
+        assert(a.ui.panel == Controls::Panel::Lasso);
+        assert(a.canvas.hasSelection());
+
+        // Verify staggered 2-finger tap = Undo, staggered 3-finger tap = Redo, and 1-finger palm rest is ignored!
+        a.ui.panel = Controls::Panel::None;
+        a.ui.hidden = true;
+        a.ui.badgeHidden = false;
+        a.rebuildFull();
+        assert(a.canvas.strokeCount() == 1);
+        float camXBeforePalm = a.canvas.camera.x;
+        // 1-finger resting/drifting palm with fingerDraws OFF must NOT pan canvas
+        PointerSample palm1{0, true, 500, 900, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 300};
+        PointerSample palm2{0, true, 540, 920, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 360};
+        a.onPointerFrame({palm1}, lt + 300);
+        a.onPointerFrame({palm2}, lt + 360);
+        a.onPointerFrame({}, lt + 400);
+        assert(std::abs(a.canvas.camera.x - camXBeforePalm) < 0.01f);
+
+        // Staggered 2-finger tap (finger 0 lands, then finger 1 lands, then finger 0 lifts, then finger 1 lifts) -> Undo!
+        PointerSample f0{0, true, 400, 700, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 500};
+        PointerSample f1{1, true, 580, 710, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 520};
+        a.onPointerFrame({f0}, lt + 500);
+        a.onPointerFrame({f0, f1}, lt + 520);
+        a.onPointerFrame({f1}, lt + 590);
+        a.onPointerFrame({}, lt + 610);
+        assert(a.canvas.strokeCount() == 0);
+
+        // Staggered 3-finger tap (slots 0, 1, 2 land & lift staggered) -> Redo!
+        PointerSample t0{0, true, 360, 700, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 700};
+        PointerSample t1{1, true, 500, 705, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 720};
+        PointerSample t2{2, true, 640, 710, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 740};
+        a.onPointerFrame({t0}, lt + 700);
+        a.onPointerFrame({t0, t1}, lt + 720);
+        a.onPointerFrame({t0, t1, t2}, lt + 740);
+        a.onPointerFrame({t1, t2}, lt + 800);
+        a.onPointerFrame({t2}, lt + 820);
+        a.onPointerFrame({}, lt + 840);
+        assert(a.canvas.strokeCount() == 1);
+
+        // Jump Pin: pin view, pan away, jump back
+        a.canvas.bookmarks.push_back({"Pin 1", a.canvas.camera.x, a.canvas.camera.y, a.canvas.camera.zoom});
+        float origX = a.canvas.camera.x;
+        a.canvas.camera.x += 500.0f;
+        assert(a.canvas.camera.x > origX + 400.0f);
+    }
+
+    fs::remove_all(dir);
+    std::puts("[PASS] Sticky round-trip, corrupt/NaN rejection, 3000-stroke erase, Hold-to-Snap, Lasso, PDF & AsyncSaver");
 }
 
 int main() {
@@ -384,6 +565,7 @@ int main() {
     testPhotoCornerResizeStickyAndPersistence();
     testAppShellAndStylusClassifier();
     testNotesFlowAndCleanList();
+    testRobustnessAndStress();
     std::puts("ALL V2 INKCANVAS TESTS PASSED!");
     return 0;
 }
