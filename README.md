@@ -12,7 +12,7 @@
 
 **InkCanvas** is a native C++20 infinite-canvas handwriting and note-taking application engineered for the **PocketBook InkPad One (PB1030, Rockchip RK3566, Firmware 6.11+)**.
 
-It writes directly to InkView's task framebuffer and invokes hardware **`PartialUpdateHandwrite`** / **`DynamicUpdateA2`** waveforms for near-instant E-Ink response, with NEON-accelerated rasterization, live Bézier smoothing, hold-to-snap shapes, Lasso selection, fitted-area thumbnail notes, and offline **PDF / SVG / PNG** export.
+It writes directly to InkView's task framebuffer and invokes hardware **`PartialUpdateHandwrite`** / **`DynamicUpdateA2`** waveforms for near-instant E-Ink response, followed by a grayscale partial refresh when idle. It features NEON-accelerated rasterization, live Bézier smoothing, hold-to-snap shapes, Lasso selection, fitted-area thumbnail notes, and offline **PDF / SVG / PNG** export.
 
 ---
 

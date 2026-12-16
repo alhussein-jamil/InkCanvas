@@ -160,6 +160,13 @@ public:
             presentNavigation();
         auto result = pending;
         pending.clear();
+        if (result.kind == RefreshKind::Fast || result.kind == RefreshKind::Handwrite) {
+            grayscaleDirty.include(result.rect);
+        } else if (result.kind >= RefreshKind::Partial && !grayscaleDirty.empty() &&
+                   result.rect.x0 <= grayscaleDirty.x0 && result.rect.y0 <= grayscaleDirty.y0 &&
+                   result.rect.x1 >= grayscaleDirty.x1 && result.rect.y1 >= grayscaleDirty.y1) {
+            grayscaleDirty = {};
+        }
         return result;
     }
 
@@ -241,6 +248,9 @@ public:
         if (expire && now >= expire) {
             clearBubble();
         }
+        // Fast e-ink waveforms can discard gray paper and ink until a partial refresh.
+        if (mode == Mode::Idle && !grayscaleDirty.empty() && now - lastInput >= 250)
+            pending.merge(RefreshKind::Partial, grayscaleDirty);
         syncSystemEdgePolicy(now);
     }
 
@@ -405,6 +415,7 @@ public:
             // 3 fingers -> strictly reserved for 3-finger tap Redo (never pan/pinch on 3 fingers!)
             if (touches == 3 || maxTouchCount >= 3) {
                 if (mode != Mode::TouchHold) {
+                    if (mode == Mode::Pinch) finish();
                     mode = Mode::TouchHold;
                     navigationPending = false;
                 }
@@ -510,7 +521,7 @@ private:
 
     Vec2 origin, last, anchor, gestureStart, startPoint, holdAnchor;
     float initialSpan = 1.0f, initialZoom = 1.0f;
-    RectI preview, eraserRingRect;
+    RectI preview, eraserRingRect, grayscaleDirty;
     std::vector<Vec2> eraseCenters;
     std::vector<Vec2> lassoWorld;
 
@@ -1424,7 +1435,7 @@ private:
         if (ui.panel != Controls::Panel::None || !ui.hint.empty() || renderedCamera.zoom != cam.zoom ||
             std::abs(dx) >= w / 2 || std::abs(dy) >= h / 2) {
             navigationPending = false;
-            // Ultra-fast draft render during active pinch-zoom (skips Bezier & dot grid; crisp settle on lift)
+            // Simplified strokes during active pinch-zoom; crisp settle on lift.
             canvas.render(surface, {0, 0, w, h}, nullptr, -1, true);
             ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
             miniMapVisible = true;

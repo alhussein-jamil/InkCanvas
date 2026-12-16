@@ -36,6 +36,72 @@ static void testSpatialIndexAndPerf() {
     assert(render_ms < 200);
 }
 
+static void testPaperRenderingAndNavigation() {
+    Canvas canvas;
+    canvas.camera = {-73.0f, 19.0f, 1.3f};
+    Surface8 normal, draft;
+    normal.resize(320, 240);
+    draft.resize(320, 240);
+    for (auto paper : {TemplateType::Blank, TemplateType::DotGrid, TemplateType::SquareGrid,
+                       TemplateType::Ruled, TemplateType::Isometric}) {
+        canvas.bg_template = paper;
+        canvas.render(normal, {0, 0, 320, 240});
+        canvas.render(draft, {0, 0, 320, 240}, nullptr, -1, true);
+        assert(normal.pixels == draft.pixels);
+    }
+
+    char dir[] = "/tmp/inkcanvas_paper_test_XXXXXX";
+    char* created = mkdtemp(dir);
+    assert(created);
+    {
+        InkCanvasApp app;
+        app.init(800, 1000, dir);
+        app.consumeRefresh();
+        app.canvas.bg_template = TemplateType::SquareGrid;
+        app.rebuildFull();
+        app.consumeRefresh();
+
+        auto fingers = [&](int64_t t, float x0, float x1, bool third = false) {
+            std::vector<PointerSample> frame{
+                {0, true, x0, 400, 0, 0, 0, InputDevKind::Capacitive, 0, t},
+                {1, true, x1, 400, 0, 0, 0, InputDevKind::Capacitive, 0, t},
+            };
+            if (third) frame.push_back({2, true, 600, 500, 0, 0, 0, InputDevKind::Capacitive, 0, t});
+            app.onPointerFrame(frame, t);
+        };
+        fingers(1000, 200, 400);
+        fingers(1040, 100, 500);
+        assert(app.consumeRefresh().kind == RefreshKind::Fast);
+        fingers(1080, 100, 500, true);
+        assert(app.consumeRefresh().kind == RefreshKind::Partial);
+        app.onPointerFrame({}, 1120);
+        Surface8 expected;
+        expected.resize(800, 1000);
+        app.canvas.render(expected, {0, 0, 800, 1000});
+        for (int y = 0; y < 200; ++y)
+            for (int x = 0; x < 300; ++x)
+                assert(app.surface.pixels[size_t(y) * 800 + x] == expected.pixels[size_t(y) * 800 + x]);
+
+        PointerSample pen{0, true, 200, 400, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, 2000};
+        app.onPointerFrame({pen}, 2000);
+        auto fast = app.consumeRefresh();
+        assert(fast.kind == RefreshKind::Fast);
+        app.onTick(2400);
+        assert(app.consumeRefresh().kind == RefreshKind::None);
+        app.onPointerFrame({}, 2410);
+        app.consumeRefresh();
+        app.onTick(2660);
+        auto settled = app.consumeRefresh();
+        assert(settled.kind == RefreshKind::Partial);
+        assert(settled.rect.x0 <= fast.rect.x0 && settled.rect.y0 <= fast.rect.y0 &&
+               settled.rect.x1 >= fast.rect.x1 && settled.rect.y1 >= fast.rect.y1);
+        app.onTick(2750);
+        assert(app.consumeRefresh().kind == RefreshKind::None);
+    }
+    std::filesystem::remove_all(dir);
+    std::puts("[PASS] Paper rendering, interrupted navigation and grayscale settling");
+}
+
 static void testAllFiveBrushesAndSixShapes() {
     namespace fs = std::filesystem;
     std::string dir = "/tmp/inkcanvas_v2_brushes_shapes";
@@ -558,6 +624,7 @@ static void testRobustnessAndStress() {
 
 int main() {
     testSpatialIndexAndPerf();
+    testPaperRenderingAndNavigation();
     testAllFiveBrushesAndSixShapes();
     testUnifiedGesturesAndPalmRejection();
     testPhotoCornerResizeStickyAndPersistence();
