@@ -3,6 +3,8 @@
 # InkCanvas
 
 [![CI](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml/badge.svg)](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/alhussein-jamil/InkCanvas?color=141414)](https://github.com/alhussein-jamil/InkCanvas/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-2E7D32)](LICENSE)
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
 ![Target](https://img.shields.io/badge/Target-ARMv7%20NEON%20(Cortex--A55)-141414)
 ![Platform](https://img.shields.io/badge/PocketBook-PB1030%20%7C%20InkView%206.11%2B-333333)
