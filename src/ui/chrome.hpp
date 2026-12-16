@@ -72,12 +72,15 @@ struct MaskAtlas {
         }
     }
 
-    void draw(Surface8& s, int x, int y, int index, bool inverse) const {
+    void draw(Surface8& s, int x, int y, int index, bool inverse, bool dimmed = false) const {
         auto src = data.data() + index * w * h;
         for (int j = std::max(0, -y); j < std::min(h, s.height - y); ++j) {
             for (int i = std::max(0, -x); i < std::min(w, s.width - x); ++i) {
                 int a = src[j * w + i];
-                if (a) s.pixels[(y + j) * s.width + x + i] = inverse ? a : 255 - a;
+                if (a) {
+                    if (dimmed) a = (a * 72) >> 8; // Subtle 28% contrast for disabled icons
+                    s.pixels[(y + j) * s.width + x + i] = inverse ? a : 255 - a;
+                }
             }
         }
     }
@@ -132,8 +135,23 @@ public:
         buttons.push_back({virtualRect, action});
     }
 
-    void stamp(Surface8& s, int x, int y, int i, bool inverse = false) const {
-        icons.draw(s, layout.x(x) - icons.w / 2, layout.y(y) - icons.h / 2, i, inverse);
+    void stamp(Surface8& s, int x, int y, int i, bool inverse = false, bool dimmed = false) const {
+        icons.draw(s, layout.x(x) - icons.w / 2, layout.y(y) - icons.h / 2, i, inverse, dimmed);
+    }
+
+    // Fast nearest-neighbor blit of a grayscale thumbnail into a screen rect
+    void blitThumb(Surface8& dst, const Surface8& thumb, RectI virtualRect) const {
+        RectI r = layout.rect(virtualRect).clipped(dst.width, dst.height);
+        if (r.empty() || thumb.width <= 0 || thumb.height <= 0 || thumb.pixels.empty()) return;
+        int rw = r.width(), rh = r.height();
+        for (int y = 0; y < rh; ++y) {
+            int sy = (y * thumb.height) / rh;
+            const uint8_t* srcRow = thumb.pixels.data() + size_t(sy) * thumb.width;
+            uint8_t* dstRow = dst.pixels.data() + size_t(r.y0 + y) * dst.width + r.x0;
+            for (int x = 0; x < rw; ++x) {
+                dstRow[x] = srcRow[(x * thumb.width) / rw];
+            }
+        }
     }
 
     void label(Surface8& s, int x, int y, const std::string& str, bool inverse = false) const {
@@ -157,46 +175,38 @@ public:
         s.fillRect(b.x0, b.y0, b.x1, b.y1, color);
     }
 
+    static void fillRoundedRect(Surface8& s, RectI b, int radius, uint8_t color) {
+        if (b.empty()) return;
+        radius = std::min({radius, b.width() / 2, b.height() / 2});
+        if (radius <= 0) {
+            s.fillRect(b.x0, b.y0, b.x1, b.y1, color);
+            return;
+        }
+        int r2 = radius * radius;
+        for (int i = 0; i < radius; ++i) {
+            int d = radius - 1 - i;
+            int inset = radius - int(std::round(std::sqrt(float(r2 - d * d))));
+            s.fillRect(b.x0 + inset, b.y0 + i, b.x1 - inset, b.y0 + i + 1, color);
+            s.fillRect(b.x0 + inset, b.y1 - 1 - i, b.x1 - inset, b.y1 - i, color);
+        }
+        if (b.y0 + radius < b.y1 - radius)
+            s.fillRect(b.x0, b.y0 + radius, b.x1, b.y1 - radius, color);
+    }
+
     void floatingCard(Surface8& s, RectI r) const {
         RectI sh = layout.rect({r.x0 + 5, r.y0 + 5, r.x1 + 5, r.y1 + 5});
-        int rad = layout.px(18);
-        if (!sh.empty()) {
-            int rr = std::min({rad, sh.width() / 2, sh.height() / 2});
-            for (int i = 0; i < rr; ++i) {
-                int d = rr - 1 - i;
-                int inset = rr - int(std::round(std::sqrt(float(rr * rr - d * d))));
-                s.fillRect(sh.x0 + inset, sh.y0 + i, sh.x1 - inset, sh.y0 + i + 1, 200);
-                s.fillRect(sh.x0 + inset, sh.y1 - 1 - i, sh.x1 - inset, sh.y1 - i, 200);
-            }
-            if (sh.y0 + rr < sh.y1 - rr)
-                s.fillRect(sh.x0, sh.y0 + rr, sh.x1, sh.y1 - rr, 200);
-        }
+        fillRoundedRect(s, sh, layout.px(18), 200);
         box(s, r, false, 18);
     }
 
     void box(Surface8& s, RectI r, bool solid, int cornerUnits = 14) const {
         r = layout.rect(r);
-        auto rounded = [&](RectI b, int radius, int color) {
-            if (b.empty()) return;
-            radius = std::min({radius, b.width() / 2, b.height() / 2});
-            if (radius <= 0) {
-                s.fillRect(b.x0, b.y0, b.x1, b.y1, color);
-                return;
-            }
-            int r2 = radius * radius;
-            for (int i = 0; i < radius; ++i) {
-                int d = radius - 1 - i;
-                int inset = radius - int(std::round(std::sqrt(float(r2 - d * d))));
-                s.fillRect(b.x0 + inset, b.y0 + i, b.x1 - inset, b.y0 + i + 1, color);
-                s.fillRect(b.x0 + inset, b.y1 - 1 - i, b.x1 - inset, b.y1 - i, color);
-            }
-            if (b.y0 + radius < b.y1 - radius)
-                s.fillRect(b.x0, b.y0 + radius, b.x1, b.y1 - radius, color);
-        };
         int rad = layout.px(cornerUnits);
-        rounded(r, rad, 0);
-        if (!solid)
-            rounded(r.expanded(-std::max(1, layout.px(2))), std::max(0, rad - layout.px(2)), 255);
+        fillRoundedRect(s, r, rad, 0);
+        if (!solid) {
+            int border = std::max(1, layout.px(2));
+            fillRoundedRect(s, r.expanded(-border), std::max(0, rad - border), 255);
+        }
     }
 
     void button(Surface8& s, int x, int y, int w, int id, const std::string& txt, bool inverse = false) {
@@ -217,26 +227,12 @@ public:
         int half = std::min(w / 2 - 24, (tw + closeSpace) / 2 + 40);
         RectI screenR = layout.topRect({center - half, 26, center + half, 102});
 
-        // Subtle drop shadow + rounded white card with black outline
-        auto drawRounded = [&](RectI b, int radius, int color) {
-            if (b.empty()) return;
-            radius = std::min({radius, b.width() / 2, b.height() / 2});
-            int r2 = radius * radius;
-            for (int i = 0; i < radius; ++i) {
-                int d = radius - 1 - i;
-                int inset = radius - int(std::round(std::sqrt(float(r2 - d * d))));
-                s.fillRect(b.x0 + inset, b.y0 + i, b.x1 - inset, b.y0 + i + 1, color);
-                s.fillRect(b.x0 + inset, b.y1 - 1 - i, b.x1 - inset, b.y1 - i, color);
-            }
-            if (b.y0 + radius < b.y1 - radius)
-                s.fillRect(b.x0, b.y0 + radius, b.x1, b.y1 - radius, color);
-        };
         int rad = layout.px(36);
         int sh = layout.px(4);
-        drawRounded({screenR.x0 + sh, screenR.y0 + sh, screenR.x1 + sh, screenR.y1 + sh}, rad, 200);
-        drawRounded(screenR, rad, 0);
+        fillRoundedRect(s, {screenR.x0 + sh, screenR.y0 + sh, screenR.x1 + sh, screenR.y1 + sh}, rad, 200);
+        fillRoundedRect(s, screenR, rad, 0);
         int border = std::max(1, layout.px(2));
-        drawRounded(screenR.expanded(-border), std::max(0, rad - border), 255);
+        fillRoundedRect(s, screenR.expanded(-border), std::max(0, rad - border), 255);
 
         // Text centered in the content portion of the pill
         int textX = center - (tw + closeSpace) / 2;

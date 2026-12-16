@@ -50,7 +50,6 @@ public:
         // Insert & Place (150..159)
         AddText = 150,
         AddImage,
-        AddSticky,
         SelectItem,
         ImagePrev,
         ImageNext,
@@ -58,6 +57,10 @@ public:
         Accept,
         Cancel,
         Remove,
+        LassoDup,
+        LassoDelete,
+        LassoDone,
+        ClearCanvas,
         // Dynamic lists (non-overlapping ranges for up to 1000 notes)
         File = 200,
         Note = 1000,
@@ -77,13 +80,15 @@ public:
         Settings,
         ConfirmExit,
         Pick,
-        Place
+        Place,
+        Lasso
     };
 
     Panel panel = Panel::None;
 
     struct NoteRow {
         std::string id, title, meta;
+        std::shared_ptr<Surface8> thumb;
     };
     std::vector<NoteRow> notes;
     std::string confirmDeleteId;
@@ -95,6 +100,10 @@ public:
 
     bool existing = false;
     bool textItem = false;
+    bool canUndo = false;
+    bool canRedo = false;
+    bool showWhisper = false;
+    bool confirmClear = false;
     int page = 0;
 
     static constexpr uint8_t kShades[6] = {0, 42, 85, 128, 170, 210};
@@ -113,6 +122,7 @@ public:
     std::string hint;
 
     static constexpr int pageSize = 5;
+    static constexpr int notesPageSize = 6; // 3x2 visual thumbnail grid
     static constexpr int bar = 116; // Slightly taller for BIGGER, ultra-legible 54px icons!
 
     int widthAt(float x) const {
@@ -160,7 +170,6 @@ public:
             case ShapeAxes:         return "Coordinate axes";
             case AddText:           return "Insert text";
             case AddImage:          return "Insert image";
-            case AddSticky:         return "Insert sticky note";
             case SelectItem:        return "Select & move item";
             case Smaller:           return "Zoom out";
             case Actual:            return "Reset zoom to 100%";
@@ -177,23 +186,30 @@ public:
             case Remove:            return "Delete item";
             case EditText:          return "Edit text";
             case Accept:            return "Place item";
+            case LassoDup:          return "Duplicate selection";
+            case LassoDelete:       return "Delete selection";
+            case LassoDone:         return "Done";
+            case ClearCanvas:       return "Clear canvas";
             default:                return nullptr;
         }
     }
 
     int dockHeight() const { return layout.px(bar); }
 
-    // Floating corner badge in bottom-right when dock is collapsed
+    // Fixed-position bottom-right active-tool badge (fullscreen)
     RectI cornerBadgeRect() const {
-        int pad = 22;
-        int sz = 82;
+        int pad = 22, sz = 82;
         return layout.rect({layout.span - pad - sz, -pad - sz, layout.span - pad, -pad});
     }
 
     static int listDepth(size_t count, int header, int row) {
         return header + row * std::clamp(int(count), 1, pageSize) + (count > pageSize ? 104 : 0);
     }
-    int notesDepth() const { return listDepth(notes.size(), 134, 108); }
+    int notesDepth() const {
+        int visible = std::clamp(int(notes.size()) - page * notesPageSize, 1, notesPageSize);
+        int rows = (visible + 2) / 3;
+        return 134 + rows * 316 + (int(notes.size()) > notesPageSize ? 92 : 16);
+    }
     int imagesDepth() const { return listDepth(files.size(), 176, 104); }
 
     int panelTop(Panel p) const {
@@ -220,9 +236,54 @@ public:
     }
 
     void draw(Surface8& s, float zoom, TemplateType paper, const std::string& name) {
-        beginFrame(s.width, s.height, !hidden || !badgeHidden || !hint.empty(), 54);
+        beginFrame(s.width, s.height, !hidden || !badgeHidden || !hint.empty() || showWhisper, 54);
         drawControls(s, zoom, paper, name);
         endFrame();
+    }
+
+    // Transient top-right mini-map shown ONLY during active pan/zoom
+    RectI miniMapRect() const {
+        return layout.topRect({layout.span - 168, 28, layout.span - 24, 212}).expanded(8);
+    }
+
+    void drawMiniMap(Surface8& s, const RectF& content, const RectF& view) const {
+        RectI mr = layout.topRect({layout.span - 164, 32, layout.span - 28, 208});
+        if (mr.empty()) return;
+        // White card with subtle border
+        s.fillRect(mr.x0, mr.y0, mr.x1, mr.y1, 255);
+        s.strokeRect(mr.x0, mr.y0, mr.x1, mr.y1, std::max(1, layout.px(2)), 60);
+
+        RectF world = view;
+        if (!content.empty()) world.include(content);
+        float padW = std::max(100.0f, world.width() * 0.12f);
+        float padH = std::max(100.0f, world.height() * 0.12f);
+        world.x0 -= padW; world.x1 += padW;
+        world.y0 -= padH; world.y1 += padH;
+
+        RectI inner = mr.expanded(-std::max(4, layout.px(8)));
+        float sx = float(inner.width()) / std::max(1.0f, world.width());
+        float sy = float(inner.height()) / std::max(1.0f, world.height());
+        float sc = std::min(sx, sy);
+        float ox = inner.x0 + (inner.width() - world.width() * sc) * 0.5f;
+        float oy = inner.y0 + (inner.height() - world.height() * sc) * 0.5f;
+
+        auto mapRect = [&](const RectF& r) -> RectI {
+            return RectI{
+                int(std::lround(ox + (r.x0 - world.x0) * sc)),
+                int(std::lround(oy + (r.y0 - world.y0) * sc)),
+                int(std::lround(ox + (r.x1 - world.x0) * sc)),
+                int(std::lround(oy + (r.y1 - world.y0) * sc))
+            }.clipped(inner.x1, inner.y1);
+        };
+        if (!content.empty()) {
+            RectI cr = mapRect(content);
+            if (!cr.empty()) s.fillRect(cr.x0, cr.y0, cr.x1, cr.y1, 205);
+        }
+        RectI vr = mapRect(view);
+        if (!vr.empty()) {
+            s.strokeRect(vr.x0, vr.y0, std::max(vr.x0 + 4, vr.x1), std::max(vr.y0 + 4, vr.y1),
+                         std::max(1, layout.px(2)), 0);
+        }
     }
 
     // Purely visual live S-curve stroke preview + dot-to-dot width slider (zero words)
@@ -271,15 +332,57 @@ private:
         const int dock = -bar;
         const int cardBottom = dock - 16;
 
-        // Fullscreen mode: show only the sleek auto-hiding corner logo badge!
+        // Fullscreen mode: live active-tool corner badge + subtle empty-canvas whisper!
         if (hidden) {
+            if (showWhisper && hint.empty()) {
+                std::string msg = "2-finger pan & pinch  |  2-finger tap undo  |  Tap corner for tools";
+                int cx = w / 2 - measure(msg) / 2;
+                for (auto ch : msg) {
+                    int i = glyph(ch);
+                    letters.draw(s, layout.x(cx), layout.y(-64), i, false, true);
+                    cx += art::advance[i];
+                }
+            }
             if (!badgeHidden) {
+                // Only the sleek bottom-right active-tool badge in fullscreen (full canvas drawable!)
                 int pad = 22, sz = 82;
                 RectI br{w - pad - sz, -pad - sz, w - pad, -pad};
                 floatingCard(s, br);
-                stamp(s, (br.x0 + br.x1) / 2, (br.y0 + br.y1) / 2, art::Pen, false);
-                buttons.push_back({br.expanded(14), CornerToggle});
+                int bcx = (br.x0 + br.x1) / 2, bcy = (br.y0 + br.y1) / 2;
+                if (tool == art::Erase) stamp(s, bcx, bcy, art::Erase, false);
+                else if (tool == art::Line) drawShapeGlyph(s, bcx, bcy, activeShape, false);
+                else if (tool == art::Move) stamp(s, bcx, bcy, art::Move, false);
+                else drawBrushGlyph(s, bcx, bcy, activeBrush, false);
+                buttons.push_back({br.expanded(12), CornerToggle});
             }
+            if (!hint.empty()) drawHint(s);
+            return;
+        }
+
+        // Lasso Selection floating bar (Duplicate | Delete | Done)
+        if (panel == Panel::Lasso) {
+            int c = w / 2;
+            floatingCard(s, {c - 228, dock + 10, c + 228, -10});
+            auto lBtn = [&](int cx, int action, bool dark, auto drawFn) {
+                RectI vis{cx - 46, dock + 18, cx + 46, dock + 98};
+                if (dark) box(s, vis, true, 16);
+                drawFn(cx, dock + 58, dark);
+                buttons.push_back({{cx - 56, dock + 6, cx + 56, -6}, action});
+            };
+            lBtn(c - 144, LassoDup, false, [&](int cx, int cy, bool inv) {
+                // Crisp overlapping-squares duplicate glyph
+                uint8_t fg = inv ? 255 : 0;
+                seg(s, cx - 18, cy - 16, cx + 8,  cy - 16, 2.2f, fg);
+                seg(s, cx - 18, cy - 16, cx - 18, cy + 10, 2.2f, fg);
+                seg(s, cx - 18, cy + 10, cx - 6,  cy + 10, 2.2f, fg);
+                seg(s, cx + 8,  cy - 16, cx + 8,  cy - 6,  2.2f, fg);
+                seg(s, cx - 6,  cy - 4,  cx + 18, cy - 4,  2.4f, fg);
+                seg(s, cx + 18, cy - 4,  cx + 18, cy + 18, 2.4f, fg);
+                seg(s, cx + 18, cy + 18, cx - 6,  cy + 18, 2.4f, fg);
+                seg(s, cx - 6,  cy + 18, cx - 6,  cy - 4,  2.4f, fg);
+            });
+            lBtn(c, LassoDelete, false, [&](int cx, int cy, bool inv) { stamp(s, cx, cy, art::Trash, inv); });
+            lBtn(c + 144, LassoDone, true, [&](int cx, int cy, bool inv) { stamp(s, cx, cy, art::Check, inv); });
             if (!hint.empty()) drawHint(s);
             return;
         }
@@ -312,30 +415,31 @@ private:
             return;
         }
 
-        // Sleek 9-icon Floating Bottom Dock (BIG 54u icons, generous breathing room!)
+        // Sleek 11-icon Floating Bottom Dock (BIG 54u icons, generous breathing room!)
         constexpr int dockIcons[] = {
-            art::Pen,   // Brushes group (Pen / Fountain / Pencil / Marker / Highlighter)
-            art::Erase, // Eraser group (Stroke / Brush)
-            art::Circle,// Shapes group (Line / Arrow / Rect / Circle / Triangle / Axes)
-            art::Plus,  // Insert group (Text / Image / Sticky / Select)
+            art::Pen,    // Brushes group
+            art::Erase,  // Eraser & Clear Canvas
+            art::Circle, // Shapes group
+            art::Select, // Select item (move/resize/delete) or Lasso strokes
+            art::Plus,   // Insert (Text / Image)
             art::Undo,
             art::Redo,
-            art::Zoom,  // Zoom & Pan pill
-            art::Gear,  // Settings & Paper
-            art::Menu,  // Notes manager
-            art::Down   // Hide to corner badge
+            art::Zoom,   // Zoom & Pan
+            art::Gear,   // Paper & Settings
+            art::Menu,   // Notes
+            art::Down    // Hide to corner badge
         };
         constexpr int kCount = int(std::size(dockIcons));
-        int unit = std::min(126, (w - 120) / kCount);
+        int unit = std::min(116, (w - 110) / kCount);
         int divCount = 3;
-        int totalW = unit * kCount + divCount * 20;
+        int totalW = unit * kCount + divCount * 18;
         int x = (w - totalW) / 2;
-        floatingCard(s, {std::max(16, x - 20), dock + 10, std::min(w - 16, x + totalW + 20), -10});
+        floatingCard(s, {std::max(14, x - 18), dock + 10, std::min(w - 14, x + totalW + 18), -10});
 
         for (int i = 0; i < kCount; ++i) {
-            if (i == 4 || i == 6 || i == 9) {
-                fill(s, {x + 9, dock + 34, x + 11, dock + 82}, 195);
-                x += 20;
+            if (i == 5 || i == 7 || i == 10) {
+                fill(s, {x + 8, dock + 34, x + 10, dock + 82}, 195);
+                x += 18;
             }
             int icon = dockIcons[i];
             int cx = x + unit / 2;
@@ -349,20 +453,23 @@ private:
             bool selected = (icon == art::Pen && tool == art::Pen) ||
                             (icon == art::Erase && tool == art::Erase) ||
                             (icon == art::Circle && tool == art::Line) ||
+                            (icon == art::Select && (panel == Panel::Pick || panel == Panel::Lasso)) ||
                             (icon == art::Zoom && tool == art::Move) ||
                             open;
             if (selected) {
                 box(s, {cx - 42, dock + 20, cx + 42, dock + 96}, true, 16);
             }
-            int act = (icon == art::Down) ? int(Hide) : icon;
+            int act = (icon == art::Down) ? int(Hide) : (icon == art::Select ? int(SelectItem) : icon);
             buttons.push_back({{x, dock, x + unit, 0}, act});
             if (icon == art::Zoom) {
                 label(s, cx, dock + 58, std::to_string(int(std::round(zoom * 100))) + "%", selected);
+            } else if (icon == art::Pen && !open) {
+                drawBrushGlyph(s, cx, dock + 58, activeBrush, selected);
             } else {
                 int drawIcon = icon;
-                if (icon == art::Pen && activeBrush == ToolType::Fountain) drawIcon = art::Brush;
                 if (icon == art::Circle && activeShape == ShapeKind::Line) drawIcon = art::Line;
-                stamp(s, cx, dock + 58, open ? art::Close : drawIcon, selected);
+                bool dim = (icon == art::Undo && !canUndo) || (icon == art::Redo && !canRedo);
+                stamp(s, cx, dock + 58, open ? art::Close : drawIcon, selected, dim);
             }
             x += unit;
         }
@@ -373,7 +480,7 @@ private:
             int y0 = cardBottom - 410;
             floatingCard(s, {c - 460, y0, c + 460, cardBottom});
 
-            // Row 1: 5 Visual Brush Icons (Fineliner, Fountain, Pencil, Marker, Highlighter) — ZERO text
+            // Row 1: 5 Crisp Visual Brush Icons (Fineliner, Fountain, Pencil, Marker, Highlighter)
             const ToolType bTypes[5] = {
                 ToolType::Fineliner, ToolType::Fountain, ToolType::Pencil,
                 ToolType::Marker, ToolType::Highlighter
@@ -381,9 +488,9 @@ private:
             const int bActs[5] = {
                 BrushFineliner, BrushFountain, BrushPencil, BrushMarker, BrushHighlighter
             };
+            int by = y0 + 58;
             for (int i = 0; i < 5; ++i) {
                 int bx = c + (i - 2) * 164;
-                int by = y0 + 58;
                 bool sel = (activeBrush == bTypes[i]);
                 RectI tile{bx - 64, by - 42, bx + 64, by + 42};
                 if (sel) box(s, tile, true, 16);
@@ -415,17 +522,31 @@ private:
             buttons.push_back({{c - 400, cardBottom - 102, c + 400, cardBottom - 12}, Slider});
 
         } else if (panel == Panel::Eraser) {
-            int c = w / 2 - 260;
-            floatingCard(s, {c - 178, cardBottom - 148, c + 178, cardBottom});
+            // Eraser modes (Stroke | Brush) + divider + Clear Canvas stop-sign (⊘)
+            int c = w / 2 - 180;
+            floatingCard(s, {c - 266, cardBottom - 148, c + 266, cardBottom});
             auto tile = [&](int cx, int act, bool sel, bool brushMode, const char* lbl) {
-                RectI r{cx - 74, cardBottom - 134, cx + 74, cardBottom - 14};
+                RectI r{cx - 72, cardBottom - 134, cx + 72, cardBottom - 14};
                 if (sel) box(s, r, true, 16);
                 drawEraserGlyph(s, cx, cardBottom - 92, brushMode, sel);
                 label(s, cx, cardBottom - 36, lbl, sel);
-                buttons.push_back({r.expanded(8), act});
+                buttons.push_back({r.expanded(6), act});
             };
-            tile(c - 84, WholeErase, !brushErase, false, "Stroke");
-            tile(c + 84, BrushErase, brushErase, true, "Brush");
+            tile(c - 176, WholeErase, !brushErase, false, "Stroke");
+            tile(c - 16,  BrushErase, brushErase, true, "Brush");
+            fill(s, {c + 76, cardBottom - 122, c + 78, cardBottom - 26}, 205);
+            {
+                int cx = c + 170;
+                RectI r{cx - 74, cardBottom - 134, cx + 74, cardBottom - 14};
+                if (confirmClear) {
+                    box(s, r, true, 16);
+                    label(s, cx, cardBottom - 74, "Clear?", true);
+                } else {
+                    drawStopClearGlyph(s, cx, cardBottom - 92);
+                    label(s, cx, cardBottom - 36, "Clear");
+                }
+                buttons.push_back({r.expanded(8), ClearCanvas});
+            }
 
         } else if (panel == Panel::Shapes) {
             // Single-row 6-icon purely visual Shape Bar — ZERO words
@@ -446,21 +567,14 @@ private:
             }
 
         } else if (panel == Panel::Insert) {
-            // Compact 4-icon purely visual Insert Pill — ZERO words
+            // Compact 2-icon purely visual Insert Pill (Text | Image) — Select is now on the main dock!
             int c = w / 2;
-            floatingCard(s, {c - 280, cardBottom - 124, c + 280, cardBottom});
+            floatingCard(s, {c - 154, cardBottom - 124, c + 154, cardBottom});
             int cy = cardBottom - 62;
-            const int acts[4] = {AddText, AddImage, AddSticky, SelectItem};
-            for (int i = 0; i < 4; ++i) {
-                int ix = c - 195 + i * 130;
-                if (i == 2) {
-                    drawStickyGlyph(s, ix, cy, false);
-                } else {
-                    int sym = (i == 0) ? art::Text : (i == 1 ? art::Picture : art::Select);
-                    stamp(s, ix, cy, sym);
-                }
-                buttons.push_back({{ix - 56, cardBottom - 118, ix + 56, cardBottom - 6}, acts[i]});
-            }
+            stamp(s, c - 72, cy, art::Text);
+            buttons.push_back({{c - 140, cardBottom - 118, c - 4, cardBottom - 6}, AddText});
+            stamp(s, c + 72, cy, art::Picture);
+            buttons.push_back({{c + 4, cardBottom - 118, c + 140, cardBottom - 6}, AddImage});
 
         } else if (panel == Panel::Images) {
             int c = w / 2, y = cardBottom - imagesDepth();
@@ -507,96 +621,96 @@ private:
             }
 
         } else if (panel == Panel::Menu) {
+            // Visual 3x2 Thumbnail Notes Grid (modern reMarkable / Supernote style)
             int c = w / 2;
-            const int halfW = 480;
+            const int halfW = 486;
             const int left = c - halfW, right = c + halfW;
             const int y0 = cardBottom - notesDepth();
             floatingCard(s, {left, y0, right, cardBottom});
 
-            // Clean header: left-aligned "Notes (N)" + right-aligned dark "+ New" pill
+            // Header: left-aligned "Notes (N)" + right-aligned dark "+ New" pill
             std::string heading = "Notes (" + std::to_string(notes.size()) + ")";
-            labelLeft(s, left + 42, y0 + 58, heading);
+            labelLeft(s, left + 40, y0 + 58, heading);
             {
-                RectI nb{right - 224, y0 + 24, right - 36, y0 + 92};
+                RectI nb{right - 216, y0 + 24, right - 36, y0 + 92};
                 box(s, nb, true, 16);
                 label(s, (nb.x0 + nb.x1) / 2, (nb.y0 + nb.y1) / 2, "+ New", true);
                 buttons.push_back({nb.expanded(8), New});
             }
             fill(s, {left + 32, y0 + 114, right - 32, y0 + 116}, 205);
 
-            // Airy, modern list rows with left accent bar for active note & inline Rename / Delete
-            const int rowH = 108;
-            const int listTop = y0 + 124;
-            for (int i = 0; i < pageSize; ++i) {
-                int index = page * pageSize + i;
+            const int cardW = 286, cardH = 296, gapX = 24, gapY = 20;
+            const int gridLeft = c - (cardW * 3 + gapX * 2) / 2;
+            const int gridTop = y0 + 132;
+            for (int i = 0; i < notesPageSize; ++i) {
+                int index = page * notesPageSize + i;
                 if (index >= int(notes.size())) break;
                 const auto& row = notes[index];
                 bool isActive = (row.id == name);
                 bool confirming = (!confirmDeleteId.empty() && confirmDeleteId == row.id);
-                int ry0 = listTop + i * rowH;
-                int ry1 = ry0 + rowH - 6;
-                int rcy = (ry0 + ry1) / 2;
+                int col = i % 3, rIdx = i / 3;
+                int x0 = gridLeft + col * (cardW + gapX);
+                int yCard = gridTop + rIdx * (cardH + gapY);
+                RectI card{x0, yCard, x0 + cardW, yCard + cardH};
 
-                if (i > 0) fill(s, {left + 36, ry0 - 3, right - 36, ry0 - 1}, 230);
+                // Card frame (active note gets bold double frame!)
+                box(s, card, false, 14);
                 if (isActive) {
-                    fill(s, {left + 26, ry0 + 4, right - 26, ry1 - 4}, 242);
-                    fill(s, {left + 26, ry0 + 16, left + 34, ry1 - 16}, 0);
+                    box(s, card.expanded(-3), false, 12);
                 }
 
-                // Inline right-side actions (Rename + Delete, or dark "Delete?" confirmation pill)
-                int actionLeft = right - 216;
-                if (confirming) {
-                    RectI cf{right - 212, rcy - 32, right - 36, rcy + 32};
-                    box(s, cf, true, 14);
-                    label(s, (cf.x0 + cf.x1) / 2, rcy, "Delete?", true);
-                    buttons.push_back({cf.expanded(6), DeleteRow + index});
-                    actionLeft = cf.x0 - 12;
+                // Visual page thumbnail preview
+                RectI thumbBox{x0 + 14, yCard + 14, x0 + cardW - 14, yCard + 216};
+                if (row.thumb && !row.thumb->pixels.empty()) {
+                    blitThumb(s, *row.thumb, thumbBox);
                 } else {
-                    bool canDelete = (notes.size() > 1);
-                    int renCx = canDelete ? (right - 164) : (right - 76);
-                    RectI renBox{renCx - 34, rcy - 34, renCx + 34, rcy + 34};
-                    box(s, renBox, false, 14);
-                    stamp(s, renCx, rcy, art::Pen, false);
-                    buttons.push_back({renBox.expanded(6), RenameRow + index});
-                    actionLeft = renBox.x0 - 12;
+                    Camera cam;
+                    cam.zoom = 0.35f * layout.scale;
+                    s.drawTemplate(TemplateType::DotGrid, cam, layout.rect(thumbBox));
+                }
+                fill(s, {x0 + 14, yCard + 216, x0 + cardW - 14, yCard + 218}, 220);
 
-                    if (canDelete) {
-                        int delCx = right - 74;
-                        RectI delBox{delCx - 34, rcy - 34, delCx + 34, rcy + 34};
-                        box(s, delBox, false, 14);
-                        stamp(s, delCx, rcy, art::Trash, false);
-                        buttons.push_back({delBox.expanded(6), DeleteRow + index});
+                // Tapping thumbnail opens the note immediately
+                buttons.push_back({{x0, yCard, x0 + cardW, yCard + 220}, Note + index});
+
+                // Card footer: title + inline Rename / Delete (or "Delete?" confirm)
+                int fy = yCard + 256;
+                if (confirming) {
+                    RectI cf{x0 + 24, fy - 28, x0 + cardW - 24, fy + 28};
+                    box(s, cf, true, 12);
+                    label(s, (cf.x0 + cf.x1) / 2, fy, "Delete?", true);
+                    buttons.push_back({cf.expanded(6), DeleteRow + index});
+                } else {
+                    bool canDel = (notes.size() > 1);
+                    int actLeft = canDel ? (x0 + cardW - 118) : (x0 + cardW - 64);
+                    int maxTitleW = actLeft - (x0 + 16);
+                    std::string t = row.title;
+                    if (nativeText && std::any_of(t.begin(), t.end(), [](unsigned char ch) { return ch >= 128; })) {
+                        nativeLabels.push_back({{x0 + 14, fy - 24, actLeft, fy + 24}, t, false});
+                        t.clear();
+                    } else if (measure(t) > maxTitleW) {
+                        while (!t.empty() && measure(t) > std::max(40, maxTitleW - 32)) t.pop_back();
+                        t += "...";
+                    }
+                    if (!t.empty()) labelLeft(s, x0 + 16, fy, t);
+
+                    int renX = canDel ? (x0 + cardW - 86) : (x0 + cardW - 36);
+                    stamp(s, renX, fy, art::Pen, false);
+                    buttons.push_back({{renX - 28, yCard + 222, renX + 28, yCard + cardH}, RenameRow + index});
+                    if (canDel) {
+                        int delX = x0 + cardW - 32;
+                        stamp(s, delX, fy, art::Trash, false);
+                        buttons.push_back({{delX - 28, yCard + 222, delX + 28, yCard + cardH}, DeleteRow + index});
                     }
                 }
-
-                // Subtle right-aligned metadata (e.g. "Dec 16, 4 KB") before action icons
-                int titleMaxW = actionLeft - (left + 56) - 16;
-                if (!row.meta.empty() && !confirming) {
-                    int mw = measure(row.meta);
-                    labelRight(s, actionLeft - 14, rcy, row.meta);
-                    titleMaxW -= (mw + 28);
-                }
-
-                // Left-aligned note title
-                std::string text = row.title;
-                if (nativeText && std::any_of(text.begin(), text.end(), [](unsigned char ch) { return ch >= 128; })) {
-                    nativeLabels.push_back({{left + 52, rcy - 28, left + 52 + std::max(120, titleMaxW), rcy + 28}, text, false});
-                    text.clear();
-                } else if (measure(text) > titleMaxW) {
-                    while (!text.empty() && measure(text) > std::max(60, titleMaxW - 36)) text.pop_back();
-                    text += "...";
-                }
-                if (!text.empty()) labelLeft(s, left + 52, rcy, text);
-
-                // Tapping row body opens note immediately
-                buttons.push_back({{left + 26, ry0, actionLeft, ry1}, Note + index});
             }
 
-            if (notes.size() > pageSize) {
-                fill(s, {left + 32, cardBottom - 96, right - 32, cardBottom - 94}, 215);
-                if (page > 0) button(s, left + 136, cardBottom - 48, 180, Previous, "< Prev");
-                if ((page + 1) * pageSize < int(notes.size())) button(s, right - 136, cardBottom - 48, 180, Next, "Next >");
-                label(s, c, cardBottom - 48, std::to_string(page + 1) + " / " + std::to_string((notes.size() + pageSize - 1) / pageSize));
+            if (int(notes.size()) > notesPageSize) {
+                fill(s, {left + 32, cardBottom - 92, right - 32, cardBottom - 90}, 215);
+                if (page > 0) button(s, left + 136, cardBottom - 46, 180, Previous, "< Prev");
+                if ((page + 1) * notesPageSize < int(notes.size())) button(s, right - 136, cardBottom - 46, 180, Next, "Next >");
+                int pages = (int(notes.size()) + notesPageSize - 1) / notesPageSize;
+                label(s, c, cardBottom - 46, std::to_string(page + 1) + " / " + std::to_string(pages));
             }
 
         } else if (panel == Panel::Settings) {
@@ -665,30 +779,63 @@ private:
 
     void drawBrushGlyph(Surface8& s, int cx, int cy, ToolType t, bool inv) const {
         uint8_t fg = inv ? 255 : 0;
-        uint8_t mid = inv ? 175 : 155;
+        uint8_t bg = inv ? 0 : 255;
+        uint8_t mid = inv ? 165 : 175;
+        const float lw = 2.4f;
         if (t == ToolType::Fineliner) {
             stamp(s, cx, cy, art::Pen, inv);
         } else if (t == ToolType::Fountain) {
             stamp(s, cx, cy, art::Brush, inv);
         } else if (t == ToolType::Pencil) {
-            // Classic angled wooden pencil + sharpened cone + graphite tip + grain trail
-            seg(s, cx - 8, cy + 8, cx + 22, cy - 22, 6.5f, fg);
-            seg(s, cx - 4, cy + 4, cx + 18, cy - 18, 2.2f, inv ? 40 : 220);
-            seg(s, cx - 22, cy + 22, cx - 10, cy + 10, 3.0f, fg);
-            seg(s, cx - 24, cy + 24, cx - 21, cy + 21, 1.8f, fg);
-            // Tiny textured graphite wave underneath
-            seg(s, cx - 24, cy + 26, cx + 16, cy + 26, 2.2f, fg, !inv);
+            // Crisp outlined wooden pencil: hollow angled hexagonal body, ferrule + eraser cap, triangular cone + sharp graphite tip
+            // Outer body parallel walls (45 deg)
+            seg(s, cx - 14, cy + 2,  cx + 10, cy - 22, lw, fg); // top-left edge
+            seg(s, cx - 2,  cy + 14, cx + 22, cy - 10, lw, fg); // bottom-right edge
+            // Eraser cap & metal ferrule bands at top-right
+            seg(s, cx + 10, cy - 22, cx + 22, cy - 10, lw, fg); // eraser end
+            seg(s, cx + 4,  cy - 16, cx + 16, cy - 4,  lw, fg); // ferrule seam 1
+            seg(s, cx + 1,  cy - 13, cx + 13, cy - 1,  1.6f, fg); // ferrule seam 2
+            // Center wood flute line along barrel
+            seg(s, cx - 8,  cy + 8,  cx + 7,  cy - 7,  1.5f, fg);
+            // Sharpened wooden cone meeting at sharp tip (-22, +22)
+            seg(s, cx - 14, cy + 2,  cx - 22, cy + 22, lw, fg);
+            seg(s, cx - 2,  cy + 14, cx - 22, cy + 22, lw, fg);
+            seg(s, cx - 14, cy + 2,  cx - 2,  cy + 14, 1.6f, fg); // wood collar zig-line
+            // Solid dark graphite tip
+            seg(s, cx - 18, cy + 16, cx - 22, cy + 22, 3.0f, fg);
+            seg(s, cx - 16, cy + 18, cx - 22, cy + 22, 3.0f, fg);
         } else if (t == ToolType::Marker) {
-            // Bold chisel-tip marker body + thick solid stroke underneath
-            seg(s, cx - 6, cy + 4, cx + 20, cy - 22, 9.5f, fg);
-            seg(s, cx - 18, cy + 16, cx - 8, cy + 6, 6.0f, mid);
-            seg(s, cx - 26, cy + 24, cx + 18, cy + 24, 5.2f, fg);
+            // Unmistakable fat vertical-ish felt-tip marker: wide barrel, collar step, bold chisel nib + crisp stroke
+            // Wide rounded barrel outline (upright, slightly bold)
+            seg(s, cx - 12, cy - 24, cx + 12, cy - 24, lw, fg); // top
+            seg(s, cx - 12, cy - 24, cx - 12, cy + 4,  lw, fg); // left wall
+            seg(s, cx + 12, cy - 24, cx + 12, cy + 4,  lw, fg); // right wall
+            seg(s, cx - 12, cy + 4,  cx + 12, cy + 4,  lw, fg); // shoulder
+            seg(s, cx - 11, cy - 14, cx + 11, cy - 14, 1.8f, fg); // cap band
+            // Tapered collar
+            seg(s, cx - 8,  cy + 4,  cx - 6,  cy + 13, lw, fg);
+            seg(s, cx + 8,  cy + 4,  cx + 6,  cy + 13, lw, fg);
+            // Bold solid felt nib at bottom
+            seg(s, cx - 6,  cy + 13, cx + 6,  cy + 13, lw, fg);
+            seg(s, cx - 5,  cy + 15, cx + 5,  cy + 21, 3.8f, fg);
+            seg(s, cx - 5,  cy + 21, cx + 5,  cy + 15, 3.8f, fg);
+            // Crisp thick horizontal marker dash underneath
+            seg(s, cx - 22, cy + 26, cx + 22, cy + 26, 3.4f, fg);
         } else if (t == ToolType::Highlighter) {
-            // Wide soft highlight band + angled highlighter chisel
-            seg(s, cx - 28, cy + 20, cx + 26, cy + 20, 8.5f, mid);
-            seg(s, cx - 6, cy + 6, cx + 20, cy - 20, 8.0f, fg);
-            seg(s, cx - 2, cy + 2, cx + 16, cy - 16, 4.0f, inv ? 0 : 255);
-            seg(s, cx - 16, cy + 16, cx - 8, cy + 8, 5.5f, fg);
+            // Unmistakable angled chisel highlighter + wide soft highlight ribbon behind tip
+            // Wide soft highlight ribbon on bottom
+            seg(s, cx - 26, cy + 21, cx + 26, cy + 21, 6.5f, mid);
+            // Wide angled highlighter body (hollow outline, distinct asymmetric wedge tip)
+            seg(s, cx - 10, cy - 4,  cx + 12, cy - 24, lw, fg); // upper barrel edge
+            seg(s, cx + 4,  cy + 10, cx + 24, cy - 10, lw, fg); // lower barrel edge
+            seg(s, cx + 12, cy - 24, cx + 24, cy - 10, lw, fg); // back end
+            seg(s, cx - 10, cy - 4,  cx + 4,  cy + 10, lw, fg); // neck collar
+            // Asymmetric flat chisel nib touching the highlight ribbon
+            seg(s, cx - 10, cy - 4,  cx - 21, cy + 12, lw, fg);
+            seg(s, cx + 4,  cy + 10, cx - 11, cy + 20, lw, fg);
+            seg(s, cx - 21, cy + 12, cx - 11, cy + 20, 3.2f, fg); // bold flat chisel edge
+            // Clean hollow interior highlight reflection
+            (void)bg;
         }
     }
 
@@ -756,19 +903,17 @@ private:
         }
     }
 
-    void drawStickyGlyph(Surface8& s, int cx, int cy, bool inv) const {
-        uint8_t fg = inv ? 255 : 0;
-        const float r = 2.4f;
-        // Square card with folded bottom-right dog-ear + 2 subtle note lines
-        seg(s, cx - 22, cy - 22, cx + 22, cy - 22, r, fg);
-        seg(s, cx - 22, cy - 22, cx - 22, cy + 22, r, fg);
-        seg(s, cx - 22, cy + 22, cx + 8,  cy + 22, r, fg);
-        seg(s, cx + 22, cy - 22, cx + 22, cy + 8,  r, fg);
-        seg(s, cx + 8,  cy + 22, cx + 22, cy + 8,  r, fg);
-        seg(s, cx + 8,  cy + 22, cx + 8,  cy + 8,  r, fg);
-        seg(s, cx + 8,  cy + 8,  cx + 22, cy + 8,  r, fg);
-        seg(s, cx - 13, cy - 8,  cx + 12, cy - 8,  1.8f, fg);
-        seg(s, cx - 13, cy + 2,  cx + 2,  cy + 2,  1.8f, fg);
+    // Crisp prohibition / clear stop-sign (circle with 45-degree diagonal slash)
+    void drawStopClearGlyph(Surface8& s, int cx, int cy) const {
+        constexpr int kN = 28;
+        const float r = 2.8f;
+        for (int i = 0; i < kN; ++i) {
+            float a0 = i * 6.2831853f / kN;
+            float a1 = (i + 1) * 6.2831853f / kN;
+            seg(s, cx + int(std::round(std::cos(a0) * 23)), cy + int(std::round(std::sin(a0) * 23)),
+                   cx + int(std::round(std::cos(a1) * 23)), cy + int(std::round(std::sin(a1) * 23)), r, 0);
+        }
+        seg(s, cx - 16, cy - 16, cx + 16, cy + 16, r, 0);
     }
 };
 
