@@ -1,7 +1,7 @@
 #pragma once
 
+#include "note_types.hpp"
 #include "objects.hpp"
-#include "types.hpp"
 
 #include <algorithm>
 #include <cmath>

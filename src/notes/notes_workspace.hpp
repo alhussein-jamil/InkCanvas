@@ -1,12 +1,13 @@
 #pragma once
 
+#include "../app/workspace.hpp"
+#include "../input/pointer.hpp"
 #include "canvas.hpp"
-#include "controls.hpp"
 #include "draft.hpp"
+#include "notes_ui.hpp"
 #include "rasterizer.hpp"
 #include "shapes.hpp"
 #include "storage.hpp"
-#include "wrist_guard.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -19,40 +20,47 @@
 
 namespace inkcanvas {
 
-enum class RefreshKind : uint8_t {
-    None = 0,
-    Handwrite = 1, // PartialUpdateHandwrite / DynamicUpdateA2 (lowest latency)
-    Fast = 2,      // DynamicUpdateA2 / DynamicUpdateBW (pan/zoom/UI)
-    Partial = 3,   // PartialUpdate (crisp settle)
-    Full = 4,      // FullUpdate (ghost clear)
-};
-
-struct RefreshRequest {
-    RefreshKind kind = RefreshKind::None;
-    RectI rect;
-
-    void merge(RefreshKind k, const RectI& r) {
-        if (k == RefreshKind::None || r.empty()) return;
-        if (static_cast<uint8_t>(k) > static_cast<uint8_t>(kind)) kind = k;
-        rect.include(r);
-    }
-
-    void clear() {
-        kind = RefreshKind::None;
-        rect = RectI{};
-    }
-};
-
-class InkCanvasApp {
+class NotesWorkspace final : public WorkspaceView {
 public:
+    enum PromptId : int {
+        PromptNoteTitle = 1,
+        PromptCanvasLabel = 2,
+    };
+
     Canvas canvas;
     Surface8 surface;
     Controls ui;
 
+    // Legacy standalone callbacks (also automatically bridged when initialized via PlatformHost)
     std::function<void()> on_exit_requested;
     std::function<void(const std::string&)> requestTitle;
     std::function<void(const std::string&)> requestLabel;
     std::function<void()> presentLoading;
+
+    const char* id() const override { return "notes"; }
+
+    void setNativeTextAvailable(bool available) override {
+        ui.nativeText = available;
+    }
+
+    const Surface8& framebuffer() const override { return surface; }
+    const std::vector<NativeLabel>& nativeLabels() const override { return ui.nativeLabels; }
+    int uiPx(int units) const override { return ui.layout.px(units); }
+
+    void onTextInput(int prompt_id, const std::string& value, bool accepted) override {
+        if (prompt_id == PromptCanvasLabel) {
+            setLabel(accepted ? value : "");
+        } else if (prompt_id == PromptNoteTitle) {
+            if (accepted && !value.empty()) setTitle(value);
+            else rebuildFull();
+        }
+    }
+
+    void init(int w, int h, const std::string& dir, PlatformHost& host) override {
+        host_ = &host;
+        ui.nativeText = host.nativeTextAvailable;
+        init(w, h, dir);
+    }
 
     void setLabel(std::string value) {
         if (value.find_first_not_of(" ") == std::string::npos) {
@@ -140,7 +148,7 @@ public:
         rebuildFull(RefreshKind::Full);
     }
 
-    void resize(int w, int h) {
+    void resize(int w, int h) override {
         finish();
         clearAnchor();
         surface.resize(w, h);
@@ -148,9 +156,9 @@ public:
         rebuildFull(RefreshKind::Full);
     }
 
-    bool idle() const { return mode == Mode::Idle; }
+    bool idle() const override { return mode == Mode::Idle; }
 
-    RefreshRequest consumeRefresh() {
+    RefreshRequest consumeRefresh() override {
         if (placing() && draft.dirty && lastInput >= draft.nextPaintMs)
             paintDraft(draft.interacting);
         previewShape(lastInput);
@@ -183,7 +191,7 @@ public:
         return true;
     }
 
-    void onTick(int64_t now) {
+    void onTick(int64_t now) override {
         if (placing() && draft.dirty && now >= draft.nextPaintMs)
             paintDraft(draft.interacting);
         previewShape(now);
@@ -191,6 +199,16 @@ public:
             paintErasure();
         if (navigationPending && now >= nextPan)
             presentNavigation();
+
+        // Press-and-hold on any UI icon (>= 450ms) shows its tooltip description without triggering click
+        if (mode == Mode::TouchButton && !tooltipShown && touchAction >= 0 &&
+            touchAction != Controls::DismissHint && (now - downTime) >= 450) {
+            if (const char* tip = Controls::actionTooltip(touchAction)) {
+                tooltipShown = true;
+                showBubble(tip, now, 3000);
+            }
+        }
+
         if (mode != Mode::Idle && mode != Mode::Ignore)
             return;
         if (canvas.dirty_flag && now - lastInput >= 2000) {
@@ -198,13 +216,11 @@ public:
             forceSave();
         }
         if (expire && now >= expire) {
-            expire = 0;
-            ui.hint.clear();
-            rebuildFull();
+            clearBubble();
         }
     }
 
-    void rebuildFull(RefreshKind kind = RefreshKind::Partial) {
+    void rebuildFull(RefreshKind kind = RefreshKind::Partial) override {
         awaitingEnd = false;
         navigationPending = false;
         RectI full{0, 0, surface.width, surface.height};
@@ -219,7 +235,7 @@ public:
         pending.merge(kind, full);
     }
 
-    void onKey(int key, int64_t now) {
+    void onKey(int key, int64_t now) override {
         if (mode != Mode::Idle) return;
         lastInput = now;
         if (placing() || ui.panel == Controls::Panel::Pick) {
@@ -234,7 +250,7 @@ public:
     }
 
     // === Unified, Zero-Confusion Gesture & Palm Rejection Engine ===
-    void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) {
+    void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) override {
         int touches = 0;
         const PointerSample* pen = nullptr;
         const PointerSample* first = nullptr;
@@ -246,8 +262,8 @@ public:
                 pen = &p;
                 break;
             }
-            if (WristGuard::explicitStylus(p) || (!seenPen && WristGuard::isHardwareStylus(p))) {
-                if (!pen || WristGuard::explicitStylus(p)) pen = &p;
+            if (StylusClassifier::explicitStylus(p) || (!seenPen && StylusClassifier::isHardwareStylus(p))) {
+                if (!pen || StylusClassifier::explicitStylus(p)) pen = &p;
                 continue;
             }
             ++touches;
@@ -266,7 +282,7 @@ public:
                 else
                     finish();
                 penDown = true;
-                if (!seenPen && WristGuard::explicitStylus(*pen)) {
+                if (!seenPen && StylusClassifier::explicitStylus(*pen)) {
                     rememberPen = seenPen = true;
                     if (!fingerPrefSet) ui.fingerDraws = false;
                 }
@@ -360,7 +376,7 @@ public:
         contact(*first, false);
     }
 
-    void suspend() {
+    void suspend() override {
         finish();
         clearAnchor();
         penDown = waitForClear = false;
@@ -368,13 +384,40 @@ public:
     }
 
 private:
+    PlatformHost* host_ = nullptr;
+
+    bool askText(PromptId pid, const char* dialogTitle, const std::string& initial, int maxLen) {
+        if (host_ && host_->requestTextInput) {
+            host_->requestTextInput({int(pid), dialogTitle, initial, maxLen});
+            return true;
+        }
+        if (pid == PromptNoteTitle && requestTitle) {
+            requestTitle(initial);
+            return true;
+        }
+        if (pid == PromptCanvasLabel && requestLabel) {
+            requestLabel(initial);
+            return true;
+        }
+        return false;
+    }
+
+    void flushNow() {
+        if (host_ && host_->presentImmediate) host_->presentImmediate();
+        else if (presentLoading) presentLoading();
+    }
+
+    void exitApp() {
+        if (host_ && host_->requestExit) host_->requestExit();
+        else if (on_exit_requested) on_exit_requested();
+    }
     enum class Mode { Idle, DragItem, ResizeItem, Sliding, Button, TouchButton, Ignore, Ink, Shape, Erase, Pan, Pinch };
     Mode mode = Mode::Idle;
 
     std::string data, current = "notebook_1", renameTarget;
     bool navigationPending = false, saved = false, penDown = false, seenPen = false;
     bool fingerPrefSet = false, waitForClear = false, rememberPen = false, pendingSticky = false;
-    bool moved = false, awaitingEnd = false, shapePending = false;
+    bool moved = false, awaitingEnd = false, shapePending = false, tooltipShown = false;
     int touchAction = -1, maxTouchCount = 0;
 
     int64_t lastInput = 0, rejectUntil = 0, expire = 0, downTime = 0;
@@ -418,8 +461,32 @@ private:
         pending.merge(RefreshKind::Fast, br);
     }
 
+    void showBubble(std::string msg, int64_t now, int64_t durationMs = 2600) {
+        ui.hint = std::move(msg);
+        expire = (durationMs > 0) ? (now + durationMs) : 0;
+        RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
+        canvas.render(surface, topBand);
+        overlay();
+        pending.merge(RefreshKind::Fast, topBand);
+    }
+
+    void clearBubble() {
+        expire = 0;
+        if (ui.hint.empty()) return;
+        ui.hint.clear();
+        RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
+        canvas.render(surface, topBand);
+        overlay();
+        pending.merge(RefreshKind::Fast, topBand);
+    }
+
     void releaseButton(int64_t now) {
         mode = Mode::Idle;
+        if (tooltipShown) {
+            tooltipShown = false;
+            expire = now + 2200; // Keep tooltip readable briefly after lift; tap 'x' to hide sooner
+            return;
+        }
         if (now - downTime < 650) execute(touchAction);
     }
 
@@ -551,13 +618,13 @@ private:
 
     void itemAction(int action) {
         using C = Controls;
-        if (action == C::EditText && requestLabel) {
+        if (action == C::EditText) {
             std::string cur = draft.item.text;
             if (cur.rfind("[S]", 0) == 0) {
                 pendingSticky = true;
                 cur = cur.substr(3);
             }
-            requestLabel(cur);
+            askText(PromptCanvasLabel, "Canvas text", cur, 120);
             return;
         }
         if (action == C::Accept || (action == C::Remove && ui.existing)) {
@@ -577,6 +644,11 @@ private:
     }
 
     void execute(int action) {
+        // Dismiss notification / tooltip bubble immediately (works in any panel/mode)
+        if (action == Controls::DismissHint) {
+            clearBubble();
+            return;
+        }
         if (placing() || ui.panel == Controls::Panel::Pick) {
             itemAction(action);
             return;
@@ -607,10 +679,10 @@ private:
         if (action >= Controls::File && action < Controls::File + Controls::pageSize) {
             size_t idx = size_t(ui.page * Controls::pageSize + action - Controls::File);
             if (idx < ui.files.size()) {
-                if (presentLoading) {
+                if ((host_ && host_->presentImmediate) || presentLoading) {
                     ui.hint = "Opening image...";
                     rebuildFull(RefreshKind::Fast);
-                    presentLoading();
+                    flushNow();
                 }
                 auto img = importImage(ui.files[idx].path);
                 if (img) startDraft({{}, 1.0f, {}, img}, canvas.items.size());
@@ -662,8 +734,10 @@ private:
             if (idx >= 0 && idx < int(ui.notes.size())) {
                 renameTarget = ui.notes[idx].id;
                 ui.panel = Panel::Menu;
-                if (requestTitle) requestTitle(title(renameTarget));
-                else { ui.panel = Panel::None; ui.hint = "Keyboard unavailable."; }
+                if (!askText(PromptNoteTitle, "Note title", title(renameTarget), 48)) {
+                    ui.panel = Panel::None;
+                    ui.hint = "Keyboard unavailable.";
+                }
                 int y = std::min(ui.panelTop(old), ui.panelTop(ui.panel));
                 canvas.render(surface, {0, y, surface.width, surface.height});
                 overlay();
@@ -674,8 +748,11 @@ private:
 
         if (action >= Controls::Note) {
             int idx = action - Controls::Note;
-            if (idx >= 0 && idx < int(ui.notes.size()) && ui.notes[idx].id != current)
+            if (idx >= 0 && idx < int(ui.notes.size()) && ui.notes[idx].id != current) {
                 switchBoard(ui.notes[idx].id, false);
+                ui.hint = "Opened " + title(current);
+                expire = lastInput + 2200;
+            }
             rebuildFull();
             return;
         }
@@ -684,22 +761,29 @@ private:
         if (action >= Controls::Paper && action < Controls::Paper + 5) {
             canvas.bg_template = TemplateType(action - Controls::Paper);
             canvas.dirty_flag = true;
+            if (const char* pName = Controls::actionTooltip(action)) {
+                ui.hint = pName;
+                expire = lastInput + 2200;
+            }
             rebuildFull();
             return;
         }
 
         // Brush Studio selections (keep Brush Studio open so user sees live S-curve update!)
-        if (action >= Controls::BrushFineliner && action <= Controls::ShadeGray) {
+        if (action >= Controls::BrushFineliner && action <= Controls::Shade5) {
             if (action == Controls::BrushFineliner)   ui.activeBrush = ToolType::Fineliner;
             if (action == Controls::BrushFountain)    ui.activeBrush = ToolType::Fountain;
             if (action == Controls::BrushPencil)      ui.activeBrush = ToolType::Pencil;
             if (action == Controls::BrushMarker)      ui.activeBrush = ToolType::Marker;
             if (action == Controls::BrushHighlighter) ui.activeBrush = ToolType::Highlighter;
-            if (action == Controls::ShadeBlack)       ui.inkShade = 0;
-            if (action == Controls::ShadeDark)        ui.inkShade = 72;
-            if (action == Controls::ShadeGray)        ui.inkShade = 140;
+            if (action >= Controls::Shade0 && action <= Controls::Shade5)
+                ui.inkShade = Controls::kShades[action - Controls::Shade0];
             ui.tool = art::Pen;
             ui.panel = Panel::Brushes;
+            if (action >= Controls::BrushFineliner && action <= Controls::BrushHighlighter) {
+                if (const char* bName = Controls::actionTooltip(action))
+                    showBubble(bName, lastInput, 2200);
+            }
             overlay();
             pending.merge(RefreshKind::Fast, {0, ui.panelTop(Panel::Brushes), surface.width, surface.height});
             return;
@@ -709,7 +793,16 @@ private:
         if (action >= Controls::ShapeLine && action <= Controls::ShapeAxes) {
             ui.activeShape = static_cast<ShapeKind>(action - Controls::ShapeLine);
             ui.tool = art::Line;
+            if (const char* sName = Controls::actionTooltip(action)) {
+                ui.hint = std::string(sName) + " - drag or tap 2 points";
+                expire = lastInput + 2400;
+            }
             canvas.render(surface, {0, ui.panelTop(old), surface.width, surface.height});
+            if (!ui.hint.empty()) {
+                RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
+                canvas.render(surface, topBand);
+                pending.merge(RefreshKind::Fast, topBand);
+            }
             overlay();
             pending.merge(RefreshKind::Fast, {0, ui.panelTop(old), surface.width, surface.height});
             return;
@@ -750,22 +843,26 @@ private:
                 ui.brushErase = (action == Controls::BrushErase);
                 Storage::writeTextAtomic(data + "/brush-eraser", ui.brushErase ? "1" : "0");
                 ui.tool = art::Erase;
+                ui.hint = ui.brushErase ? "Brush eraser" : "Stroke eraser";
+                expire = lastInput + 2200;
                 break;
             case Controls::FingerDrawsToggle:
                 fingerPrefSet = true;
                 ui.fingerDraws = !ui.fingerDraws;
                 Storage::writeTextAtomic(data + "/finger-draws", ui.fingerDraws ? "1" : "0");
                 ui.panel = Panel::Settings;
+                ui.hint = ui.fingerDraws ? "Finger draw ON" : "Finger draw OFF (1-finger pans)";
+                expire = lastInput + 2400;
                 break;
             case Controls::AddText:
                 pendingSticky = false;
-                if (requestLabel) requestLabel("");
-                else ui.hint = "Keyboard unavailable.";
+                if (!askText(PromptCanvasLabel, "Canvas text", "", 120))
+                    ui.hint = "Keyboard unavailable.";
                 break;
             case Controls::AddSticky:
                 pendingSticky = true;
-                if (requestLabel) requestLabel("");
-                else ui.hint = "Keyboard unavailable.";
+                if (!askText(PromptCanvasLabel, "Sticky note", "", 120))
+                    ui.hint = "Keyboard unavailable.";
                 break;
             case Controls::AddImage:
                 listImages();
@@ -808,11 +905,6 @@ private:
                 canvas.dirty_flag = true;
                 if (action != Controls::Actual) ui.panel = Panel::Scale;
                 break;
-            case Controls::Rename:
-                ui.panel = Panel::Menu;
-                if (requestTitle) requestTitle(title(current));
-                else { ui.panel = Panel::None; ui.hint = "Keyboard unavailable."; }
-                break;
             case Controls::Refresh:
                 rebuildFull(RefreshKind::Full);
                 return;
@@ -845,7 +937,7 @@ private:
                     ui.panel = Panel::ConfirmExit;
                     break;
                 }
-                if (forceSave() && on_exit_requested) on_exit_requested();
+                if (forceSave()) exitApp();
                 return;
             default:
                 break;
@@ -927,6 +1019,7 @@ private:
                     origin = pos;
                     mode = Mode::TouchButton;
                     touchAction = action;
+                    tooltipShown = false;
                 }
                 return;
             }
@@ -1223,5 +1316,7 @@ private:
         }
     }
 };
+
+using InkCanvasApp = NotesWorkspace;
 
 } // namespace inkcanvas

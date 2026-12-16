@@ -44,8 +44,12 @@ It writes directly to InkView's task framebuffer and invokes the hardware **`Par
 ```text
 InkCanvas/
 ├── src/
-│   ├── core/          # Canvas, SpatialIndex, WristGuard, DraftController, Rasterizer, Storage, UI
-│   ├── platform/      # Dynamic dlopen("libinkview.so") 6.11 bridge & PB1030 event loop
+│   ├── gfx/           # Shared 2D geometry, Camera viewport, Surface8 & E-Ink RefreshRequest
+│   ├── input/         # Shared PointerSample & hardware StylusClassifier
+│   ├── ui/            # Shared E-Ink UiLayout, UiChrome (floating cards, pills, typography) & art atlas
+│   ├── app/           # AppShell, WorkspaceView interface & PlatformHost (multi-workspace ready)
+│   ├── notes/         # NotesWorkspace, Canvas, SpatialIndex, Rasterizer, Shapes, Draft, Storage & UI
+│   ├── platform/      # Dynamic dlopen("libinkview.so") 6.11 bridge & PocketBook AppShell host
 │   └── tests/         # Host unit tests, input benchmark, and ARMhf QEMU mock InkView harness
 ├── scripts/           # Cross-compile, QEMU-ARM verify, icon generator, and PB1030 deploy
 ├── assets/            # 8-bit PocketBook BMP icons & Lato license

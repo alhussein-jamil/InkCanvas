@@ -1,6 +1,6 @@
 #pragma once
 
-#include "art.hpp"
+#include "../ui/art.hpp"
 #include "rasterizer.hpp"
 #include <memory>
 #include <string>

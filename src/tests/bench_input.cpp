@@ -1,5 +1,5 @@
 // Deterministic InkPad One replay. Timings include the final lift, not display hardware.
-#include "core/app.hpp"
+#include "notes/notes_workspace.hpp"
 #include <chrono>
 #include <cstdio>
 #include <unistd.h>

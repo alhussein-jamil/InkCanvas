@@ -1,6 +1,6 @@
 #pragma once
 
-#include "types.hpp"
+#include "geometry.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +9,38 @@
 #include <vector>
 
 namespace inkcanvas {
+
+enum class TemplateType : uint8_t {
+    Blank = 0,
+    DotGrid = 1,
+    SquareGrid = 2,
+    Ruled = 3,
+    Isometric = 4,
+};
+
+enum class RefreshKind : uint8_t {
+    None = 0,
+    Handwrite = 1, // PartialUpdateHandwrite / DynamicUpdateA2 (lowest latency)
+    Fast = 2,      // DynamicUpdateA2 / DynamicUpdateBW (pan/zoom/UI)
+    Partial = 3,   // PartialUpdate (crisp settle)
+    Full = 4,      // FullUpdate (ghost clear)
+};
+
+struct RefreshRequest {
+    RefreshKind kind = RefreshKind::None;
+    RectI rect;
+
+    void merge(RefreshKind k, const RectI& r) {
+        if (k == RefreshKind::None || r.empty()) return;
+        if (static_cast<uint8_t>(k) > static_cast<uint8_t>(kind)) kind = k;
+        rect.include(r);
+    }
+
+    void clear() {
+        kind = RefreshKind::None;
+        rect = RectI{};
+    }
+};
 
 // High-speed 8-bit grayscale surface (0=black, 255=white) with direct blit to 8/24/32bpp E-Ink FB.
 class Surface8 {
@@ -163,7 +195,6 @@ public:
                 float d2 = dx * dx + dy * dy;
                 if (d2 <= r * r) {
                     if (textured) {
-                        // Deterministic graphite grain: denser at center, airy at edges
                         uint32_t h = (static_cast<uint32_t>(x) * 374761393u) ^ (static_cast<uint32_t>(y) * 668265263u);
                         h = (h ^ (h >> 13)) * 1274126177u;
                         uint32_t grain = (h >> 24) & 255u;
@@ -206,7 +237,6 @@ public:
         fillRect(r.x0, r.y0, r.x1, r.y1, 255);
         if (tpl == TemplateType::Blank) return;
 
-        // World spacing adapts cleanly by powers of 2 when zoomed far out
         float base_step = 48.0f;
         float screen_step = base_step * cam.zoom;
         while (screen_step < 18.0f) { base_step *= 2.0f; screen_step *= 2.0f; }
@@ -219,7 +249,6 @@ public:
         float start_y = std::floor(w0.y / base_step) * base_step;
 
         if (tpl == TemplateType::DotGrid || tpl == TemplateType::Isometric) {
-            // Include centers outside the clip so partial pans preserve edge dots.
             const bool iso = tpl == TemplateType::Isometric;
             const float stride = iso ? base_step * .8660254f : base_step;
             const int radius = screen_step >= 36 ? 2 : 1;
@@ -227,19 +256,15 @@ public:
             int end = int(std::ceil(w1.y / stride)) + 1;
             for (int row = first; row <= end; ++row) {
                 int y = std::lround((row * stride - cam.y) * cam.zoom);
-                if (y + radius < r.y0 || y - radius >= r.y1)
-                    continue;
+                if (y + radius < r.y0 || y - radius >= r.y1) continue;
                 float offset = iso && (row & 1) ? base_step * .5f : 0.f;
                 for (float wx = start_x - base_step; wx <= w1.x + base_step; wx += base_step) {
                     int x = std::lround((wx + offset - cam.x) * cam.zoom);
-                    if (x + radius < r.x0 || x - radius >= r.x1)
-                        continue;
+                    if (x + radius < r.x0 || x - radius >= r.x1) continue;
                     for (int j = -radius; j <= radius; ++j) {
-                        if (y + j < r.y0 || y + j >= r.y1)
-                            continue;
+                        if (y + j < r.y0 || y + j >= r.y1) continue;
                         int extent = radius - (radius == 2 && std::abs(j) == 2);
-                        fillRect(std::max(r.x0, x - extent), y + j, std::min(r.x1, x + extent + 1), y + j + 1,
-                                 105);
+                        fillRect(std::max(r.x0, x - extent), y + j, std::min(r.x1, x + extent + 1), y + j + 1, 105);
                     }
                 }
             }
@@ -305,66 +330,5 @@ public:
         }
     }
 };
-
-inline float strokePointRadius(const Stroke& s, const StrokePoint& p, float zoom) {
-    float w = s.base_width;
-    if (s.tool == ToolType::Fountain) {
-        float pf = (p.pressure > 0) ? (static_cast<float>(p.pressure) / 4095.0f) : 0.55f;
-        w = s.base_width * (0.45f + 1.15f * std::clamp(pf, 0.0f, 1.0f));
-    } else if (s.tool == ToolType::Pencil) {
-        float pf = (p.pressure > 0) ? (static_cast<float>(p.pressure) / 4095.0f) : 0.6f;
-        w = s.base_width * (0.75f + 0.55f * std::clamp(pf, 0.0f, 1.0f));
-    } else if (s.tool == ToolType::Marker) {
-        w = s.base_width * 2.2f;
-    } else if (s.tool == ToolType::Highlighter) {
-        w = s.base_width * 4.5f;
-    }
-    return std::max(0.65f, 0.5f * w * zoom);
-}
-
-inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam, const RectI* clip = nullptr) {
-    RectI dirty;
-    if (s.points.empty()) return dirty;
-    const bool mult = (s.tool == ToolType::Highlighter);
-    const bool textured = (s.tool == ToolType::Pencil);
-    const uint8_t gray = (s.tool == ToolType::Highlighter) ? 195 : s.gray;
-
-    if (s.points.size() == 1) {
-        Vec2 sp = cam.worldToScreen(s.points[0].x, s.points[0].y);
-        float r = strokePointRadius(s, s.points[0], cam.zoom);
-        surf.fillCircle(sp.x, sp.y, r, gray, mult, clip);
-        dirty = RectI{
-            static_cast<int>(std::floor(sp.x - r - 1)),
-            static_cast<int>(std::floor(sp.y - r - 1)),
-            static_cast<int>(std::ceil(sp.x + r + 1)),
-            static_cast<int>(std::ceil(sp.y + r + 1))
-        };
-        return dirty;
-    }
-
-    const bool uniformRadius = (s.tool != ToolType::Fountain && s.tool != ToolType::Pencil);
-    const float constR = uniformRadius ? strokePointRadius(s, s.points[0], cam.zoom) : 0.0f;
-    const float clipPad = clip ? (s.base_width * cam.zoom * (mult ? 2.25f : (s.tool == ToolType::Marker ? 1.3f : 1.0f)) + 2.0f) : 0.0f;
-    const float cx = cam.x, cy = cam.y, cz = cam.zoom;
-
-    float prevX = (s.points[0].x - cx) * cz;
-    float prevY = (s.points[0].y - cy) * cz;
-    float prevR = uniformRadius ? constR : strokePointRadius(s, s.points[0], cz);
-
-    for (size_t i = 1; i < s.points.size(); ++i) {
-        float curX = (s.points[i].x - cx) * cz;
-        float curY = (s.points[i].y - cy) * cz;
-        float curR = uniformRadius ? constR : strokePointRadius(s, s.points[i], cz);
-        if (!clip ||
-            !(std::max(prevX, curX) < clip->x0 - clipPad || std::min(prevX, curX) > clip->x1 + clipPad ||
-              std::max(prevY, curY) < clip->y0 - clipPad || std::min(prevY, curY) > clip->y1 + clipPad)) {
-            dirty.include(surf.drawCapsule(prevX, prevY, prevR, curX, curY, curR, gray, mult, clip, textured));
-        }
-        prevX = curX;
-        prevY = curY;
-        prevR = curR;
-    }
-    return dirty;
-}
 
 } // namespace inkcanvas

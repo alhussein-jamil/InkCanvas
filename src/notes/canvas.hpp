@@ -1,9 +1,9 @@
 #pragma once
 
-#include "rasterizer.hpp"
+#include "note_types.hpp"
 #include "objects.hpp"
+#include "rasterizer.hpp"
 #include "spatial_index.hpp"
-#include "types.hpp"
 
 #include <algorithm>
 #include <cmath>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "types.hpp"
+#include "note_types.hpp"
 
 #include <algorithm>
 #include <cmath>

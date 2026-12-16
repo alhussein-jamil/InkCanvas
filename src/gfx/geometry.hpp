@@ -4,8 +4,6 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
-#include <string>
-#include <vector>
 
 namespace inkcanvas {
 
@@ -112,70 +110,7 @@ struct RectF {
     }
 };
 
-enum class ToolType : uint8_t {
-    Fineliner = 0,
-    Fountain = 1,
-    Highlighter = 2,
-    StrokeEraser = 3,
-    Lasso = 4,
-    Pan = 5,
-    Pencil = 6,
-    Marker = 7,
-};
-
-enum class ShapeKind : uint8_t {
-    Line = 0,
-    Arrow = 1,
-    Rect = 2,
-    Circle = 3,
-    Triangle = 4,
-    Axes = 5,
-};
-
-enum class TemplateType : uint8_t {
-    Blank = 0,
-    DotGrid = 1,
-    SquareGrid = 2,
-    Ruled = 3,
-    Isometric = 4,
-};
-
-enum class Handedness : uint8_t {
-    RightHanded = 0,
-    LeftHanded = 1,
-};
-
-enum class CornerPos : uint8_t {
-    TopRight = 0,
-    TopLeft = 1,
-    BottomRight = 2,
-    BottomLeft = 3,
-};
-
-struct StrokePoint {
-    float x = 0.0f;
-    float y = 0.0f;
-    uint16_t pressure = 2048; // 0..4095
-    uint16_t dt_ms = 0;       // delta ms from previous point
-};
-
-struct Stroke {
-    uint32_t id = 0;
-    ToolType tool = ToolType::Fineliner;
-    uint8_t gray = 0;         // 0 = pure black, 255 = white
-    float base_width = 2.6f;  // world units
-    RectF bounds;
-    std::vector<StrokePoint> points;
-
-    void recomputeBounds() {
-        bounds = RectF{};
-        float pad = base_width * 1.5f + 2.0f;
-        for (const auto& p : points) {
-            bounds.include(p.x, p.y, pad);
-        }
-    }
-};
-
+// Shared 2D viewport pan/zoom transform (used by infinite canvas & future zoomable views)
 struct Camera {
     float x = 0.0f;    // world coordinate at top-left of screen
     float y = 0.0f;
@@ -207,13 +142,6 @@ struct Camera {
         x = before.x - sx / zoom;
         y = before.y - sy / zoom;
     }
-};
-
-struct Bookmark {
-    std::string name;
-    float cam_x = 0.0f;
-    float cam_y = 0.0f;
-    float zoom = 1.0f;
 };
 
 } // namespace inkcanvas

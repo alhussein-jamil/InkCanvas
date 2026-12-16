@@ -1,5 +1,5 @@
-#include "../core/app.hpp"
-#include "../core/shape_snap.hpp"
+#include "../app/shell.hpp"
+#include "../notes/notes_workspace.hpp"
 
 #include <cassert>
 #include <chrono>
@@ -242,18 +242,45 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     std::puts("[PASS] Sticky notes, 4-corner photo resize, wireframe drag, and atomic persistence/export");
 }
 
-static void testShapeSnapperAndWristGuard() {
-    std::vector<StrokePoint> line_pts;
-    for (int i = 0; i <= 20; ++i) line_pts.push_back({100.0f + i * 15.0f, 200.0f, 2048, 10});
-    std::vector<StrokePoint> snapped;
-    assert(ShapeSnapper::trySnap(line_pts, snapped));
+static void testAppShellAndStylusClassifier() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_test_shell";
+    fs::remove_all(dir);
 
-    WristGuard wg;
+    AppShell shell;
+    bool exitCalled = false;
+    std::string lastPromptTitle;
+    int lastPromptId = 0;
+    shell.host.requestExit = [&]() { exitCalled = true; };
+    shell.host.requestTextInput = [&](const TextPromptRequest& req) {
+        lastPromptId = req.prompt_id;
+        lastPromptTitle = req.title;
+    };
+    shell.setWorkspace(std::make_unique<NotesWorkspace>());
+    shell.init(1404, 1872, dir);
+
+    assert(shell.activeWorkspace() != nullptr);
+    assert(std::string(shell.activeWorkspace()->id()) == "notes");
+    assert(shell.surface() != nullptr && shell.surface()->width == 1404 && shell.surface()->height == 1872);
+    assert(shell.idle());
+
     PointerSample pen{0, true, 500, 500, 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 1000};
-    assert(wg.evaluate(pen, 1, 1404, 1872, false).accept_draw);
     PointerSample palm{1, true, 700, 900, 0, 0, 0, InputDevKind::Capacitive, 0, 1010};
-    assert(wg.evaluate(palm, 1, 1404, 1872, false).is_rejected_palm);
-    std::puts("[PASS] ShapeSnapper & WristGuard unit checks");
+    assert(StylusClassifier::explicitStylus(pen));
+    assert(StylusClassifier::isHardwareStylus(pen));
+    assert(!StylusClassifier::explicitStylus(palm));
+    assert(!StylusClassifier::isHardwareStylus(palm));
+
+    shell.onPointerFrame({pen, palm}, 1000);
+    shell.onPointerFrame({}, 1040);
+    assert(shell.consumeRefresh().kind != RefreshKind::None);
+    shell.suspend();
+    assert(!exitCalled);
+    (void)lastPromptId;
+    (void)lastPromptTitle;
+
+    fs::remove_all(dir);
+    std::puts("[PASS] AppShell, WorkspaceView, PlatformHost & StylusClassifier checks");
 }
 
 static void testNotesFlowAndCleanList() {
@@ -270,7 +297,7 @@ static void testNotesFlowAndCleanList() {
     app.init(1404, 1872, dir);
 
     auto tapAction = [&](int targetAction, int64_t t) {
-        for (int y = 200; y < 1870; y += 10) {
+        for (int y = 10; y < 1870; y += 10) {
             for (int x = 20; x < 1390; x += 10) {
                 if (app.ui.hit({float(x), float(y)}) == targetAction) {
                     PointerSample p{0, true, float(x), float(y), 1800, 0, 0, InputDevKind::Digitizer, kToolPen, t};
@@ -325,8 +352,29 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(Controls::DeleteRow + 2, 1500));
     assert(app.ui.notes.size() == 2); // Second tap deletes cleanly!
 
+    // Verify press-and-hold tooltip on dock icon (>= 450ms) + dismissable bubble
+    assert(tapAction(art::Menu, 1700)); // close Notes panel -> dock visible
+    assert(app.ui.panel == Controls::Panel::None);
+    int gearX = -1, gearY = -1;
+    for (int y = 1750; y < 1870 && gearX < 0; y += 8)
+        for (int x = 20; x < 1390; x += 8)
+            if (app.ui.hit({float(x), float(y)}) == art::Gear) { gearX = x; gearY = y; break; }
+    assert(gearX > 0);
+    PointerSample hold{0, true, float(gearX), float(gearY), 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 2000};
+    app.onPointerFrame({hold}, 2000);
+    app.onTick(2500); // 500ms hold -> tooltip appears!
+    assert(app.ui.hint == "Paper & settings");
+    app.onPointerFrame({}, 2550); // Lift -> MUST NOT open Settings panel!
+    assert(app.ui.panel == Controls::Panel::None);
+    if (std::getenv("INK_PREVIEWS")) {
+        Storage::exportPNG("build/v2-bubble.png", app.surface);
+    }
+    // Tap bubble to dismiss immediately
+    assert(tapAction(Controls::DismissHint, 2600));
+    assert(app.ui.hint.empty());
+
     fs::remove_all(dir);
-    std::puts("[PASS] Instant new note (no keyboard), inline Rename, safe 2-tap Delete, clean list UI");
+    std::puts("[PASS] Instant new note, inline Rename, safe 2-tap Delete, hold tooltips & dismissable bubble");
 }
 
 int main() {
@@ -334,7 +382,7 @@ int main() {
     testAllFiveBrushesAndSixShapes();
     testUnifiedGesturesAndPalmRejection();
     testPhotoCornerResizeStickyAndPersistence();
-    testShapeSnapperAndWristGuard();
+    testAppShellAndStylusClassifier();
     testNotesFlowAndCleanList();
     std::puts("ALL V2 INKCANVAS TESTS PASSED!");
     return 0;

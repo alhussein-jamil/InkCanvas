@@ -16,10 +16,10 @@
 
     <!-- Stage 2 -->
     <rect x="234" y="62" width="164" height="112" rx="10" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <text x="316" y="92" font-size="14" font-weight="700" fill="#141414">WristGuard</text>
-    <text x="316" y="116" font-size="12" fill="#444444">Stylus Priority</text>
-    <text x="316" y="136" font-size="12" fill="#444444">180 ms Debounce</text>
-    <text x="316" y="156" font-size="12" fill="#444444">Split-Palm Filter</text>
+    <text x="316" y="92" font-size="14" font-weight="700" fill="#141414">AppShell &amp; Input</text>
+    <text x="316" y="116" font-size="12" fill="#444444">PlatformHost</text>
+    <text x="316" y="136" font-size="12" fill="#444444">StylusClassifier</text>
+    <text x="316" y="156" font-size="12" fill="#444444">220 ms Debounce</text>
 
     <!-- Arrow 2 -->
     <line x1="398" y1="118" x2="426" y2="118" stroke="#141414" stroke-width="2.5"/>
@@ -27,10 +27,10 @@
 
     <!-- Stage 3 -->
     <rect x="440" y="62" width="188" height="112" rx="10" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <text x="534" y="92" font-size="14" font-weight="700" fill="#141414">Canvas &amp; Draft Engine</text>
-    <text x="534" y="116" font-size="12" fill="#444444">SpatialIndex O(k)</text>
-    <text x="534" y="136" font-size="12" fill="#444444">1-bit Wireframe Drag</text>
-    <text x="534" y="156" font-size="12" fill="#444444">16.16 Fixed-Point Blit</text>
+    <text x="534" y="92" font-size="14" font-weight="700" fill="#141414">WorkspaceView</text>
+    <text x="534" y="116" font-size="12" fill="#444444">NotesWorkspace + UiChrome</text>
+    <text x="534" y="136" font-size="12" fill="#444444">SpatialIndex + Wireframe</text>
+    <text x="534" y="156" font-size="12" fill="#444444">Surface8 + 16.16 Blit</text>
 
     <!-- Arrow 3 -->
     <line x1="628" y1="118" x2="656" y2="118" stroke="#141414" stroke-width="2.5"/>

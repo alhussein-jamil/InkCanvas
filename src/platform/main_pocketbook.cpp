@@ -1,9 +1,12 @@
-#include "../core/app.hpp"
+#include "../app/shell.hpp"
+#include "../notes/notes_workspace.hpp"
 #include "inkview_bridge.hpp"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <vector>
 
 namespace {
@@ -11,10 +14,10 @@ namespace {
 using namespace inkcanvas;
 
 InkViewAPI g_iv;
-InkCanvasApp g_app;
+AppShell g_shell;
 bool g_initialized = false;
 bool g_seen_mtsync = false;
-IvCanvas *framebuffer = nullptr;
+IvCanvas* framebuffer = nullptr;
 bool visible = false;
 
 // InkView handles system swipes before dispatching pointer events to the app.
@@ -44,23 +47,19 @@ void releaseEdges() {
     }
 }
 
-char titleBuffer[512]{};
-bool editingLabel = false;
-bool titleRequested = false;
-void *noteFont = nullptr;
+char promptBuffer[512]{};
+TextPromptRequest pendingPrompt;
+bool promptQueued = false;
+void* noteFont = nullptr;
 
 void flushToScreen();
-void titleEntered(char *text) {
-    if (editingLabel)
-        g_app.setLabel(text ? text : "");
-    else if (text && *text)
-        g_app.setTitle(text);
-    else
-        g_app.rebuildFull();
+
+void onKeyboardDone(char* text) {
+    g_shell.onTextInput(pendingPrompt.prompt_id, text ? std::string(text) : std::string{}, text != nullptr);
     flushToScreen();
 }
 
-IvCanvas *acquireFramebuffer() {
+IvCanvas* acquireFramebuffer() {
     // The task framebuffer is a shared memory attachment. Hold one while visible.
     if (!framebuffer && g_iv.GetTaskFramebuffer && g_iv.GetCurrentTask)
         framebuffer = g_iv.GetTaskFramebuffer(g_iv.GetCurrentTask());
@@ -79,19 +78,21 @@ int64_t nowMs() {
 }
 
 void flushToScreen() {
-    if (titleRequested && g_app.idle()) {
-        titleRequested = false;
+    if (promptQueued && g_shell.idle()) {
+        promptQueued = false;
         flushToScreen();
-        g_iv.OpenKeyboard(editingLabel ? "Canvas text" : "Note title", titleBuffer, editingLabel ? 120 : 48, 0, titleEntered);
+        int maxLen = std::clamp(pendingPrompt.max_len, 16, int(sizeof(promptBuffer) - 1));
+        g_iv.OpenKeyboard(pendingPrompt.title.c_str(), promptBuffer, maxLen, 0, onKeyboardDone);
         return;
     }
-    RefreshRequest req = g_app.consumeRefresh();
+    RefreshRequest req = g_shell.consumeRefresh();
     if (req.kind == RefreshKind::None || req.rect.empty())
         return;
-    if (!g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
+    const Surface8* surf = g_shell.surface();
+    if (!surf || !g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
         return;
 
-    IvCanvas *fb = acquireFramebuffer();
+    IvCanvas* fb = acquireFramebuffer();
     if (!fb || !fb->addr)
         return;
 
@@ -99,11 +100,12 @@ void flushToScreen() {
     if (r.empty())
         return;
 
-    g_app.surface.blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
+    surf->blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
 
-    if (noteFont && !g_app.ui.nativeLabels.empty()) {
-        const auto *oldFont = g_iv.GetFont();
-        for (const auto &label : g_app.ui.nativeLabels) {
+    const auto& labels = g_shell.nativeLabels();
+    if (noteFont && !labels.empty()) {
+        const auto* oldFont = g_iv.GetFont();
+        for (const auto& label : labels) {
             auto box = label.rect;
             g_iv.SetFont(noteFont, label.selected ? 0xffffff : 0);
             // InkView ALIGN_CENTER | VALIGN_MIDDLE | DOTS
@@ -112,6 +114,7 @@ void flushToScreen() {
         if (oldFont)
             g_iv.SetFont(oldFont, 0);
     }
+
     switch (req.kind) {
     case RefreshKind::Handwrite:
         g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
@@ -134,7 +137,7 @@ void onTimerTick() {
     if (!g_initialized)
         return;
     if (visible) {
-        g_app.onTick(nowMs());
+        g_shell.onTick(nowMs());
         flushToScreen();
     }
     if (g_iv.SetWeakTimer) {
@@ -144,24 +147,26 @@ void onTimerTick() {
 
 void sizeLabelFont(int w, int h) {
     if (!g_iv.DefaultFont || !g_iv.OpenFont || !g_iv.CloseFont || !g_iv.SetFont || !g_iv.GetFont ||
-        !g_iv.DrawTextRect) return;
-    g_app.ui.layout.resize(w,h);
+        !g_iv.DrawTextRect)
+        return;
+    UiLayout tmp;
+    tmp.resize(w, h);
     if (noteFont) g_iv.CloseFont(noteFont);
     noteFont = nullptr;
-    if (auto *name = g_iv.DefaultFont(0))
-        noteFont = g_iv.OpenFont(name, g_app.ui.layout.px(30), 1);
-    g_app.ui.nativeText = noteFont != nullptr;
+    if (auto* name = g_iv.DefaultFont(0))
+        noteFont = g_iv.OpenFont(name, tmp.px(30), 1);
+    g_shell.setNativeTextAvailable(noteFont != nullptr);
 }
 
 void syncScreenSize() {
     if (!g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
         return;
-    IvCanvas *fb = acquireFramebuffer();
-    if (fb && fb->width > 0 && fb->height > 0) {
-        if (fb->width != g_app.surface.width || fb->height != g_app.surface.height) {
-            sizeLabelFont(fb->width, fb->height);
-            g_app.resize(fb->width, fb->height);
-        }
+    IvCanvas* fb = acquireFramebuffer();
+    const Surface8* surf = g_shell.surface();
+    if (fb && fb->width > 0 && fb->height > 0 &&
+        (!surf || fb->width != surf->width || fb->height != surf->height)) {
+        sizeLabelFont(fb->width, fb->height);
+        g_shell.resize(fb->width, fb->height);
     }
 }
 
@@ -173,40 +178,41 @@ int mainHandler(int type, int par1, int par2) {
         g_iv.OpenScreen();
         if (g_iv.SetPanelType)
             g_iv.SetPanelType(0);
-        g_app.presentLoading = flushToScreen;
+
+        g_shell.host.presentImmediate = flushToScreen;
+        g_shell.host.requestExit = []() {
+            if (g_iv.CloseApp)
+                g_iv.CloseApp();
+        };
         if (g_iv.OpenKeyboard) {
-            g_app.requestTitle = [](const std::string &value) {
-                std::snprintf(titleBuffer, sizeof(titleBuffer), "%s", value.c_str());
-                editingLabel = false;
-                titleRequested = true;
-            };
-            g_app.requestLabel = [](const std::string &value) {
-                std::snprintf(titleBuffer, sizeof(titleBuffer), "%s", value.c_str());
-                editingLabel = true;
-                titleRequested = true;
+            g_shell.host.requestTextInput = [](const TextPromptRequest& req) {
+                pendingPrompt = req;
+                std::snprintf(promptBuffer, sizeof(promptBuffer), "%s", req.initial_value.c_str());
+                promptQueued = true;
             };
         }
+
         int w = g_iv.ScreenWidth ? g_iv.ScreenWidth() : 1404;
         int h = g_iv.ScreenHeight ? g_iv.ScreenHeight() : 1872;
         if (g_iv.GetTaskFramebuffer && g_iv.GetCurrentTask) {
-            IvCanvas *fb = acquireFramebuffer();
+            IvCanvas* fb = acquireFramebuffer();
             if (fb && fb->width > 0 && fb->height > 0) {
                 w = fb->width;
                 h = fb->height;
             }
         }
 
-        g_app.on_exit_requested = []() {
-            if (g_iv.CloseApp)
-                g_iv.CloseApp();
-        };
         visible = true;
         claimEdges();
-        const char *env_dir = std::getenv("INKCANVAS_DATA_DIR");
-        sizeLabelFont(w,h);
-        g_app.init(w, h, (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas");
+        const char* env_dir = std::getenv("INKCANVAS_DATA_DIR");
+        std::string data_dir = (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas";
+
+        g_shell.setWorkspace(std::make_unique<NotesWorkspace>());
+        sizeLabelFont(w, h);
+        g_shell.init(w, h, data_dir);
         g_initialized = true;
         flushToScreen();
+
         for (int area = 0; area < 2; ++area)
             std::fprintf(stderr, "InkCanvas: %s gesture flags %d -> %d (-1 if unavailable)\n",
                          area ? "bottom" : "top", savedEdgeFlags[area],
@@ -229,13 +235,12 @@ int mainHandler(int type, int par1, int par2) {
         claimEdges();
         releaseFramebuffer();
         syncScreenSize();
-        g_app.rebuildFull(RefreshKind::Full);
+        g_shell.rebuildFull(RefreshKind::Full);
         flushToScreen();
         break;
     }
 
     case kEvtControlPanelAboutToOpen:
-        // Consume the panel request only while this task owns the display.
         return g_initialized && visible ? 1 : 0;
 
     case kEvtMtSync: {
@@ -243,18 +248,18 @@ int mainHandler(int type, int par1, int par2) {
             break;
         static std::vector<PointerSample> frame;
         frame.reserve(kMtSectionLen);
-        auto dispatch = [&](IvPointer *sec) {
+        auto dispatch = [&](IvPointer* sec) {
             if (!sec)
                 return;
             g_seen_mtsync = true;
             frame.clear();
             for (int slot = 0; slot < kMtSectionLen; ++slot) {
-                const auto &p = sec[slot];
+                const auto& p = sec[slot];
                 if (p.active)
                     frame.push_back({slot, true, float(p.x), float(p.y), p.pressure, p.tilt_x, p.tilt_y,
                                      static_cast<InputDevKind>(p.devtype), p.tools, t});
             }
-            g_app.onPointerFrame(frame, t);
+            g_shell.onPointerFrame(frame, t);
         };
         unsigned idx = static_cast<unsigned>(par1);
         if (g_iv.GetTouchContainerLength && g_iv.GetTouchSection) {
@@ -281,10 +286,10 @@ int mainHandler(int type, int par1, int par2) {
         ps.active = (type != kEvtPointerUp && type != kEvtPointerCancel);
         ps.x = static_cast<float>(par1);
         ps.y = static_cast<float>(par2);
-        ps.pressure = 0; // No pressure metadata. Do not classify every finger as a pen.
+        ps.pressure = 0;
         ps.dev = InputDevKind::Unknown;
         ps.time_ms = t;
-        g_app.onPointerFrame({ps}, t);
+        g_shell.onPointerFrame({ps}, t);
         flushToScreen();
         break;
     }
@@ -292,7 +297,7 @@ int mainHandler(int type, int par1, int par2) {
     case kEvtKeyPress: {
         if (!g_initialized)
             break;
-        g_app.onKey(par1, t);
+        g_shell.onKey(par1, t);
         flushToScreen();
         break;
     }
@@ -302,7 +307,7 @@ int mainHandler(int type, int par1, int par2) {
         if (g_initialized) {
             visible = false;
             releaseEdges();
-            g_app.suspend();
+            g_shell.suspend();
             releaseFramebuffer();
         }
         break;

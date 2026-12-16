@@ -16,15 +16,15 @@ $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
 bench: $(BUILD_DIR)
-	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/bench_input.cpp src/core/image.cpp -o $(BUILD_DIR)/bench_input
+	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/bench_input.cpp src/notes/image.cpp -o $(BUILD_DIR)/bench_input
 	./$(BUILD_DIR)/bench_input
 
 test: $(BUILD_DIR)
-	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/test_core.cpp src/core/image.cpp -o $(BUILD_DIR)/test_core
+	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/test_core.cpp src/notes/image.cpp -o $(BUILD_DIR)/test_core
 	./$(BUILD_DIR)/test_core
 
 pb1030: $(BUILD_DIR)
-	$(CXX_ARM) $(CXXFLAGS_ARM) src/platform/main_pocketbook.cpp src/core/image.cpp -o $(BUILD_DIR)/InkCanvas.bin -ldl -lm
+	$(CXX_ARM) $(CXXFLAGS_ARM) src/platform/main_pocketbook.cpp src/notes/image.cpp -o $(BUILD_DIR)/InkCanvas.bin -ldl -lm
 	arm-linux-gnueabihf-strip --strip-unneeded $(BUILD_DIR)/InkCanvas.bin
 	cp scripts/InkCanvas.app $(BUILD_DIR)/InkCanvas.app
 	chmod +x $(BUILD_DIR)/InkCanvas.app
