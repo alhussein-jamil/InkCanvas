@@ -1,0 +1,227 @@
+#include "../core/app.hpp"
+#include "inkview_bridge.hpp"
+
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <vector>
+
+namespace {
+
+using namespace inkcanvas;
+
+InkViewAPI g_iv;
+InkCanvasApp g_app;
+bool g_initialized = false;
+bool g_seen_mtsync = false;
+IvCanvas *framebuffer = nullptr;
+bool visible = false;
+
+IvCanvas *acquireFramebuffer() {
+    // The task framebuffer is a shared memory attachment. Hold one while visible.
+    if (!framebuffer && g_iv.GetTaskFramebuffer && g_iv.GetCurrentTask)
+        framebuffer = g_iv.GetTaskFramebuffer(g_iv.GetCurrentTask());
+    return framebuffer;
+}
+
+void releaseFramebuffer() {
+    if (framebuffer && g_iv.ReleaseTaskFramebuffer)
+        g_iv.ReleaseTaskFramebuffer(framebuffer);
+    framebuffer = nullptr;
+}
+
+int64_t nowMs() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+void flushToScreen() {
+    RefreshRequest req = g_app.consumeRefresh();
+    if (req.kind == RefreshKind::None || req.rect.empty())
+        return;
+    if (!g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
+        return;
+
+    IvCanvas *fb = acquireFramebuffer();
+    if (!fb || !fb->addr)
+        return;
+
+    RectI r = req.rect.clipped(fb->width, fb->height);
+    if (r.empty())
+        return;
+
+    g_app.surface.blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
+
+    switch (req.kind) {
+    case RefreshKind::Handwrite:
+        g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
+        break;
+    case RefreshKind::Fast:
+        g_iv.updateFast(r.x0, r.y0, r.width(), r.height());
+        break;
+    case RefreshKind::Partial:
+        g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
+        break;
+    case RefreshKind::Full:
+        g_iv.updateFull();
+        break;
+    default:
+        break;
+    }
+}
+
+void onTimerTick() {
+    if (!g_initialized)
+        return;
+    if (visible) {
+        g_app.onTick(nowMs());
+        flushToScreen();
+    }
+    if (g_iv.SetWeakTimer) {
+        g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
+    }
+}
+
+void syncScreenSize() {
+    if (!g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
+        return;
+    IvCanvas *fb = acquireFramebuffer();
+    if (fb && fb->width > 0 && fb->height > 0) {
+        if (fb->width != g_app.surface.width || fb->height != g_app.surface.height) {
+            g_app.resize(fb->width, fb->height);
+        }
+    }
+}
+
+int mainHandler(int type, int par1, int par2) {
+    int64_t t = nowMs();
+
+    switch (type) {
+    case kEvtInit: {
+        g_iv.OpenScreen();
+        int w = g_iv.ScreenWidth ? g_iv.ScreenWidth() : 1404;
+        int h = g_iv.ScreenHeight ? g_iv.ScreenHeight() : 1872;
+        if (g_iv.GetTaskFramebuffer && g_iv.GetCurrentTask) {
+            IvCanvas *fb = acquireFramebuffer();
+            if (fb && fb->width > 0 && fb->height > 0) {
+                w = fb->width;
+                h = fb->height;
+            }
+        }
+
+        g_app.on_exit_requested = []() {
+            if (g_iv.CloseApp)
+                g_iv.CloseApp();
+        };
+        visible = true;
+        const char *env_dir = std::getenv("INKCANVAS_DATA_DIR");
+        g_app.init(w, h, (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas");
+        g_initialized = true;
+        flushToScreen();
+
+        if (g_iv.SetWeakTimer) {
+            g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
+        }
+        break;
+    }
+
+    case kEvtShow:
+    case kEvtRepaint:
+    case kEvtOrientation: {
+        visible = true;
+        releaseFramebuffer();
+        if (!g_initialized)
+            break;
+        syncScreenSize();
+        g_app.rebuildFull(RefreshKind::Full);
+        flushToScreen();
+        break;
+    }
+
+    case kEvtMtSync: {
+        if (!g_initialized || !visible)
+            break;
+        static std::vector<PointerSample> frame;
+        frame.reserve(kMtSectionLen);
+        auto dispatch = [&](IvPointer *sec) {
+            if (!sec)
+                return;
+            g_seen_mtsync = true;
+            frame.clear();
+            for (int slot = 0; slot < kMtSectionLen; ++slot) {
+                const auto &p = sec[slot];
+                if (p.active)
+                    frame.push_back({slot, true, float(p.x), float(p.y), p.pressure, p.tilt_x, p.tilt_y,
+                                     static_cast<InputDevKind>(p.devtype), p.tools, t});
+            }
+            g_app.onPointerFrame(frame, t);
+        };
+        unsigned idx = static_cast<unsigned>(par1);
+        if (g_iv.GetTouchContainerLength && g_iv.GetTouchSection) {
+            unsigned n = g_iv.GetTouchContainerLength(idx);
+            for (unsigned i = 0; i < std::max(1u, n); ++i)
+                dispatch(g_iv.GetTouchSection(idx, i));
+        } else if (g_iv.GetTouchInfoI) {
+            dispatch(g_iv.GetTouchInfoI(idx));
+        }
+        flushToScreen();
+        break;
+    }
+
+    // Single-pointer fallback (only if EVT_MTSYNC is not firing)
+    case kEvtPointerDown:
+    case kEvtPointerMove:
+    case kEvtPointerDrag:
+    case kEvtPointerUp:
+    case kEvtPointerCancel: {
+        if (!g_initialized || !visible || g_seen_mtsync)
+            break;
+        PointerSample ps;
+        ps.slot = 0;
+        ps.active = (type != kEvtPointerUp && type != kEvtPointerCancel);
+        ps.x = static_cast<float>(par1);
+        ps.y = static_cast<float>(par2);
+        ps.pressure = 2048;
+        ps.dev = InputDevKind::Unknown;
+        ps.time_ms = t;
+        g_app.onPointerFrame({ps}, t);
+        flushToScreen();
+        break;
+    }
+
+    case kEvtKeyPress: {
+        if (!g_initialized)
+            break;
+        g_app.onKey(par1, t);
+        flushToScreen();
+        break;
+    }
+
+    case kEvtHide:
+    case kEvtExit: {
+        if (g_initialized) {
+            visible = false;
+            g_app.suspend();
+            releaseFramebuffer();
+        }
+        break;
+    }
+
+    default:
+        break;
+    }
+
+    return 0;
+}
+
+} // namespace
+
+int main() {
+    if (!g_iv.load()) {
+        std::fprintf(stderr, "InkCanvas: failed to load libinkview.so (%s)\n", dlerror());
+        return 1;
+    }
+    g_iv.InkViewMain(mainHandler);
+    releaseFramebuffer();
+    return 0;
+}
