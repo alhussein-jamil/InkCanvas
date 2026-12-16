@@ -8,17 +8,19 @@ APP_DIR="/mnt/ext1/applications/inkcanvas"
 DATA_DIR="/mnt/ext1/InkCanvas"
 LOG_FILE="${DATA_DIR}/launch.log"
 
-mkdir -p "${DATA_DIR}"
+mkdir -p "${DATA_DIR}" || exit 1
+exec >>"${LOG_FILE}" 2>&1
+echo "=== InkCanvas launch $(date) ==="
 
-# Relocalize binary to /tmp to guarantee execute permission regardless of FAT32 mount options
-cp -f "${APP_DIR}/InkCanvas.bin" "/tmp/InkCanvas.bin" || exit 1
-chmod 755 "/tmp/InkCanvas.bin" || exit 1
+# Stage on the executable filesystem. Replacing the file avoids writing
+# through a still-running executable after the reader resumes from USB.
+STAGED="/tmp/InkCanvas.bin.$$"
+trap 'rm -f "$STAGED"' EXIT
+cp "${APP_DIR}/InkCanvas.bin" "$STAGED" || exit 1
+chmod 755 "$STAGED" || exit 1
+mv -f "$STAGED" /tmp/InkCanvas.bin || exit 1
 
-{
-    echo "=== InkCanvas launch $(date) ==="
-    /tmp/InkCanvas.bin "$@"
-    RC=$?
-    echo "=== InkCanvas exit code: ${RC} ==="
-} >> "${LOG_FILE}" 2>&1
-
-exit ${RC:-0}
+/tmp/InkCanvas.bin "$@"
+RC=$?
+echo "=== InkCanvas exit code: ${RC} ==="
+exit "$RC"

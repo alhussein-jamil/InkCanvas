@@ -168,10 +168,12 @@ static void testBoardWorkflow() {
     lift();
     assert(!app.ui.hidden);
     // Holding or sliding on the control strip never leaks ink into the board.
-    pen(440, 60);
+    pen(380, 1810);
     pen(620, 450);
     lift();
-    assert(app.ui.tool == art::Line && !app.canvas.strokeCount());
+    assert(app.ui.tool == art::Pen && !app.canvas.strokeCount());
+    tap(380, 1810);
+    assert(app.ui.tool == art::Line);
     pen(200, 300);
     pen(800, 800);
     pen(300, 300);
@@ -181,7 +183,7 @@ static void testBoardWorkflow() {
     assert(line && line->points.size() == 2 && line->points.back().x == 300);
     assert(app.surface.pixels[800 * 1404 + 800] == 255);
 
-    tap(575, 60);
+    tap(480, 1810);
     pen(260, 450);
     pen(350, 570);
     lift();
@@ -191,14 +193,14 @@ static void testBoardWorkflow() {
         assert(std::abs(std::hypot(p.x - 260, p.y - 450) - 150) < .001f);
     assert(circle->points.front().x == circle->points.back().x);
     assert(circle->points.front().y == circle->points.back().y);
-    tap(310, 60);
+    tap(260, 1810);
     pen(120, 300);
     pen(450, 300);
     lift();
     assert(app.canvas.strokeCount() == 0);
     app.onKey(24, ++t);
     assert(app.canvas.strokeCount() == 2);
-    tap(60, 60);
+    tap(60, 1810);
     app.consumeRefresh();
     pen(300, 900);
     pen(304, 901);
@@ -220,21 +222,23 @@ static void testBoardWorkflow() {
     Canvas loaded;
     assert(Storage::loadNotebook(dir + "/notebook_1.inkc", loaded));
     assert(loaded.camera.zoom == 2 && loaded.strokeCount() == 3);
-    tap(1340, 60);
-    tap(1039, 282);
+    tap(1340, 1810);
+    tap(558, 1064);
+    app.setTitle("Integral practice");
     assert(app.canvas.strokeCount() == 0);
     tap(400, 500);
     app.suspend();
     InkCanvasApp resume;
     resume.init(1404, 1872, dir);
     assert(resume.canvas.strokeCount() == 1 && resume.ui.hint.empty());
-    tap(1340, 60);
-    tap(830, 282);
+    tap(1340, 1810);
+    assert(app.ui.notes.size() == 2 && app.ui.notes[1].title == "Integral practice");
+    tap(702, 1170);
     assert(app.canvas.strokeCount() == 3);
-    tap(1340, 60);
-    tap(1195, 522);
+    tap(1340, 1810);
+    tap(1141, 1810);
     assert(app.ui.hidden);
-    pen(50, 55);
+    pen(50, 1820);
     t += 750;
     app.onTick(t);
     lift();
@@ -295,7 +299,7 @@ static void testFullscreen() {
     reference.resize(1404, 1872);
     int t = 3000;
     auto pan = [&](int x, int y) {
-        app.onPointerFrame({finger(400 + x, 500 + y), finger(700 + x, 500 + y)}, ++t);
+        app.onPointerFrame({finger(400 + x, 500 + y), finger(700 + x, 500 + y)}, t += 40);
         return app.consumeRefresh();
     };
     pan(0, 0);
@@ -319,7 +323,307 @@ static void testFullscreen() {
     fs::remove_all(dir);
 }
 
+static void testPreciseTools() {
+    const std::string dir = "/tmp/inkcanvas_tools_test";
+    std::filesystem::remove_all(dir);
+    InkCanvasApp a;
+    a.init(1404, 1872, dir);
+    int t = 100;
+    auto pen = [&](float x, float y) {
+        a.onPointerFrame({{0, true, x, y, 2200, 0, 0, InputDevKind::Digitizer, kToolPen}}, ++t);
+    };
+    auto up = [&] { a.onPointerFrame({}, ++t); };
+    auto tap = [&](int x, int y) {
+        pen(x, y);
+        up();
+    };
+    tap(700, 20);
+    assert(a.ui.hidden && a.canvas.strokeCount() == 1);
+    a.onKey(24, ++t);
+    tap(700, 1852);
+    assert(!a.ui.hidden && a.canvas.strokeCount() == 0);
+    tap(1242, 1810);
+    tap(702, 1454);
+    assert(a.canvas.bg_template == TemplateType::SquareGrid);
+    tap(1242, 1810);
+    pen(702, 1159);
+    assert(a.ui.inkWidth() == 6.5f);
+    pen(1132, 1159);
+    assert(a.ui.inkWidth() == 12.f);
+    pen(310, 1159);
+    up();
+    assert(a.ui.inkWidth() == 1.5f);
+    tap(1242, 1810);
+    tap(380, 1810);
+    a.consumeRefresh();
+    pen(420, 420);
+    int previews = 0;
+    for (int i = 1; i <= 200; ++i) {
+        pen(420 + i, 420 + i);
+        auto update = a.consumeRefresh();
+        if (update.kind != RefreshKind::None) {
+            assert(a.surface.pixels[(420 + i / 2) * 1404 + 420 + i / 2] == 0);
+            ++previews;
+        }
+    }
+    up();
+    auto s = a.canvas.findStroke(a.canvas.strokeOrder().back());
+    assert(s && s->base_width < 2 && s->points.back().x == 620 && previews > 0 && previews <= 7);
+    tap(260, 1810);
+    a.consumeRefresh();
+    pen(500, 500);
+    auto dirty = a.consumeRefresh();
+    assert(dirty.kind == RefreshKind::Fast && dirty.rect.width() < 240 && dirty.rect.height() < 240);
+    up();
+    assert(a.canvas.strokeCount() == 0 && a.consumeRefresh().kind == RefreshKind::None);
+    auto swipe = [&](float delta) {
+        t += 500;
+        for (float dx : {0.f, delta * .4f, delta}) {
+            a.onPointerFrame({{0, true, 500 + dx, 170, 0, 0, 0, InputDevKind::Capacitive},
+                              {1, true, 700 + dx, 180, 0, 0, 0, InputDevKind::Capacitive}},
+                             ++t);
+        }
+        up();
+    };
+    swipe(-150);
+    assert(a.canvas.strokeCount() == 1);
+    swipe(150);
+    assert(a.canvas.strokeCount() == 0);
+    assert(a.canvas.camera.x == 0 && a.canvas.camera.zoom == 1);
+    tap(380, 1810);
+    tap(550, 570);
+    assert(a.canvas.strokeCount() == 0);
+    tap(615, 610);
+    assert(a.canvas.strokeCount() == 1);
+    auto segment = a.canvas.findStroke(a.canvas.strokeOrder().back());
+    assert(segment->points.front().x == 550 && segment->points.back().y == 610);
+    tap(480, 1810);
+    auto clean = a.surface.pixels;
+    tap(360, 440);
+    tap(940, 1810);
+    assert(a.surface.pixels == clean && a.canvas.strokeCount() == 1);
+    pen(360, 440);
+    pen(396, 488);
+    a.consumeRefresh();
+    assert(a.surface.pixels[440 * 1404 + 420] == 0);
+    t += 150;
+    a.onTick(t);
+    assert(a.surface.pixels[440 * 1404 + 420] == 0);
+    pen(460, 440);
+    up();
+    assert(a.canvas.strokeCount() == 2);
+    assert(a.surface.pixels[440 * 1404 + 420] != 0);
+    assert(a.surface.pixels[440 * 1404 + 460] == 0);
+    a.forceSave();
+    InkCanvasApp reload;
+    reload.init(1404, 1872, dir);
+    assert(reload.canvas.bg_template == TemplateType::SquareGrid && reload.ui.inkWidth() == 1.5f);
+    std::filesystem::remove_all(dir);
+    std::printf("[PASS] 200 events -> %d previews, exact endpoint, local erasure, swipe history and paper "
+                "persistence\n",
+                previews);
+}
+
+static void testGesturePaths() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_gesture_paths";
+    fs::remove_all(dir);
+    InkCanvasApp a;
+    a.init(1404, 1872, dir);
+    int t = 100;
+    auto finger = [](float x, float y) {
+        return PointerSample{0, true, x, y, 0, 0, 0, InputDevKind::Capacitive};
+    };
+    auto up = [&] { a.onPointerFrame({}, ++t); };
+    auto touch = [&](float x, float y) { a.onPointerFrame({finger(x, y)}, ++t); };
+    auto tap = [&](float x, float y) {
+        touch(x, y);
+        up();
+    };
+    auto two = [&](float x, float y, float distance = 200) {
+        auto p = finger(x + distance, y);
+        p.slot = 1;
+        a.onPointerFrame({finger(x, y), p}, ++t);
+    };
+    auto swipe = [&](int direction) {
+        touch(400, 200);
+        two(400, 200);
+        two(400 + direction * 70, 200);
+        two(400 + direction * 160, 200);
+        two(400 + direction * 260, 200);
+        touch(400, 200);
+        up();
+    };
+    tap(500, 500);
+    tap(550, 500);
+    auto count = [&] { return a.canvas.strokeCount(); };
+    swipe(-1);
+    assert(count() == 1 && a.ui.hidden);
+    swipe(1);
+    assert(count() == 2 && a.ui.hidden);
+    two(400, 200);
+    two(460, 200);
+    up();
+    assert(count() == 2 && a.ui.hidden);
+    two(400, 600);
+    up();
+    assert(!a.ui.hidden);
+    tap(921, 1810);
+    assert(count() == 1);
+    tap(1022, 1810);
+    assert(count() == 2);
+    a.onKey(24, ++t);
+    assert(count() == 1);
+    a.onKey(25, ++t);
+    assert(count() == 2);
+    touch(921, 1810);
+    touch(921, 1300);
+    up();
+    assert(count() == 2);
+    bool closed = false;
+    a.on_exit_requested = [&] { closed = true; };
+    tap(1242, 1810);
+    touch(1050, 1640);
+    touch(1050, 1100);
+    up();
+    assert(!closed && a.ui.panel == Controls::Panel::Settings);
+    tap(1050, 1640);
+    assert(!closed && a.ui.panel == Controls::Panel::ConfirmExit);
+    touch(857, 1668);
+    touch(857, 900);
+    up();
+    assert(!closed);
+    tap(547, 1668);
+    assert(!closed && a.ui.panel == Controls::Panel::None);
+    tap(600, 1810);
+    a.consumeRefresh();
+    touch(400, 600);
+    touch(440, 630);
+    auto pan = a.consumeRefresh();
+    assert(pan.kind == RefreshKind::Fast && pan.rect.y1 == 1872 - Controls::height);
+    touch(458, 630);
+    assert(a.consumeRefresh().kind == RefreshKind::None);
+    up();
+    assert(a.canvas.camera.x == -58 && a.canvas.camera.y == -30);
+    auto pixels = a.surface.pixels;
+    a.rebuildFull();
+    assert(a.surface.pixels == pixels);
+    two(400, 600);
+    two(420, 610, 300);
+    up();
+    assert(a.canvas.camera.zoom == 1.5f && count() == 2);
+    tap(1242, 1810);
+    tap(1050, 1640);
+    tap(857, 1668);
+    assert(closed);
+    fs::remove_all(dir);
+    std::puts("[PASS] Swipe, toolbar and key undo/redo, palm slides, exit confirmation, docked pan, pinch");
+}
+
+static void testTouchSettingsAndBrush() {
+    namespace fs = std::filesystem;
+    std::string dir = "/tmp/inkcanvas_touch_settings";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    std::ofstream(dir + "/digitizer") << '1';
+    std::ofstream(dir + "/dock-guide") << '1';
+    InkCanvasApp a;
+    a.init(1404, 1872, dir);
+    int t = 500;
+    auto finger = [](float x, float y, int slot = 0) {
+        return PointerSample{slot, true, x, y, 0, 0, 0, InputDevKind::Capacitive};
+    };
+    auto touch = [&](float x, float y) { a.onPointerFrame({finger(x, y)}, t += 10); };
+    auto up = [&] { a.onPointerFrame({}, t += 10); };
+    auto tap = [&](float x, float y) { touch(x, y); up(); };
+    assert(!a.ui.fingers && !a.ui.brushErase);
+    touch(200, 600);
+    touch(300, 600);
+    up();
+    assert(a.canvas.strokeCount() == 0);
+    a.onKey(23, ++t);
+    tap(1242, 1810);
+    tap(403, 970);
+    tap(1041, 970);
+    assert(a.ui.fingers && a.ui.brushErase && a.ui.panel == Controls::Panel::Settings);
+    tap(1242, 1810);
+    touch(200, 600);
+    touch(1200, 600);
+    up();
+    auto original = a.surface.pixels;
+    assert(a.canvas.strokeCount() == 1);
+    a.consumeRefresh();
+    a.onKey(24, ++t);
+    auto request = a.consumeRefresh();
+    assert(request.rect.height() < 40 && a.canvas.strokeCount() == 0);
+    a.onKey(25, ++t);
+    assert(a.surface.pixels == original);
+    tap(260, 1810);
+    assert(a.ui.tool == art::Erase);
+    a.consumeRefresh();
+    touch(520, 600);
+    touch(640, 600);
+    up();
+    assert(a.consumeRefresh().rect.width() < 220);
+    assert(a.canvas.strokeCount() == 2);
+    auto pixel = [&](int x) { return a.surface.pixels[600 * 1404 + x]; };
+    assert(pixel(500) == 0 && pixel(520) != 0 && pixel(580) != 0 && pixel(640) != 0 && pixel(670) == 0);
+    auto cut = a.surface.pixels;
+    a.rebuildFull();
+    assert(a.surface.pixels == cut);
+    a.onKey(24, ++t);
+    assert(a.canvas.strokeCount() == 1 && pixel(580) == 0);
+    a.onKey(25, ++t);
+    assert(a.surface.pixels == cut);
+    // Starting a two-finger gesture must roll back a provisional erasure.
+    touch(350, 600);
+    a.onPointerFrame({finger(350, 600), finger(600, 600, 1)}, ++t);
+    t += 400;
+    up();
+    assert(a.surface.pixels == cut && a.canvas.strokeCount() == 2);
+    assert(a.forceSave());
+    InkCanvasApp loaded;
+    loaded.init(1404, 1872, dir);
+    assert(loaded.ui.fingers && loaded.ui.brushErase && loaded.canvas.strokeCount() == 2);
+    assert(loaded.surface.pixels[600 * 1404 + 580] != 0);
+    tap(1242, 1810);
+    tap(756, 970);
+    tap(403, 970);
+    tap(1242, 1810);
+    assert(!a.ui.fingers && !a.ui.brushErase);
+    tap(56, 1810);
+    assert(a.ui.tool == art::Pen);
+    for (int i = 0; i < 50; ++i) {
+        float y = i % 2 ? 10 + i * 6 : 1860 - i * 6;
+        for (int sign : {-1, 1}) {
+            touch(500, y);
+            t += 240;
+            a.onPointerFrame({finger(500, y), finger(680, y, 1)}, ++t);
+            a.onPointerFrame({finger(500 + 85 * sign, y + 10), finger(680, y, 1)}, ++t);
+            a.onPointerFrame({finger(680 + 86 * sign, y + 24, 1), finger(500 + 150 * sign, y + 33)}, ++t);
+            touch(500 + 220 * sign, y);
+            up();
+            assert(a.canvas.strokeCount() == (sign < 0 ? 1 : 2));
+            assert(a.canvas.camera.x == 0 && a.canvas.camera.zoom == 1);
+        }
+    }
+    touch(600, 140);
+    touch(450, 155);
+    up();
+    assert(a.canvas.strokeCount() == 1);
+    touch(600, 1810);
+    touch(640, 1810);
+    touch(780, 1810);
+    up();
+    assert(a.canvas.strokeCount() == 2 && a.ui.tool == art::Pen);
+    fs::remove_all(dir);
+    std::puts("[PASS] 100 staggered edge swipes, one-finger history, drawing toggle, brush cuts, cancellation and reload");
+}
+
 int main() {
+    testTouchSettingsAndBrush();
+    testGesturePaths();
+    testPreciseTools();
     testFullscreen();
     testBoardWorkflow();
     testSpatialIndexAndPerf();

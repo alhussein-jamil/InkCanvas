@@ -110,11 +110,22 @@ public:
 
         float inv_len2 = 1.0f / len2;
         float dr = r1 - r0;
+        // Bound each scanline by the infinite strip around the segment.
+        // Endpoint caps fit inside the strip too, even for tapered ink.
+        bool narrow = std::abs(vy) > 4 && bx1 - bx0 > 16;
+        float slope = narrow ? vx / vy : 0;
+        float extent = narrow ? max_r * std::sqrt(1 + slope * slope) + 1 : 0;
 
         for (int y = by0; y < by1; ++y) {
             float py = static_cast<float>(y) + 0.5f - y0;
             uint8_t* row = pixels.data() + static_cast<size_t>(y) * width;
-            for (int x = bx0; x < bx1; ++x) {
+            int left = bx0, right = bx1;
+            if (narrow) {
+                float center = x0 + py * slope;
+                left = std::max(left, int(center - extent));
+                right = std::min(right, int(center + extent) + 1);
+            }
+            for (int x = left; x < right; ++x) {
                 float px = static_cast<float>(x) + 0.5f - x0;
                 float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
                 float dx = px - vx * t;
@@ -190,15 +201,29 @@ public:
         float start_x = std::floor(w0.x / base_step) * base_step;
         float start_y = std::floor(w0.y / base_step) * base_step;
 
-        if (tpl == TemplateType::DotGrid) {
-            int dot_r = (cam.zoom >= 1.2f) ? 2 : 1;
-            for (float wy = start_y; wy <= w1.y + base_step; wy += base_step) {
-                int sy = static_cast<int>(std::round((wy - cam.y) * cam.zoom));
-                if (sy < r.y0 || sy >= r.y1) continue;
-                for (float wx = start_x; wx <= w1.x + base_step; wx += base_step) {
-                    int sx = static_cast<int>(std::round((wx - cam.x) * cam.zoom));
-                    if (sx < r.x0 || sx >= r.x1) continue;
-                    fillRect(sx - dot_r + 1, sy - dot_r + 1, sx + dot_r, sy + dot_r, 170);
+        if (tpl == TemplateType::DotGrid || tpl == TemplateType::Isometric) {
+            // Include centers outside the clip so partial pans preserve edge dots.
+            const bool iso = tpl == TemplateType::Isometric;
+            const float stride = iso ? base_step * .8660254f : base_step;
+            const int radius = screen_step >= 36 ? 2 : 1;
+            int first = int(std::floor(w0.y / stride)) - 1;
+            int end = int(std::ceil(w1.y / stride)) + 1;
+            for (int row = first; row <= end; ++row) {
+                int y = std::lround((row * stride - cam.y) * cam.zoom);
+                if (y + radius < r.y0 || y - radius >= r.y1)
+                    continue;
+                float offset = iso && (row & 1) ? base_step * .5f : 0.f;
+                for (float wx = start_x - base_step; wx <= w1.x + base_step; wx += base_step) {
+                    int x = std::lround((wx + offset - cam.x) * cam.zoom);
+                    if (x + radius < r.x0 || x - radius >= r.x1)
+                        continue;
+                    for (int j = -radius; j <= radius; ++j) {
+                        if (y + j < r.y0 || y + j >= r.y1)
+                            continue;
+                        int extent = radius - (radius == 2 && std::abs(j) == 2);
+                        fillRect(std::max(r.x0, x - extent), y + j, std::min(r.x1, x + extent + 1), y + j + 1,
+                                 105);
+                    }
                 }
             }
         } else if (tpl == TemplateType::SquareGrid) {
@@ -216,22 +241,6 @@ public:
             for (float wy = sy0; wy <= w1.y + line_step; wy += line_step) {
                 int sy = static_cast<int>(std::round((wy - cam.y) * cam.zoom));
                 if (sy >= r.y0 && sy < r.y1) fillRect(r.x0, sy, r.x1, sy + 1, 200);
-            }
-        } else if (tpl == TemplateType::Isometric) {
-            float dx = base_step;
-            float dy = base_step * 0.8660254f;
-            float sy0 = std::floor(w0.y / dy) * dy;
-            int row_idx = static_cast<int>(std::floor(w0.y / dy));
-            for (float wy = sy0; wy <= w1.y + dy; wy += dy, ++row_idx) {
-                int sy = static_cast<int>(std::round((wy - cam.y) * cam.zoom));
-                if (sy < r.y0 || sy >= r.y1) continue;
-                float offset = (row_idx & 1) ? (dx * 0.5f) : 0.0f;
-                for (float wx = start_x - dx; wx <= w1.x + dx; wx += dx) {
-                    int sx = static_cast<int>(std::round((wx + offset - cam.x) * cam.zoom));
-                    if (sx >= r.x0 && sx < r.x1) {
-                        fillRect(sx, sy, sx + 2, sy + 2, 165);
-                    }
-                }
             }
         }
     }
@@ -310,22 +319,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam)
         Vec2 p1 = cam.worldToScreen(s.points[i].x, s.points[i].y);
         float r0 = strokePointRadius(s, s.points[i - 1], cam.zoom);
         float r1 = strokePointRadius(s, s.points[i], cam.zoom);
-        // Long, diagonal shape segments would otherwise scan the entire bounding box.
-        int parts = 1 + int(std::min(std::abs(p1.x-p0.x),std::abs(p1.y-p0.y))/32);
-        if (parts == 1) {
-            dirty.include(surf.drawCapsule(p0.x, p0.y, r0, p1.x, p1.y, r1, gray, mult));
-            continue;
-        }
-        Vec2 start = p0;
-        float radius = r0;
-        for (int j = 1; j <= parts; ++j) {
-            float t = float(j) / parts;
-            Vec2 end = p0 + (p1-p0)*t;
-            float next = r0 + (r1-r0)*t;
-            dirty.include(surf.drawCapsule(start.x,start.y,radius,end.x,end.y,next,gray,mult));
-            start=end;
-            radius=next;
-        }
+        dirty.include(surf.drawCapsule(p0.x, p0.y, r0, p1.x, p1.y, r1, gray, mult));
     }
     return dirty;
 }

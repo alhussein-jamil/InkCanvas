@@ -13,6 +13,7 @@ make qemu-test
 
 echo "=== 4. Checking 8-bit PocketBook BMP Icons ==="
 make check-icons
+python3 src/tests/test_launcher.py
 
 BIN="${ROOT}/build/InkCanvas.bin"
 echo "=== 5. Verifying ELF ABI, Stack NX, and GLIBC Compatibility ==="

@@ -35,5 +35,8 @@ for suffix in "" "_f"; do
     install_verified "${ROOT}/assets/${icon}" "${MP}/applications/icons/${icon}"
 done
 
+# This independent entry stays discoverable even if the desktop rejects the custom icon.
+install_verified "${APP}" "${MP}/applications/InkCanvas Rescue.app"
+python3 "${SCRIPT_DIR}/register_launcher.py" "${MP}"
 sync -f "${MP}"
 echo "Verified InkCanvas launcher, ARM binary and both icons on ${MP}"

@@ -24,6 +24,7 @@ struct HistoryAction {
     Kind kind = Kind::AddStrokes;
     std::vector<Stroke> strokes;      // for Add / Remove
     std::vector<uint32_t> stroke_ids; // for Translate
+    std::vector<Stroke> fragments; // replacement pieces after a brush erasure
     Vec2 delta{};                     // for Translate
 };
 
@@ -88,7 +89,8 @@ public:
         s.recomputeBounds();
         uint32_t id = s.id;
         index_.insert(id, s.bounds);
-        strokes_[id] = s;
+        if (record_undo) strokes_[id] = s;
+        else strokes_[id] = std::move(s);
         stroke_order_.push_back(id);
         if (record_undo) {
             HistoryAction act;
@@ -112,7 +114,7 @@ public:
             auto it = strokes_.find(id);
             if (it == strokes_.end()) continue;
             if (hitTestStroke(it->second, wp, world_radius)) {
-                removed.push_back(it->second);
+                removed.push_back(std::move(it->second));
             }
         }
         if (!removed.empty()) {
@@ -130,11 +132,48 @@ public:
         return removed;
     }
 
-    void recordErasure(std::vector<Stroke> removed) {
+    // Keep only the originals and the final pieces, even when the same
+    // stroke is cut hundreds of times during a single drag.
+    struct Erasure {
+        std::vector<Stroke> originals;
+        std::unordered_set<uint32_t> pieces;
+    };
+
+    RectF eraseSample(Erasure& drag, Vec2 center, float radius, bool brush) {
+        RectF affected;
+        auto removed = eraseAt(center, radius, false);
+        for (auto& s : removed) {
+            if (brush) {
+                cutStroke(s, center, radius + s.base_width * .6f, drag);
+                affected.include(center.x, center.y, radius + s.base_width * 3);
+            } else {
+                affected.include(s.bounds);
+            }
+            if (!drag.pieces.erase(s.id))
+                drag.originals.push_back(std::move(s));
+        }
+        return affected;
+    }
+
+    void cancelErasure(Erasure& drag) {
+        for (auto id : drag.pieces) removeStrokeInternal(id);
+        for (auto& s : drag.originals) addStroke(std::move(s), false);
+        drag = {};
+    }
+
+    void finishErasure(Erasure& drag) {
+        std::vector<Stroke> pieces;
+        for (auto id : drag.pieces) pieces.push_back(strokes_.at(id));
+        recordErasure(std::move(drag.originals), std::move(pieces));
+        drag = {};
+    }
+
+    void recordErasure(std::vector<Stroke> removed, std::vector<Stroke> pieces = {}) {
         if (removed.empty()) return;
         HistoryAction action;
         action.kind = HistoryAction::Kind::RemoveStrokes;
         action.strokes = std::move(removed);
+        action.fragments = std::move(pieces);
         pushUndo(std::move(action));
     }
 
@@ -231,6 +270,14 @@ public:
         }
     }
 
+    RectF historyBounds(bool redo) const {
+        const auto& stack = redo ? redo_stack_ : undo_stack_;
+        RectF r;
+        if (!stack.empty())
+            for (const auto& s : stack.back().strokes) r.include(s.bounds);
+        return r;
+    }
+
     bool undo() {
         if (undo_stack_.empty()) return false;
         HistoryAction act = std::move(undo_stack_.back());
@@ -238,6 +285,7 @@ public:
         if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
+            for (const auto& s : act.fragments) removeStrokeInternal(s.id);
             for (const auto& s : act.strokes) restoreStrokeInternal(s);
         } else if (act.kind == HistoryAction::Kind::TranslateStrokes) {
             translateStrokesInternal(act.stroke_ids, {-act.delta.x, -act.delta.y});
@@ -255,6 +303,7 @@ public:
             for (const auto& s : act.strokes) restoreStrokeInternal(s);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
+            for (const auto& s : act.fragments) restoreStrokeInternal(s);
         } else if (act.kind == HistoryAction::Kind::TranslateStrokes) {
             translateStrokesInternal(act.stroke_ids, act.delta);
         }
@@ -337,6 +386,47 @@ public:
     }
 
 private:
+    // Clip each segment against the circular nib, including two-point
+    // lines whose endpoints both lie outside it.
+    void cutStroke(const Stroke& s, Vec2 center, float radius, Erasure& drag) {
+        Stroke part;
+        auto emit = [&] {
+            if (part.points.empty()) return;
+            part.tool = s.tool;
+            part.base_width = s.base_width;
+            part.gray = s.gray;
+            drag.pieces.insert(addStroke(std::move(part), false));
+            part = {};
+        };
+        const float rr = radius * radius;
+        const auto& start = s.points.front();
+        if ((Vec2{start.x, start.y} - center).lengthSq() > rr)
+            part.points.push_back(start);
+        for (size_t i = 1; i < s.points.size(); ++i) {
+            auto a = s.points[i - 1], b = s.points[i];
+            Vec2 v{b.x - a.x, b.y - a.y}, d{center.x - a.x, center.y - a.y};
+            float length2 = v.lengthSq();
+            float t = length2 > 0 ? (v.x*d.x + v.y*d.y) / length2 : 0;
+            if ((d - v * std::clamp(t, 0.f, 1.f)).lengthSq() >= rr) {
+                part.points.push_back(b);
+                continue;
+            }
+            if (length2 == 0) continue;
+            float half = std::sqrt(std::max(0.f, rr - (d - v*t).lengthSq()) / length2);
+            auto at = [&](float u) {
+                return StrokePoint{a.x + u*v.x, a.y + u*v.y,
+                    uint16_t(std::lround(a.pressure + u*(b.pressure - a.pressure))), 0};
+            };
+            if (t - half > 0) part.points.push_back(at(t - half));
+            emit();
+            if (t + half < 1) {
+                part.points.push_back(at(t + half));
+                part.points.push_back(b);
+            }
+        }
+        emit();
+    }
+
     static bool hitTestStroke(const Stroke& s, Vec2 p, float radius) {
         if (!s.bounds.intersects(RectF{p.x - radius, p.y - radius, p.x + radius, p.y + radius})) {
             return false;
@@ -383,11 +473,11 @@ private:
         Stroke copy = s;
         copy.recomputeBounds();
         index_.insert(copy.id, copy.bounds);
-        strokes_[copy.id] = copy;
-        if (std::find(stroke_order_.begin(), stroke_order_.end(), copy.id) == stroke_order_.end()) {
-            stroke_order_.push_back(copy.id);
+        strokes_[s.id] = std::move(copy);
+        if (std::find(stroke_order_.begin(), stroke_order_.end(), s.id) == stroke_order_.end()) {
+            stroke_order_.push_back(s.id);
         }
-        next_id_ = std::max(next_id_, copy.id + 1);
+        next_id_ = std::max(next_id_, s.id + 1);
     }
 
     void translateStrokesInternal(const std::vector<uint32_t>& ids, Vec2 delta) {

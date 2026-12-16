@@ -17,6 +17,46 @@ bool g_seen_mtsync = false;
 IvCanvas *framebuffer = nullptr;
 bool visible = false;
 
+// InkView handles system swipes before dispatching pointer events to the app.
+// Save each edge separately. They can have different indicator settings.
+constexpr int disabled = 0;
+constexpr int enabledVisible = 3;
+int savedEdgeFlags[2] = {-1, -1};
+
+void claimEdges() {
+    if (!g_iv.GetGestureFlags || !g_iv.SetGestureState)
+        return;
+    for (int area = 0; area < 2; ++area) {
+        int flags = g_iv.GetGestureFlags(area, enabledVisible);
+        if (savedEdgeFlags[area] < 0)
+            savedEdgeFlags[area] = flags;
+        if (flags != disabled)
+            g_iv.SetGestureState(area, disabled);
+    }
+}
+
+void releaseEdges() {
+    for (int area = 0; area < 2; ++area) {
+        if (savedEdgeFlags[area] < 0)
+            continue;
+        g_iv.SetGestureState(area, savedEdgeFlags[area]);
+        savedEdgeFlags[area] = -1;
+    }
+}
+
+char titleBuffer[256]{};
+bool titleRequested = false;
+void *noteFont = nullptr;
+
+void flushToScreen();
+void titleEntered(char *text) {
+    if (text && *text)
+        g_app.setTitle(text);
+    else
+        g_app.rebuildFull();
+    flushToScreen();
+}
+
 IvCanvas *acquireFramebuffer() {
     // The task framebuffer is a shared memory attachment. Hold one while visible.
     if (!framebuffer && g_iv.GetTaskFramebuffer && g_iv.GetCurrentTask)
@@ -36,6 +76,12 @@ int64_t nowMs() {
 }
 
 void flushToScreen() {
+    if (titleRequested && g_app.idle()) {
+        titleRequested = false;
+        flushToScreen();
+        g_iv.OpenKeyboard("Note title", titleBuffer, 48, 0, titleEntered);
+        return;
+    }
     RefreshRequest req = g_app.consumeRefresh();
     if (req.kind == RefreshKind::None || req.rect.empty())
         return;
@@ -52,6 +98,17 @@ void flushToScreen() {
 
     g_app.surface.blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
 
+    if (noteFont && !g_app.ui.nativeLabels.empty()) {
+        const auto *oldFont = g_iv.GetFont();
+        for (const auto &label : g_app.ui.nativeLabels) {
+            auto box = label.rect;
+            g_iv.SetFont(noteFont, label.selected ? 0xffffff : 0);
+            // InkView ALIGN_CENTER | VALIGN_MIDDLE | DOTS
+            g_iv.DrawTextRect(box.x0, box.y0, box.width(), box.height(), label.title.c_str(), 2 | 32 | 512);
+        }
+        if (oldFont)
+            g_iv.SetFont(oldFont, 0);
+    }
     switch (req.kind) {
     case RefreshKind::Handwrite:
         g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
@@ -99,6 +156,19 @@ int mainHandler(int type, int par1, int par2) {
     switch (type) {
     case kEvtInit: {
         g_iv.OpenScreen();
+        if (g_iv.SetPanelType)
+            g_iv.SetPanelType(0);
+        if (g_iv.DefaultFont && g_iv.OpenFont && g_iv.CloseFont && g_iv.SetFont && g_iv.GetFont &&
+            g_iv.DrawTextRect) {
+            if (auto *name = g_iv.DefaultFont(0))
+                noteFont = g_iv.OpenFont(name, 30, 1);
+            g_app.ui.nativeText = noteFont != nullptr;
+        }
+        if (g_iv.OpenKeyboard)
+            g_app.requestTitle = [](const std::string &value) {
+                std::snprintf(titleBuffer, sizeof(titleBuffer), "%s", value.c_str());
+                titleRequested = true;
+            };
         int w = g_iv.ScreenWidth ? g_iv.ScreenWidth() : 1404;
         int h = g_iv.ScreenHeight ? g_iv.ScreenHeight() : 1872;
         if (g_iv.GetTaskFramebuffer && g_iv.GetCurrentTask) {
@@ -114,10 +184,16 @@ int mainHandler(int type, int par1, int par2) {
                 g_iv.CloseApp();
         };
         visible = true;
+        claimEdges();
         const char *env_dir = std::getenv("INKCANVAS_DATA_DIR");
         g_app.init(w, h, (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas");
         g_initialized = true;
         flushToScreen();
+        for (int area = 0; area < 2; ++area)
+            std::fprintf(stderr, "InkCanvas: %s gesture flags %d -> %d (-1 if unavailable)\n",
+                         area ? "bottom" : "top", savedEdgeFlags[area],
+                         savedEdgeFlags[area] < 0 ? -1 : g_iv.GetGestureFlags(area, enabledVisible));
+        std::fprintf(stderr, "InkCanvas: initial frame ready (%dx%d)\n", w, h);
 
         if (g_iv.SetWeakTimer) {
             g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
@@ -128,15 +204,20 @@ int mainHandler(int type, int par1, int par2) {
     case kEvtShow:
     case kEvtRepaint:
     case kEvtOrientation: {
-        visible = true;
-        releaseFramebuffer();
-        if (!g_initialized)
+        if (!g_initialized || (!visible && type != kEvtShow))
             break;
+        visible = true;
+        claimEdges();
+        releaseFramebuffer();
         syncScreenSize();
         g_app.rebuildFull(RefreshKind::Full);
         flushToScreen();
         break;
     }
+
+    case kEvtControlPanelAboutToOpen:
+        // Consume the panel request only while this task owns the display.
+        return g_initialized && visible ? 1 : 0;
 
     case kEvtMtSync: {
         if (!g_initialized || !visible)
@@ -181,7 +262,7 @@ int mainHandler(int type, int par1, int par2) {
         ps.active = (type != kEvtPointerUp && type != kEvtPointerCancel);
         ps.x = static_cast<float>(par1);
         ps.y = static_cast<float>(par2);
-        ps.pressure = 2048;
+        ps.pressure = 0; // No pressure metadata. Do not classify every finger as a pen.
         ps.dev = InputDevKind::Unknown;
         ps.time_ms = t;
         g_app.onPointerFrame({ps}, t);
@@ -201,6 +282,7 @@ int mainHandler(int type, int par1, int par2) {
     case kEvtExit: {
         if (g_initialized) {
             visible = false;
+            releaseEdges();
             g_app.suspend();
             releaseFramebuffer();
         }
@@ -211,6 +293,9 @@ int mainHandler(int type, int par1, int par2) {
         break;
     }
 
+    if (visible && (type == kEvtMtSync || type == kEvtPointerDown || type == kEvtPointerUp ||
+                    type == kEvtPointerMove || type == kEvtPointerDrag || type == kEvtPointerCancel))
+        return 1;
     return 0;
 }
 
@@ -222,6 +307,9 @@ int main() {
         return 1;
     }
     g_iv.InkViewMain(mainHandler);
+    releaseEdges();
+    if (noteFont)
+        g_iv.CloseFont(noteFont);
     releaseFramebuffer();
     return 0;
 }

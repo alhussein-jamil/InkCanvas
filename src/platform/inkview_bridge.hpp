@@ -45,6 +45,7 @@ constexpr int kEvtRepaint      = 43;
 constexpr int kEvtPointerDrag  = 44;
 constexpr int kEvtPointerCancel = 45;
 constexpr int kEvtPointer      = 61;
+constexpr int kEvtControlPanelAboutToOpen = 94;
 
 constexpr int kUpdHandwrite = (1 << 24);
 
@@ -55,6 +56,17 @@ struct InkViewAPI {
     void* handle = nullptr;
 
     void (*InkViewMain)(IvHandler) = nullptr;
+    const char* (*DefaultFont)(int)=nullptr;
+    void* (*OpenFont)(const char*,int,int)=nullptr;
+    const void* (*GetFont)()=nullptr;
+    void (*SetFont)(const void*,int)=nullptr;
+    void (*CloseFont)(void*)=nullptr;
+    char* (*DrawTextRect)(int,int,int,int,const char*,int)=nullptr;
+    // InkView 6.11 inkview/global_gesture.h (area, flags).
+    int (*GetGestureFlags)(int, int) = nullptr;
+    void (*SetGestureState)(int, int) = nullptr;
+    void (*SetPanelType)(int)=nullptr;
+    void (*OpenKeyboard)(const char*,char*,int,int,void(*)(char*))=nullptr;
     void (*OpenScreen)() = nullptr;
     void (*CloseApp)() = nullptr;
     int  (*ScreenWidth)() = nullptr;
@@ -97,6 +109,16 @@ struct InkViewAPI {
         };
 
         sym(InkViewMain, "InkViewMain");
+        sym(DefaultFont,"iv_get_default_font");
+        sym(OpenFont,"OpenFont");
+        sym(GetFont,"GetFont");
+        sym(SetFont,"SetFont");
+        sym(CloseFont,"CloseFont");
+        sym(DrawTextRect,"DrawTextRect");
+        sym(GetGestureFlags, "iv_global_gesture_get_current_flags");
+        sym(SetGestureState, "iv_global_gesture_set_state");
+        sym(SetPanelType,"SetPanelType");
+        sym(OpenKeyboard,"OpenKeyboard");
         sym(OpenScreen, "OpenScreen");
         sym(CloseApp, "CloseApp");
         sym(ScreenWidth, "ScreenWidth");
