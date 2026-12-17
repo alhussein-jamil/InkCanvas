@@ -1,7 +1,7 @@
 {
   "goal_id": "complete-old-roadmap",
   "status": "building",
-  "iteration": 1,
+  "iteration": 2,
   "builder_model": "mai-code-2-flash",
   "inspector_model": "mai-code-2-flash",
   "initial_sha": "30127409cefeb423dea49143bca280bfbea13506",
@@ -11,6 +11,11 @@
       "iteration": 1,
       "verdict": "FAIL",
       "feedback": "inspector-feedback-1.md"
+    },
+    {
+      "iteration": 2,
+      "verdict": "PASS",
+      "feedback": "inspector-feedback-2.md"
     }
   ]
 }
