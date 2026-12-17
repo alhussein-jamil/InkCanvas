@@ -1,25 +1,25 @@
-![InkCanvas banner](docs/images/hero-banner.svg)
+<div align="center">
+  <img src="docs/images/hero-banner.svg" alt="InkCanvas">
 
-# InkCanvas
+  # InkCanvas
 
-[![CI](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml/badge.svg)](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/alhussein-jamil/InkCanvas?color=141414)](https://github.com/alhussein-jamil/InkCanvas/releases/latest)
-[![License: MIT](https://img.shields.io/badge/License-MIT-2E7D32)](LICENSE)
-![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
-![Platform](https://img.shields.io/badge/PocketBook-InkPad%20One%20(PB1030)-333333)
+  [![CI](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml/badge.svg)](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml)
+  [![Release](https://img.shields.io/github/v/release/alhussein-jamil/InkCanvas?color=141414)](https://github.com/alhussein-jamil/InkCanvas/releases/latest)
+  [![License: MIT](https://img.shields.io/badge/License-MIT-2E7D32)](LICENSE)
+  ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
+  ![Platform](https://img.shields.io/badge/PocketBook-InkPad%20One%20(PB1030)-333333)
 
-InkCanvas is a fast, offline handwriting app for the PocketBook InkPad One (PB1030). Write or sketch with the stylus, zoom out when you need more room, and export your notes as PDF, SVG or PNG. It runs directly on InkView without a network connection, an account or a background service.
+  **InkCanvas is a C++20 handwriting and annotation app for PocketBook InkPad One (PB1030).**
 
-If you want to build on it, the C++20 codebase is small and split into layers. You can run the tests on your computer and in an ARM emulator, and reproduce the release packages locally.
+  **[Highlights](#highlights)** · **[Install](#install)** · **[Using InkCanvas](#using-inkcanvas)** · **[Performance](#performance)** · **[Reliability](#reliability-and-data-safety)** · **[Architecture](#architecture)** · **[Development](#development)** · **[Roadmap](#roadmap-completion)**
 
-**[Highlights](#highlights)** · **[Install](#install)** · **[Using InkCanvas](#using-inkcanvas)** · **[Performance](#performance)** · **[Reliability](#reliability-and-data-safety)** · **[Architecture](#architecture)** · **[Development](#development)** · **[Roadmap](#roadmap-and-collaboration)**
+  <p>
+    <img src="docs/images/brushes.png" width="32%" alt="Brush palette, sample strokes and shapes">
+    <img src="docs/images/notes.png" width="32%" alt="Notes grid and drawing toolbar">
+  </p>
 
-<p>
-  <img src="docs/images/brushes.png" width="32%" alt="Brush palette, sample strokes and shapes">
-  <img src="docs/images/notes.png" width="32%" alt="Notes grid and drawing toolbar">
-</p>
-
-*The test suite renders these previews from the app's framebuffer.*
+  *The test suite renders these previews from the app framebuffer.*
+</div>
 
 ## Highlights
 
@@ -67,7 +67,7 @@ Delete `applications/InkCanvas.app`, `applications/InkCanvas Rescue.app`, `appli
 | Binary | ARMv7 hard-float with NEON, C++ runtime linked statically |
 | System dependencies | `libinkview.so`, loaded at run time; glibc (the build reports the highest version it needs) |
 
-Other PocketBook models with InkView 6.11 and a digitizer stylus will likely work, but haven't been tested. InkCanvas looks up InkView functions on startup. If an optional function is missing, it uses a slower screen update instead.
+Other PocketBook models are not compatibility claims. InkCanvas probes InkView functions at startup and falls back when optional APIs are absent. Supported features depend on the result of that probe and on real-device measurement. Use the [real-device matrix and runbook](docs/real-device-verification.md) before reporting a model as compatible.
 
 ## Using InkCanvas
 
@@ -91,10 +91,11 @@ You can still use the reader's top and bottom edge swipes while writing with the
 
 ## Performance
 
-On a PB1030, the app took 93 µs on average and 142 µs at most to submit the screen update after receiving pen-down (19 strokes). That measures the app's work, not the time it takes for ink to appear on the panel. InkCanvas keeps the timings in memory and writes a summary to `InkCanvas/launch.log` when it closes.
+InkCanvas keeps app-side pen-down timings in memory and reports a summary on hide or exit. The log separates `PartialUpdateHandwrite`/fallback submission cost from panel-visible latency; it does not claim that the panel has updated. A PB1030 result is meaningful only after the external camera procedure in [pen-down verification](docs/pen-down-verification.md) is run and the handwrite update path is recorded.
 
 - **First contact.** InkCanvas draws the first pen sample and submits it with `PartialUpdateHandwrite` before processing the rest of the batch. Toolbar and badge redraws wait until the pen lifts, keeping them out of the first ink update.
 - **Drawing.** Each new stylus sample refreshes only the area around it. InkCanvas uses NEON for 8-bit rasterization and smooths strokes with quadratic curves.
+- **Variable-width brushes.** Fountain, pencil and highlighter strokes use bounded rasterization (4096 input samples and 4096 emitted segments per stroke). Dense page and highlighter cases run in `make bench`.
 - **Redraws.** For constant-width ink, the renderer merges nearly straight runs and fills each row of a segment in one pass.
 - **Lasso.** While you drag, only an outline moves over a cached copy of the page. The selection is redrawn once, on lift.
 - **Panning.** The app shifts the image already on screen and draws only the newly exposed strip. Refreshes follow the pace of the panel's fast waveform. A spatial index finds the strokes in that strip, even on large notes.
@@ -118,6 +119,7 @@ InkCanvas keeps its data in `InkCanvas/` on the reader (`/mnt/ext1/InkCanvas`):
 | File | Contents |
 |---|---|
 | `<note>.inkc` | Note: strokes, items and view, in a versioned binary format (`INKC`) |
+| `<note>.indb` | Notebook pages, layer metadata and PDF annotation links in the versioned `INDB` format |
 | `<note>.thumb`, `<note>.title` | Grid thumbnail and title |
 | `<note>.pdf`, `.svg`, `.png` | Exports |
 | `last-board`, `ink-width`, `finger-draws`, `brush-eraser`, `digitizer` | Settings |
@@ -164,19 +166,19 @@ sudo apt-get install g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf qe
 
 Every push runs the same checks in [CI](.github/workflows/ci.yml). Push a `v*` tag to run the checks again and publish the archive via the [release workflow](.github/workflows/release.yml). InkCanvas writes its build version to `launch.log` on startup.
 
-Before a release, check stylus feel, display waveforms, battery use and firmware differences on a real device. The emulator can't check those.
+Before a release, run the [pen-down camera procedure](docs/pen-down-verification.md) and the [real-device matrix](docs/real-device-verification.md). The emulator cannot verify panel-visible latency, stylus feel or firmware behavior.
 
-## Roadmap and collaboration
+## Roadmap completion
 
-InkCanvas is ready for everyday notes. A few things are still worth trying:
+The five items from the former roadmap are implemented as bounded, testable work:
 
-- Measure the time from stylus contact to visible ink with a high-speed camera. Waveform selection and the handwriting update path are where help would make the biggest difference.
-- Try hardware timestamps, stylus tilt and pen samples outside the multi-touch container to improve stroke accuracy and pressure response.
-- Speed up variable-width, pencil and highlighter strokes so dense pages pan and redraw faster.
-- Add pages, notebooks, layers, PDF annotation in a second workspace and import from other formats.
-- Test other InkView 6.x models with a digitizer stylus.
+1. **Pen-down measurement.** App-side submission latency and hardware timestamps are instrumented; the external camera procedure is documented at [pen-down verification](docs/pen-down-verification.md).
+2. **Digitizer data.** Timestamp normalization, tilt fields, tool classification and extra-digitizer partitioning are in `src/input/pointer.hpp` and `src/platform/main_pocketbook.cpp`, with host and QEMU coverage.
+3. **Brush performance.** Fountain, pencil and highlighter rasterization uses bounded point and segment budgets in `src/notes/rasterizer.hpp`; dense/highlighter cases are in `make bench`.
+4. **Notebook MVP.** Pages, notebooks, layers, `.inkc`/`.indb` storage, undo/redo and PDF-page export are in `src/notes/document.hpp` and `src/notes/storage.hpp`. Supported imports are PNG/JPG/BMP, `.inkc`, `.indb`, and PDF annotation attachment without arbitrary PDF layout parsing.
+5. **Cross-model compatibility.** InkView capability probing is in `src/platform/inkview_bridge.hpp`; unverified devices are tracked in the [real-device matrix and runbook](docs/real-device-verification.md).
 
-Issues and pull requests are welcome. Please run `./scripts/build_pb1030.sh` before submitting.
+The implementation evidence and acceptance checklist are collected in [roadmap evidence](docs/roadmap-evidence.md). Issues and pull requests are welcome; run `./scripts/build_pb1030.sh` before submitting.
 
 ## License
 

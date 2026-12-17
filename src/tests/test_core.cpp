@@ -908,6 +908,135 @@ static void testFailedAsyncSaveRetry() {
     std::puts("[PASS] Failed background save remains dirty and can be retried");
 }
 
+static void testStylusTimestampRasterAndDocumentMVP() {
+    // Hardware timestamps are retained and frames normalize to monotonic receive order.
+    std::vector<PointerSample> frame{
+        {2, true, 300, 400, 2200, 500, -700, InputDevKind::Digitizer, kToolPen, 300,
+         300000, 300300, PointerSource::InkViewMt},
+        {0, true, 100, 200, 1200, 100, -200, InputDevKind::Digitizer, kToolPen, 100,
+         100000, 100100, PointerSource::InkViewExtra},
+        {1, true, 500, 600, 0, 0, 0, InputDevKind::Capacitive, 0, 200,
+         0, 200200, PointerSource::InkViewMt},
+    };
+    normalizePointerFrame(frame, 1000000);
+    assert(frame[0].hardware_time_us == 100000 &&
+           frame[1].hardware_time_us == 0 &&
+           frame[2].hardware_time_us == 300000);
+    assert(frame[0].monotonic_time_us < frame[1].monotonic_time_us);
+    PointerFramePartition part = partitionPointerFrame(frame);
+    assert(part.stylus != nullptr && part.touchCount == 1);
+    assert(part.extraDigitizer != nullptr);
+
+    PointerSample pen{0, true, 100, 100, 4095, 9000, -9000,
+                      InputDevKind::Digitizer, kToolPen, 500};
+    PointerSample rubber{0, true, 100, 100, 1200, 0, 0,
+                         InputDevKind::Digitizer, kToolRubber, 501};
+    PointerSample finger{0, true, 100, 100, 0, 0, 0,
+                         InputDevKind::Capacitive, 0, 502};
+    assert(StylusClassifier::explicitStylus(pen));
+    assert(StylusClassifier::isHardwareStylus(pen));
+    assert(StylusClassifier::classifyTool(pen) == StylusToolClass::Pen);
+    assert(StylusClassifier::classifyTool(rubber) == StylusToolClass::Eraser);
+    assert(StylusClassifier::classifyTool(finger) == StylusToolClass::Unknown);
+    assert(pen.tilt_x == 9000 && pen.tilt_y == -9000);
+
+    // Rasterization has a fixed sample/segment budget for pencil and highlighter.
+    Surface8 surface;
+    surface.resize(1404, 1872);
+    Camera camera;
+    for (ToolType tool : {ToolType::Pencil, ToolType::Highlighter}) {
+        Stroke stroke;
+        stroke.tool = tool;
+        stroke.base_width = tool == ToolType::Highlighter ? 16.0f : 4.0f;
+        stroke.points.reserve(12000);
+        for (int i = 0; i < 12000; ++i) {
+            stroke.points.push_back({float(i % 1400), float((i / 1400) * 3),
+                                     uint16_t(800 + (i * 97) % 3200),
+                                     uint16_t(i % 16),
+                                     int16_t((i % 11) * 300 - 1500),
+                                     int16_t((i % 7) * 400 - 1200),
+                                     int64_t(i) * 1000});
+        }
+        RasterizationStats stats;
+        RectI dirty = rasterizeStrokeBounded(surface, stroke, camera, nullptr, false,
+                                             {4096, 4096}, &stats);
+        assert(stats.sourcePoints == 12000);
+        assert(stats.budgetApplied);
+        assert(stats.pointsConsidered <= 4097);
+        assert(stats.segmentsEmitted <= 4096);
+        assert(!dirty.empty());
+    }
+
+    TestDirectory temp;
+    std::string dir = temp.path;
+
+    // Pages, layers, undo/redo and corrupt document handling.
+    NotebookDocument document;
+    document.pages.clear();
+    NotebookPage first;
+    first.id = 1;
+    first.name = "Page 1";
+    uint32_t layer = first.canvas.addLayer("Annotations");
+    assert(layer != 0);
+    Stroke stroke;
+    stroke.layer_id = layer;
+    stroke.tool = ToolType::Fountain;
+    stroke.points = {{100, 100, 3000, 10, 600, -300, 1000},
+                     {140, 140, 3500, 10, 700, -400, 1016}};
+    first.canvas.addStroke(std::move(stroke));
+    assert(first.canvas.setLayerVisible(layer, false));
+    assert(!first.canvas.layerVisible(layer));
+    assert(first.canvas.undo() && first.canvas.layerVisible(layer));
+    assert(first.canvas.redo() && !first.canvas.layerVisible(layer));
+    assert(first.canvas.setLayerVisible(layer, true));
+    document.pages.push_back(std::move(first));
+    document.active = 0;
+    assert(document.addPage("Page 2"));
+    assert(document.pageCount() == 2);
+    assert(document.undo() && document.pageCount() == 1);
+    assert(document.redo() && document.pageCount() == 2);
+    assert(document.addPDFAnnotation(dir + "/source.pdf", 0, 1));
+    assert(document.pages[0].canvas.findLayer(layer));
+
+    std::string indb = dir + "/roadmap.indb";
+    assert(Storage::saveDocument(indb, document));
+    NotebookDocument loaded;
+    assert(Storage::loadDocument(indb, loaded));
+    assert(loaded.pageCount() == 2);
+    assert(loaded.pdfAnnotations.size() == 1);
+    assert(loaded.pdfAnnotations[0].sourcePath == dir + "/source.pdf");
+    assert(loaded.pages[0].canvas.findStroke(1) != nullptr);
+    const Stroke* savedStroke = loaded.pages[0].canvas.findStroke(1);
+    assert(savedStroke->points[0].tilt_x == 600);
+    assert(savedStroke->points[0].tilt_y == -300);
+    assert(savedStroke->points[0].timestamp_us == 1000);
+    assert(loaded.pages[0].canvas.layers.size() == 2);
+
+    std::string pdf = dir + "/roadmap.pdf";
+    assert(Storage::exportDocumentPDF(pdf, loaded));
+    std::ifstream pdfIn(pdf, std::ios::binary);
+    std::string pdfText((std::istreambuf_iterator<char>(pdfIn)), {});
+    assert(pdfText.rfind("%PDF-1.4", 0) == 0);
+    assert(pdfText.find("/Count 2") != std::string::npos);
+    assert(pdfText.find("%%EOF") != std::string::npos);
+
+    std::ofstream corrupt(dir + "/corrupt.indb", std::ios::binary);
+    corrupt << "not a document";
+    corrupt.close();
+    NotebookDocument rejected;
+    assert(!Storage::loadDocument(dir + "/corrupt.indb", rejected));
+
+    assert(probeSupportedImport("diagram.png").kind == SupportedImportKind::ImagePng);
+    assert(probeSupportedImport("diagram.JPEG").kind == SupportedImportKind::ImageJpeg);
+    assert(probeSupportedImport("scan.bmp").kind == SupportedImportKind::ImageBmp);
+    assert(probeSupportedImport("note.inkc").kind == SupportedImportKind::InkCanvasNote);
+    assert(probeSupportedImport("book.indb").kind == SupportedImportKind::InkCanvasDocument);
+    assert(probeSupportedImport("paper.pdf").kind == SupportedImportKind::PdfForAnnotation);
+    assert(!probeSupportedImport("archive.zip").supported);
+
+    std::puts("[PASS] Stylus timestamps/tilt/tool classification, bounded rasterization and notebook MVP");
+}
+
 static void testAuditInvariants() {
     TestDirectory temp;
 
@@ -995,6 +1124,7 @@ int main() {
     testNotesFlowAndCleanList();
     testRobustnessAndStress();
     testFailedAsyncSaveRetry();
+    testStylusTimestampRasterAndDocumentMVP();
     testAuditInvariants();
     std::puts("All InkCanvas tests passed.");
     return 0;

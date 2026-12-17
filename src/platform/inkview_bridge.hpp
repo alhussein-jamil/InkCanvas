@@ -52,8 +52,21 @@ constexpr int kUpdHandwrite = (1 << 24);
 using IvHandler = int (*)(int type, int par1, int par2);
 using IvTimerProc = void (*)();
 
+struct InkViewCapabilities {
+    bool multiTouch = false;
+    bool touchSections = false;
+    bool singlePointerFallback = false;
+    bool pressure = false;
+    bool tilt = false;
+    bool hardwareTimestampField = false;
+    bool handwriteUpdate = false;
+    bool edgeGestureApi = false;
+    bool keyboardApi = false;
+};
+
 struct InkViewAPI {
     void* handle = nullptr;
+    InkViewCapabilities capabilities;
 
     void (*InkViewMain)(IvHandler) = nullptr;
     const char* (*DefaultFont)(int)=nullptr;
@@ -145,6 +158,25 @@ struct InkViewAPI {
         sym(SetHardTimer, "SetHardTimer");
         sym(SetWeakTimer, "SetWeakTimer");
         sym(TouchScreenEnable, "TouchScreenEnable");
+
+        capabilities.touchSections = GetTouchContainerLength != nullptr && GetTouchSection != nullptr;
+        capabilities.multiTouch = GetTouchContainerLength != nullptr ||
+                                  GetTouchInfoI != nullptr;
+        capabilities.singlePointerFallback = GetTouchInfoI != nullptr ||
+                                            (GetTouchContainerLength != nullptr &&
+                                             GetTouchSection != nullptr);
+        capabilities.pressure = GetTouchContainerLength != nullptr ||
+                                GetTouchInfoI != nullptr;
+        capabilities.tilt = capabilities.pressure;
+        capabilities.hardwareTimestampField = capabilities.pressure;
+        capabilities.handwriteUpdate = PartialUpdateHandwrite != nullptr ||
+                                       UpdateEx != nullptr ||
+                                       DynamicUpdateA2 != nullptr ||
+                                       DynamicUpdateBW != nullptr ||
+                                       DynamicUpdate != nullptr ||
+                                       PartialUpdate != nullptr;
+        capabilities.edgeGestureApi = GetGestureFlags != nullptr && SetGestureState != nullptr;
+        capabilities.keyboardApi = OpenKeyboard != nullptr;
 
         return InkViewMain != nullptr && OpenScreen != nullptr;
     }

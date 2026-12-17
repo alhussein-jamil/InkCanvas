@@ -61,6 +61,14 @@ public:
         LassoDelete,
         LassoDone,
         ClearCanvas,
+        // Notebook pages and layers
+        DocumentPagePrev = 170,
+        DocumentPageNext,
+        DocumentAddPage,
+        DocumentAddLayer,
+        DocumentToggleLayerVisible,
+        DocumentToggleLayerLocked,
+        DocumentOpen,
         // Leave room between action ranges for rows from long lists.
         File = 200,
         Note = 1000,
@@ -81,7 +89,8 @@ public:
         ConfirmExit,
         Pick,
         Place,
-        Lasso
+        Lasso,
+        Document
     };
 
     Panel panel = Panel::None;
@@ -189,6 +198,13 @@ public:
             case LassoDelete:       return "Delete selection";
             case LassoDone:         return "Done";
             case ClearCanvas:       return "Clear canvas";
+            case DocumentPagePrev:  return "Previous page";
+            case DocumentPageNext:  return "Next page";
+            case DocumentAddPage:   return "Add page";
+            case DocumentAddLayer:  return "Add layer";
+            case DocumentToggleLayerVisible: return "Toggle active layer visibility";
+            case DocumentToggleLayerLocked: return "Toggle active layer lock";
+            case DocumentOpen:      return "Pages and layers";
             default:                return nullptr;
         }
     }
@@ -222,6 +238,7 @@ public:
             case Panel::Menu:        depth = notesDepth() + 16; break;
             case Panel::Images:      depth = imagesDepth() + 16; break;
             case Panel::ConfirmExit: depth = 224; break;
+            case Panel::Document:    depth = 142; break;
             default: break;
         }
         return layout.y(-bar - depth);
@@ -309,7 +326,7 @@ public:
             preview.points.push_back({x, y, pres, 0});
         }
         Camera idCam;
-        rasterizeStroke(s, preview, idCam, &area);
+        rasterizeStrokeBounded(s, preview, idCam, &area);
 
         int sy = cardBottom - 56;
         s.fillCircle(float(layout.x(c - sliderRadius - 44)), float(layout.y(sy)), float(layout.px(6)), 80);
@@ -553,6 +570,20 @@ private:
                 buttons.push_back({tile.expanded(8), ShapeLine + i});
             }
 
+        } else if (panel == Panel::Document) {
+            int c = w / 2;
+            floatingCard(s, {c - 520, cardBottom - 124, c + 520, cardBottom});
+            int cy = cardBottom - 62;
+            const int actions[6] = {
+                DocumentPagePrev, DocumentAddPage, DocumentPageNext,
+                DocumentAddLayer, DocumentToggleLayerVisible, DocumentToggleLayerLocked
+            };
+            const char* labels[6] = {"< Page", "Add page", "Page >", "Add layer", "Visible", "Locked"};
+            for (int i = 0; i < 6; ++i) {
+                int bx = c - 450 + i * 180;
+                button(s, bx, cy, 158, actions[i], labels[i]);
+            }
+
         } else if (panel == Panel::Insert) {
             int c = w / 2;
             floatingCard(s, {c - 154, cardBottom - 124, c + 154, cardBottom});
@@ -566,7 +597,7 @@ private:
             int c = w / 2, y = cardBottom - imagesDepth();
             floatingCard(s, {c - 500, y, c + 500, cardBottom});
             label(s, c, y + 52, "Images");
-            label(s, c, y + 104, "Put PNG, JPG or BMP files in InkCanvas/Images");
+            label(s, c, y + 104, "PNG, JPG, BMP, PDF, INKC or INDB");
             if (files.empty()) label(s, c, y + 196, "No images found");
             for (int i = 0; i < pageSize; ++i) {
                 int index = page * pageSize + i;
@@ -723,10 +754,10 @@ private:
             }
 
             fill(s, {c - 445, y0 + 292, c + 445, y0 + 294}, 215);
-            int actions[] = {Guide, Refresh, Export, Leave};
-            int symbols[] = {art::Help, art::Refresh, art::Save, art::Exit};
-            for (int i = 0; i < 4; ++i) {
-                int cx = c - 315 + i * 210;
+            int actions[] = {Guide, Refresh, Export, DocumentOpen, Leave};
+            int symbols[] = {art::Help, art::Refresh, art::Save, art::Menu, art::Exit};
+            for (int i = 0; i < 5; ++i) {
+                int cx = c - 420 + i * 210;
                 stamp(s, cx, y0 + 344, symbols[i]);
                 buttons.push_back({{cx - 94, y0 + 298, cx + 94, cardBottom - 6}, actions[i]});
             }

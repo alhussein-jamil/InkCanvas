@@ -142,6 +142,18 @@ public:
                 ui.hint = "Could not open the last note. Started a new one.";
             }
         }
+        if (!Storage::loadDocument(documentPath(), document)) {
+            document.pages.clear();
+            document.pdfAnnotations.clear();
+            document.active = 0;
+            NotebookPage page;
+            page.id = 1;
+            page.name = "Page 1";
+            page.canvas = canvas;
+            document.pages.push_back(std::move(page));
+        } else if (auto* page = document.activePage()) {
+            canvas = page->canvas;
+        }
         rebuildFull(RefreshKind::Full);
         syncSystemEdgePolicy(0, true);
     }
@@ -198,6 +210,8 @@ public:
             canvas.dirty_flag = false;
             Storage::writeTextAtomic(data + "/last-board", current);
         }
+        syncDocumentActive();
+        document.dirty = !Storage::saveDocument(documentPath(), document);
         return true;
     }
 
@@ -220,7 +234,7 @@ public:
                 RectI oldDirty = screenBounds(stroke.bounds).expanded(6).clipped(surface.width, surface.height);
                 canvas.render(surface, oldDirty);
                 stroke.points = std::move(res.points);
-                RectI newDirty = rasterizeStroke(surface, stroke, canvas.camera).expanded(4).clipped(surface.width, surface.height);
+                RectI newDirty = rasterizeStrokeBounded(surface, stroke, canvas.camera).expanded(4).clipped(surface.width, surface.height);
                 oldDirty.include(newDirty);
                 pending.merge(RefreshKind::Partial, oldDirty);
                 showBubble(std::string("Snapped to ") + res.label, now, 2000);
@@ -256,6 +270,8 @@ public:
                 texts.push_back({data + "/digitizer", "1"});
                 rememberPen = false;
             }
+            syncDocumentActive();
+            document.dirty = !Storage::saveDocument(documentPath(), document);
             saver.enqueue(path(), Storage::snapshot(canvas), thumbPath(), std::move(texts));
             saved = true;
             canvas.dirty_flag = false;
@@ -311,13 +327,19 @@ public:
     // ##  Pen first, fingers second             ##
     // ############################################
     void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) override {
+        std::vector<PointerSample> normalized = frame;
+        normalizePointerFrame(normalized, now * 1000LL);
         int touches = 0;
         const PointerSample* pen = nullptr;
         const PointerSample* first = nullptr;
         const PointerSample* second = nullptr;
 
-        for (const auto& p : frame) {
+        for (const auto& p : normalized) {
             if (!p.active) continue;
+            if (p.source == PointerSource::InkViewExtra) {
+                pen = &p;
+                break;
+            }
             if (p.dev == InputDevKind::Digitizer) {
                 pen = &p;
                 break;
@@ -404,7 +426,7 @@ public:
         // Keep each finger's start position, even when fingers land at different times.
         if (maxTouchCount == 0) tapStartTime = now;
         maxTouchCount = std::max(maxTouchCount, touches);
-        for (const auto& p : frame) {
+        for (const auto& p : normalized) {
             if (!p.active || p.dev == InputDevKind::Digitizer) continue;
             int sl = std::clamp(p.slot, 0, 9);
             if (!touchSeen[sl]) {
@@ -492,6 +514,7 @@ private:
     Mode mode = Mode::Idle;
 
     std::string data, current = "notebook_1", renameTarget;
+    NotebookDocument document;
     bool navigationPending = false, saved = false, penDown = false, seenPen = false;
     bool fingerPrefSet = false, waitForClear = false, rememberPen = false;
     bool moved = false, awaitingEnd = false, shapePending = false, tooltipShown = false;
@@ -556,6 +579,7 @@ private:
 
     std::string path() const { return data + "/" + current + ".inkc"; }
     std::string thumbPath() const { return data + "/" + current + ".thumb"; }
+    std::string documentPath() const { return data + "/" + current + ".indb"; }
     bool placing() const { return ui.panel == Controls::Panel::Place && draft.active; }
 
     std::string unusedName() const {
@@ -564,6 +588,32 @@ private:
             auto name = "notebook_" + std::to_string(i);
             if (name != current && !std::filesystem::exists(data + "/" + name + ".inkc", ec))
                 return name;
+        }
+    }
+
+    void syncDocumentActive() {
+        if (auto* page = document.activePage())
+            page->canvas = canvas;
+        document.dirty = true;
+    }
+
+    bool switchDocumentPage(size_t index) {
+        syncDocumentActive();
+        if (!document.switchTo(index)) return false;
+        if (auto* page = document.activePage()) {
+            canvas = page->canvas;
+            canvas.dirty_flag = true;
+        }
+        rebuildFull(RefreshKind::Full);
+        return true;
+    }
+
+    void addDocumentPage() {
+        syncDocumentActive();
+        if (NotebookPage* page = document.addPage()) {
+            canvas = page->canvas;
+            canvas.bg_template = page->canvas.bg_template;
+            rebuildFull(RefreshKind::Full);
         }
     }
 
@@ -704,6 +754,14 @@ private:
         canvas = std::move(next);
         current = name;
         saved = true;
+        document.pages.clear();
+        document.pdfAnnotations.clear();
+        document.active = 0;
+        NotebookPage page;
+        page.id = 1;
+        page.name = "Page 1";
+        page.canvas = canvas;
+        document.pages.push_back(std::move(page));
         ui.tool = art::Pen;
         ui.confirmClear = false;
         ui.confirmDeleteId.clear();
@@ -721,6 +779,14 @@ private:
             Canvas candidate;
             if (Storage::loadNotebook(data + "/" + name + ".inkc", candidate)) {
                 canvas = std::move(candidate);
+                document.pages.clear();
+                document.pdfAnnotations.clear();
+                document.active = 0;
+                NotebookPage page;
+                page.id = 1;
+                page.name = "Page 1";
+                page.canvas = canvas;
+                document.pages.push_back(std::move(page));
                 current = name;
                 saved = true;
                 canvas.dirty_flag = false;
@@ -740,6 +806,14 @@ private:
             expire = lastInput + 2200;
         }
         canvas = std::move(fresh);
+        document.pages.clear();
+        document.pdfAnnotations.clear();
+        document.active = 0;
+        NotebookPage page;
+        page.id = 1;
+        page.name = "Page 1";
+        page.canvas = canvas;
+        document.pages.push_back(std::move(page));
     }
 
     void listImages() {
@@ -760,7 +834,8 @@ private:
                 auto p = it->path();
                 auto ext = p.extension().string();
                 for (auto& ch : ext) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-                if (ext != ".png" && ext != ".bmp" && ext != ".jpg" && ext != ".jpeg") continue;
+                if (ext != ".png" && ext != ".bmp" && ext != ".jpg" && ext != ".jpeg" &&
+                    ext != ".pdf" && ext != ".inkc" && ext != ".indb") continue;
                 std::error_code err;
                 if (it->is_regular_file(err))
                     ui.files.push_back({dir.filename().string() + " / " + p.filename().string(), p.string()});
@@ -936,9 +1011,46 @@ private:
                     rebuildFull(RefreshKind::Fast);
                     flushNow();
                 }
-                auto img = importImage(ui.files[idx].path);
-                if (img) startDraft({{}, 1.0f, {}, img}, canvas.items.size());
-                else ui.hint = "Could not open the image. Try a smaller PNG, JPG or BMP.";
+                SupportedImportProbe probe = probeSupportedImport(ui.files[idx].path);
+                if (probe.kind == SupportedImportKind::ImagePng ||
+                    probe.kind == SupportedImportKind::ImageJpeg ||
+                    probe.kind == SupportedImportKind::ImageBmp) {
+                    auto img = importImage(ui.files[idx].path);
+                    if (img) startDraft({{}, 1.0f, {}, img}, canvas.items.size());
+                    else ui.hint = "Could not open the image. Try a smaller PNG, JPG or BMP.";
+                } else if (probe.kind == SupportedImportKind::InkCanvasNote) {
+                    Canvas imported;
+                    if (Storage::loadNotebook(ui.files[idx].path, imported)) {
+                        syncDocumentActive();
+                        std::string name = ui.files[idx].name;
+                        if (name.rfind(" / ") != std::string::npos)
+                            name = name.substr(name.rfind(" / ") + 3);
+                        if (NotebookPage* page = document.addPage(imported, name)) {
+                            canvas = page->canvas;
+                            ui.hint = "Imported " + name + " as a page.";
+                        }
+                    } else {
+                        ui.hint = "Could not read the .inkc note.";
+                    }
+                } else if (probe.kind == SupportedImportKind::InkCanvasDocument) {
+                    NotebookDocument imported;
+                    if (Storage::loadDocument(ui.files[idx].path, imported)) {
+                        document = std::move(imported);
+                        if (auto* page = document.activePage()) canvas = page->canvas;
+                        ui.hint = "Imported notebook document.";
+                    } else {
+                        ui.hint = "Could not read the .indb document.";
+                    }
+                } else if (probe.kind == SupportedImportKind::PdfForAnnotation) {
+                    if (document.addPDFAnnotation(ui.files[idx].path, 0, document.active + 1)) {
+                        ui.hint = "PDF attached for annotation; layout is not imported.";
+                        canvas.dirty_flag = true;
+                    } else {
+                        ui.hint = "Could not attach PDF annotation.";
+                    }
+                } else {
+                    ui.hint = "Unsupported import format.";
+                }
             }
             rebuildFull();
             return;
@@ -1073,6 +1185,46 @@ private:
             case art::Gear:
                 if (old != Panel::Settings) ui.panel = Panel::Settings;
                 break;
+            case Controls::DocumentOpen:
+                ui.panel = Panel::Document;
+                break;
+            case Controls::DocumentPagePrev:
+                if (document.active > 0) switchDocumentPage(document.active - 1);
+                else showBubble("At the first page", lastInput, 1800);
+                break;
+            case Controls::DocumentPageNext:
+                if (document.active + 1 < document.pages.size()) switchDocumentPage(document.active + 1);
+                else showBubble("At the last page", lastInput, 1800);
+                break;
+            case Controls::DocumentAddPage:
+                addDocumentPage();
+                showBubble("Page added", lastInput, 1800);
+                break;
+            case Controls::DocumentAddLayer:
+                canvas.addLayer();
+                showBubble("Layer added", lastInput, 1800);
+                rebuildFull();
+                break;
+            case Controls::DocumentToggleLayerVisible: {
+                const LayerInfo* layer = canvas.findLayer(canvas.activeLayerId);
+                if (layer) {
+                    bool visible = !layer->visible;
+                    canvas.setLayerVisible(layer->id, visible);
+                    showBubble(visible ? "Layer visible" : "Layer hidden", lastInput, 1800);
+                    rebuildFull();
+                }
+                break;
+            }
+            case Controls::DocumentToggleLayerLocked: {
+                const LayerInfo* layer = canvas.findLayer(canvas.activeLayerId);
+                if (layer) {
+                    bool locked = !layer->locked;
+                    canvas.setLayerLocked(layer->id, locked);
+                    showBubble(locked ? "Layer locked" : "Layer unlocked", lastInput, 1800);
+                    rebuildFull();
+                }
+                break;
+            }
             case art::Menu:
                 if (old != Panel::Menu && forceSave()) {
                     listNotes();
@@ -1204,7 +1356,10 @@ private:
                 }
                 canvas.render(surface, {0, 0, surface.width, surface.height});
                 auto base = data + "/" + current;
-                bool ok = Storage::exportPDF(base + ".pdf", canvas) &&
+                syncDocumentActive();
+                bool ok = (document.pages.size() > 1
+                              ? Storage::exportDocumentPDF(base + ".pdf", document)
+                              : Storage::exportPDF(base + ".pdf", canvas)) &&
                           Storage::exportSVG(base + ".svg", canvas) &&
                           Storage::exportPNG(base + ".png", surface);
                 ui.hint = ok ? "Saved PDF, SVG and PNG" : "Could not export the note.";
@@ -1398,6 +1553,7 @@ private:
                 eraserRingRect = {};
             } else {
                 stroke = Stroke{};
+                stroke.layer_id = canvas.activeLayerId;
                 stroke.tool = (ui.tool == art::Line) ? ToolType::Fineliner : ui.activeBrush;
                 stroke.base_width = ui.inkWidth();
                 stroke.gray = (stroke.tool == ToolType::Highlighter) ? 195 : ui.inkShade;
@@ -1428,14 +1584,19 @@ private:
             holdStart = lastInput;
         }
         if (mode == Mode::Shape) shapePending = true;
-        else ink(pos, p.pressure);
+        else ink(pos, p.pressure, p.tilt_x, p.tilt_y,
+                 p.hardware_time_us > 0 ? p.hardware_time_us : p.monotonic_time_us);
         last = pos;
     }
 
-    void ink(Vec2 pos, int pressure) {
+    void ink(Vec2 pos, int pressure, int tiltX = 0, int tiltY = 0, int64_t timestampUs = 0) {
+        if (canvas.layerLocked(canvas.activeLayerId)) return;
         auto& cam = canvas.camera;
         auto wp = cam.screenToWorld(pos.x, pos.y);
-        StrokePoint pt{wp.x, wp.y, uint16_t(std::clamp(pressure, 0, 4095)), 0};
+        StrokePoint pt{wp.x, wp.y, uint16_t(std::clamp(pressure, 0, 4095)), 0,
+                       int16_t(std::clamp(tiltX, -9000, 9000)),
+                       int16_t(std::clamp(tiltY, -9000, 9000)),
+                       std::max<int64_t>(0, timestampUs)};
         const bool first = stroke.points.empty();
         float radius = strokePointRadius(stroke, pt, cam.zoom);
         if (first) radius = std::max(radius, kMinDotRadius);
@@ -1481,7 +1642,7 @@ private:
         restorePreview();
         ShapeBuilder::build(ui.activeShape, origin, pos, canvas.camera, livePreview, stroke.points);
         RectI dirty = preview;
-        preview = rasterizeStroke(surface, stroke, canvas.camera)
+        preview = rasterizeStrokeBounded(surface, stroke, canvas.camera)
                       .expanded(2)
                       .clipped(surface.width, surface.height);
         dirty.include(preview);

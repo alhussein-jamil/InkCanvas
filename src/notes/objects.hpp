@@ -13,6 +13,7 @@ struct BoardItem {
     float scale = 1;
     std::string text;
     std::shared_ptr<const Surface8> bitmap;
+    uint32_t layer_id = 1;
 
     RectF bounds() const {
         if (!bitmap) return {};

@@ -92,6 +92,8 @@ void InkViewMain(IvHandler handler) {
         g_mt_frame[0].x = 300 + i * 25;
         g_mt_frame[0].y = 400 + i * 10;
         g_mt_frame[0].pressure = 2200;
+        g_mt_frame[0].tilt_x = 1200 + i * 10;
+        g_mt_frame[0].tilt_y = -800 + i * 20;
         g_mt_frame[0].devtype = 2;
         g_mt_frame[0].tools = 0x1;
         g_mt_frame[0].timems = 1000 + i * 16;
@@ -101,6 +103,16 @@ void InkViewMain(IvHandler handler) {
         g_mt_frame[1].y = 1100;
         g_mt_frame[1].devtype = 1;
         g_mt_frame[1].timems = 1000 + i * 16;
+
+        g_mt_frame[2].active = i == 0;
+        g_mt_frame[2].x = 1200;
+        g_mt_frame[2].y = 1400;
+        g_mt_frame[2].pressure = 1800;
+        g_mt_frame[2].tilt_x = 300;
+        g_mt_frame[2].tilt_y = -300;
+        g_mt_frame[2].devtype = 2;
+        g_mt_frame[2].tools = 0x1;
+        g_mt_frame[2].timems = 1000 + i * 16;
 
         g_batchedDown = i == 0;
         handler(kEvtMtSync, 0, 0);

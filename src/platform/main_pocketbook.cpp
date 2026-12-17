@@ -140,15 +140,29 @@ int64_t nowUs() {
 struct PenDownStats {
     unsigned count = 0;
     int64_t sumUs = 0, maxUs = 0;
-    void add(int64_t us) {
+    unsigned hardwareCount = 0;
+    int64_t hardwareSumUs = 0, hardwareMaxUs = 0;
+    void add(int64_t us, int64_t hardwareUs = 0) {
         ++count;
         sumUs += us;
         maxUs = std::max(maxUs, us);
+        if (hardwareUs > 0) {
+            ++hardwareCount;
+            hardwareSumUs += hardwareUs;
+            hardwareMaxUs = std::max(hardwareMaxUs, hardwareUs);
+        }
     }
     void report() {
         if (!count) return;
         std::fprintf(stderr, "InkCanvas: pen-down to screen update n=%u avg=%lld us max=%lld us\n", count,
                      static_cast<long long>(sumUs / count), static_cast<long long>(maxUs));
+        if (hardwareCount) {
+            std::fprintf(stderr, "InkCanvas: hardware timestamps on pen-down n=%u reported_us_sum=%lld reported_us_max=%lld\n",
+                         hardwareCount, static_cast<long long>(hardwareSumUs),
+                         static_cast<long long>(hardwareMaxUs));
+        } else {
+            std::fprintf(stderr, "InkCanvas: hardware timestamps on pen-down unavailable (InkView timestamp=0)\n");
+        }
         std::fflush(stderr);
         *this = {};
     }
@@ -334,17 +348,28 @@ int mainHandler(int type, int par1, int par2) {
             break;
         static std::vector<PointerSample> frame;
         frame.reserve(kMtSectionLen);
-        auto dispatch = [&](IvPointer* sec) {
+        auto dispatch = [&](IvPointer* sec, unsigned sectionIndex) {
             if (!sec)
                 return;
             g_seen_mtsync = true;
             frame.clear();
             for (int slot = 0; slot < kMtSectionLen; ++slot) {
                 const auto& p = sec[slot];
-                if (p.active)
+                if (p.active) {
+                    bool extraDigitizer = static_cast<InputDevKind>(p.devtype) == InputDevKind::Digitizer &&
+                                          (slot >= kMtSectionLen || sectionIndex > 0);
+                    PointerSource source = extraDigitizer ? PointerSource::InkViewExtra
+                                          : PointerSource::InkViewMt;
+                    if (sectionIndex == 0 && slot < kMtSectionLen)
+                        source = PointerSource::InkViewMt;
+                    int64_t receiveUs = nowUs();
+                    int64_t hardwareUs = p.timems > 0 ? p.timems * 1000LL : 0;
                     frame.push_back({slot, true, float(p.x), float(p.y), p.pressure, p.tilt_x, p.tilt_y,
-                                     static_cast<InputDevKind>(p.devtype), p.tools, t});
+                                     static_cast<InputDevKind>(p.devtype), p.tools, t,
+                                     hardwareUs, receiveUs, source});
+                }
             }
+            normalizePointerFrame(frame, nowUs());
             g_shell.onPointerFrame(frame, t);
         };
         unsigned idx = static_cast<unsigned>(par1);
@@ -353,18 +378,26 @@ int mainHandler(int type, int par1, int par2) {
             if (hadStylus || !g_shell.activeStylus()) return;
             // Submit pen-down before replaying the rest of a buffered input batch.
             flushToScreen();
-            g_penDown.add(nowUs() - startUs);
+            int64_t hardwareUs = 0;
+            for (const auto& p : frame) {
+                if (p.active && p.hardware_time_us > 0 &&
+                    (p.dev == InputDevKind::Digitizer || StylusClassifier::explicitStylus(p))) {
+                    hardwareUs = p.hardware_time_us;
+                    break;
+                }
+            }
+            g_penDown.add(nowUs() - startUs, hardwareUs);
         };
         if (g_iv.GetTouchContainerLength && g_iv.GetTouchSection) {
             unsigned n = std::max(1u, g_iv.GetTouchContainerLength(idx));
             for (unsigned i = 0; i < n; ++i) {
                 bool hadStylus = g_shell.activeStylus();
-                dispatch(g_iv.GetTouchSection(idx, i));
+                dispatch(g_iv.GetTouchSection(idx, i), i);
                 submitPenDown(hadStylus);
             }
         } else if (g_iv.GetTouchInfoI) {
             bool hadStylus = g_shell.activeStylus();
-            dispatch(g_iv.GetTouchInfoI(idx));
+            dispatch(g_iv.GetTouchInfoI(idx), 0);
             submitPenDown(hadStylus);
         }
         flushToScreen();
@@ -387,6 +420,9 @@ int mainHandler(int type, int par1, int par2) {
         ps.pressure = 0;
         ps.dev = InputDevKind::Unknown;
         ps.time_ms = t;
+        ps.hardware_time_us = 0;
+        ps.monotonic_time_us = nowUs();
+        ps.source = PointerSource::InkViewSinglePointer;
         g_shell.onPointerFrame({ps}, t);
         flushToScreen();
         break;
@@ -435,6 +471,13 @@ int main() {
         std::fprintf(stderr, "InkCanvas: failed to load libinkview.so (%s)\n", dlerror());
         return 1;
     }
+    const InkViewCapabilities& caps = g_iv.capabilities;
+    std::fprintf(stderr,
+                 "InkCanvas: capabilities mt=%d sections=%d pressure=%d tilt=%d timestamp_field=%d "
+                 "handwrite=%d edge_api=%d keyboard=%d\n",
+                 caps.multiTouch, caps.touchSections, caps.pressure, caps.tilt,
+                 caps.hardwareTimestampField, caps.handwriteUpdate,
+                 caps.edgeGestureApi, caps.keyboardApi);
     g_iv.InkViewMain(mainHandler);
     g_edges.restore(g_iv);
     if (noteFont)

@@ -8,6 +8,18 @@
 
 namespace inkcanvas {
 
+struct RasterizationLimits {
+    size_t maxInputPoints = 4096;
+    size_t maxSegments = 4096;
+};
+
+struct RasterizationStats {
+    size_t pointsConsidered = 0;
+    size_t segmentsEmitted = 0;
+    size_t sourcePoints = 0;
+    bool budgetApplied = false;
+};
+
 // A tap on an integer coordinate must reach a pixel center even at minimum zoom.
 inline constexpr float kMinDotRadius = 0.707107f;
 
@@ -198,6 +210,52 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
     drawSeg(m0x, m0y, rm0, p1x, p1y, r1);
     flush();
     return dirty;
+}
+
+inline RectI rasterizeStrokeBounded(Surface8& surf, const Stroke& s, const Camera& cam,
+                                    const RectI* clip = nullptr, bool fastDraft = false,
+                                    RasterizationLimits limits = {},
+                                    RasterizationStats* stats = nullptr) {
+    limits.maxInputPoints = std::clamp(limits.maxInputPoints, size_t(64), size_t(4096));
+    limits.maxSegments = std::clamp(limits.maxSegments, size_t(64), size_t(4096));
+    if (stats) *stats = {0, 0, s.points.size(), false};
+
+    const size_t sourcePoints = s.points.size();
+    if (sourcePoints <= limits.maxInputPoints &&
+        (sourcePoints == 0 || sourcePoints - 1 <= limits.maxSegments)) {
+        if (stats) {
+            stats->pointsConsidered = sourcePoints;
+            stats->segmentsEmitted = sourcePoints > 1 ? sourcePoints - 1 : 0;
+        }
+        return rasterizeStroke(surf, s, cam, clip, fastDraft);
+    }
+    if (sourcePoints == 0) return {};
+
+    const size_t targetPoints = std::min(limits.maxSegments + 1, limits.maxInputPoints);
+    const size_t step = std::max<size_t>(1,
+        (sourcePoints - 1 + targetPoints - 2) / (targetPoints - 1));
+    Stroke bounded;
+    bounded.id = s.id;
+    bounded.layer_id = s.layer_id;
+    bounded.tool = s.tool;
+    bounded.gray = s.gray;
+    bounded.base_width = s.base_width;
+    bounded.points.reserve(std::min(sourcePoints, targetPoints));
+    for (size_t i = 0; i < sourcePoints; i += step)
+        bounded.points.push_back(s.points[i]);
+    if (bounded.points.empty() || bounded.points.back().x != s.points.back().x ||
+        bounded.points.back().y != s.points.back().y)
+        bounded.points.push_back(s.points.back());
+    if (bounded.points.size() > targetPoints)
+        bounded.points.resize(targetPoints);
+    bounded.recomputeBounds();
+
+    if (stats) {
+        stats->pointsConsidered = bounded.points.size();
+        stats->segmentsEmitted = bounded.points.size() > 1 ? bounded.points.size() - 1 : 0;
+        stats->budgetApplied = true;
+    }
+    return rasterizeStroke(surf, bounded, cam, clip, fastDraft);
 }
 
 } // namespace inkcanvas

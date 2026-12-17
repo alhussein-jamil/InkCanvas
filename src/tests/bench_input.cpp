@@ -103,6 +103,40 @@ int main() {
                    resize ? "scale" : "move", us(t0,t1), us(t1,t2), us(t2,t3));
         }
     }
+    // Variable-width pencil and dense highlighter budgets. These timings catch
+    // accidental unbounded rescans and allocate no more than the rasterizer budget.
+    {
+        Surface8 surf;
+        surf.resize(1404, 1872);
+        Camera cam;
+        for (ToolType tool : {ToolType::Pencil, ToolType::Highlighter}) {
+            Stroke stroke;
+            stroke.tool = tool;
+            stroke.base_width = tool == ToolType::Highlighter ? 12.0f : 3.0f;
+            stroke.points.reserve(12000);
+            for (int i = 0; i < 12000; ++i) {
+                float x = float(i % 1400);
+                float y = 100.0f + float(i / 1400) * 3.0f +
+                           20.0f * std::sin(float(i) * 0.08f);
+                stroke.points.push_back({x, y, uint16_t(800 + (i * 97) % 3200), 8,
+                                         int16_t((i % 11) * 300 - 1500),
+                                         int16_t((i % 7) * 400 - 1200),
+                                         int64_t(i) * 1000});
+            }
+            RasterizationStats stats;
+            auto t0 = Clock::now();
+            for (int page = 0; page < 20; ++page) {
+                stroke.id = static_cast<uint32_t>(page + 1);
+                rasterizeStrokeBounded(surf, stroke, cam, nullptr, false,
+                                       {4096, 4096}, &stats);
+            }
+            auto t1 = Clock::now();
+            double us = std::chrono::duration<double, std::micro>(t1-t0).count();
+            std::printf("%-10s budget=%zu/%zu 20 pages %.0f us\n",
+                        tool == ToolType::Pencil ? "pencil" : "highlight",
+                        stats.pointsConsidered, stats.segmentsEmitted, us);
+        }
+    }
     // Time the photo outline separately from the redraw on lift.
     {
         Surface8 surf, bg;

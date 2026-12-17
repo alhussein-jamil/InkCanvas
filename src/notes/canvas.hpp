@@ -22,6 +22,7 @@ struct HistoryAction {
         RemoveStrokes,
         TransformStrokes,
         Items,
+        DocumentMetadata,
     };
     std::vector<BoardItem> items;
     RectF repaintBounds;
@@ -29,9 +30,13 @@ struct HistoryAction {
     std::vector<Stroke> strokes;
     std::vector<Stroke> fragments; // replacement pieces after a brush erasure
     size_t transformBytes = 0;
+    std::vector<LayerInfo> layers;
+    uint32_t activeLayer = 1;
 
     bool changesItems() const {
-        return kind != Kind::TransformStrokes && !repaintBounds.empty();
+        return kind != Kind::TransformStrokes &&
+               kind != Kind::DocumentMetadata &&
+               !repaintBounds.empty();
     }
 };
 
@@ -40,6 +45,8 @@ public:
     Camera camera;
     TemplateType bg_template = TemplateType::DotGrid;
     std::vector<Bookmark> bookmarks;
+    std::vector<LayerInfo> layers{{}};
+    uint32_t activeLayerId = 1;
 
     static constexpr size_t maxItems = 64, maxPixels = 12 * 1024 * 1024;
     std::vector<BoardItem> items;
@@ -58,14 +65,16 @@ public:
         act.items = items;
         if (index < items.size()) act.repaintBounds = items[index].bounds();
         if (replacement) {
-            act.repaintBounds.include(replacement->bounds());
-            if (index < items.size()) items[index] = *replacement;
-            else if (!replacement->text.empty()) items.push_back(*replacement);
+            BoardItem placed = *replacement;
+            placed.layer_id = (index < items.size()) ? items[index].layer_id : activeLayerId;
+            act.repaintBounds.include(placed.bounds());
+            if (index < items.size()) items[index] = placed;
+            else if (!placed.text.empty()) items.push_back(placed);
             else {
                 // Keep labels above images, even when the image was added later.
                 auto firstLabel = std::find_if(items.begin(), items.end(),
                     [](const BoardItem& item) { return !item.text.empty(); });
-                items.insert(firstLabel, *replacement);
+                items.insert(firstLabel, placed);
             }
         } else items.erase(items.begin() + index);
         pushUndo(std::move(act));
@@ -80,6 +89,122 @@ public:
     bool canRedo() const { return !redo_stack_.empty(); }
     bool hasSelection() const { return !selected_ids_.empty(); }
     const std::vector<uint32_t>& strokeOrder() const { return stroke_order_; }
+
+    const LayerInfo* findLayer(uint32_t id) const {
+        for (const auto& layer : layers)
+            if (layer.id == id) return &layer;
+        return nullptr;
+    }
+
+    bool layerVisible(uint32_t id) const {
+        const LayerInfo* layer = findLayer(id);
+        return !layer || layer->visible;
+    }
+
+    bool layerLocked(uint32_t id) const {
+        const LayerInfo* layer = findLayer(id);
+        return !layer || layer->locked;
+    }
+
+    uint32_t addLayer(const std::string& name = "") {
+        if (layers.size() >= 64) return 0;
+        uint32_t id = 1;
+        for (const auto& layer : layers) id = std::max(id, layer.id + 1);
+        LayerInfo layer;
+        layer.id = id;
+        layer.name = name.empty() ? "Layer " + std::to_string(layers.size() + 1) : name;
+        HistoryAction act;
+        act.kind = HistoryAction::Kind::DocumentMetadata;
+        act.layers = layers;
+        act.activeLayer = activeLayerId;
+        pushUndo(std::move(act));
+        layers.push_back(std::move(layer));
+        activeLayerId = id;
+        dirty_flag = true;
+        return id;
+    }
+
+    bool renameLayer(uint32_t id, const std::string& name) {
+        if (name.size() > 64) return false;
+        for (auto& layer : layers) {
+            if (layer.id != id) continue;
+            if (layer.name == name) return true;
+            HistoryAction act;
+            act.kind = HistoryAction::Kind::DocumentMetadata;
+            act.layers = layers;
+            act.activeLayer = activeLayerId;
+            pushUndo(std::move(act));
+            layer.name = name;
+            dirty_flag = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool setActiveLayer(uint32_t id) {
+        if (!findLayer(id) || activeLayerId == id) return activeLayerId == id;
+        HistoryAction act;
+        act.kind = HistoryAction::Kind::DocumentMetadata;
+        act.layers = layers;
+        act.activeLayer = activeLayerId;
+        pushUndo(std::move(act));
+        activeLayerId = id;
+        dirty_flag = true;
+        return true;
+    }
+
+    bool setLayerVisible(uint32_t id, bool visible) {
+        for (auto& layer : layers) {
+            if (layer.id != id) continue;
+            if (layer.visible == visible) return true;
+            HistoryAction act;
+            act.kind = HistoryAction::Kind::DocumentMetadata;
+            act.layers = layers;
+            act.activeLayer = activeLayerId;
+            pushUndo(std::move(act));
+            layer.visible = visible;
+            dirty_flag = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool setLayerLocked(uint32_t id, bool locked) {
+        for (auto& layer : layers) {
+            if (layer.id != id) continue;
+            if (layer.locked == locked) return true;
+            HistoryAction act;
+            act.kind = HistoryAction::Kind::DocumentMetadata;
+            act.layers = layers;
+            act.activeLayer = activeLayerId;
+            pushUndo(std::move(act));
+            layer.locked = locked;
+            dirty_flag = true;
+            return true;
+        }
+        return false;
+    }
+
+    bool removeLayer(uint32_t id) {
+        if (layers.size() <= 1) return false;
+        auto it = std::find_if(layers.begin(), layers.end(), [id](const LayerInfo& layer) {
+            return layer.id == id;
+        });
+        if (it == layers.end()) return false;
+        uint32_t fallback = it == layers.begin() ? layers[1].id : layers[0].id;
+        HistoryAction act;
+        act.kind = HistoryAction::Kind::DocumentMetadata;
+        act.layers = layers;
+        act.activeLayer = activeLayerId;
+        pushUndo(std::move(act));
+        for (auto& kv : strokes_) if (kv.second.layer_id == id) kv.second.layer_id = fallback;
+        for (auto& item : items) if (item.layer_id == id) item.layer_id = fallback;
+        strokeBoundsDirty_ = true;
+        layers.erase(it);
+        if (activeLayerId == id) activeLayerId = fallback;
+        dirty_flag = true;
+        return true;
+    }
 
     const Stroke* findStroke(uint32_t id) const {
         auto it = strokes_.find(id);
@@ -123,6 +248,8 @@ public:
         redo_stack_.clear();
         selected_ids_.clear();
         bookmarks.clear();
+        layers = {{}};
+        activeLayerId = 1;
         camera = Camera{};
         next_id_ = 1;
         dirty_flag = false;
@@ -168,6 +295,7 @@ public:
             auto sit = strokes_.find(id);
             if (sit == strokes_.end()) continue;
             auto& source = sit->second;
+            if (!layerVisible(source.layer_id) || layerLocked(source.layer_id)) continue;
             if (!source.bounds.intersects(area)) continue;
             bool hit = false;
             for (auto p : centers) {
@@ -230,6 +358,7 @@ public:
         for (uint32_t id : erase_ids_scratch_) {
             auto it = strokes_.find(id);
             if (it == strokes_.end() || !it->second.bounds.intersects(bb)) continue;
+            if (!layerVisible(it->second.layer_id) || layerLocked(it->second.layer_id)) continue;
             const auto& pts = it->second.points;
             if (pts.empty()) continue;
             size_t inside = 0, outside = 0;
@@ -343,7 +472,12 @@ public:
         HistoryAction act = std::move(undo_stack_.back());
         undo_stack_.pop_back();
         if (act.changesItems()) items.swap(act.items);
-        if (act.kind == HistoryAction::Kind::AddStrokes) {
+        if (act.kind == HistoryAction::Kind::DocumentMetadata) {
+            std::swap(layers, act.layers);
+            uint32_t currentActive = activeLayerId;
+            activeLayerId = act.activeLayer;
+            act.activeLayer = currentActive;
+        } else if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
             for (const auto& s : act.fragments) removeStrokeInternal(s.id);
@@ -361,7 +495,12 @@ public:
         HistoryAction act = std::move(redo_stack_.back());
         redo_stack_.pop_back();
         if (act.changesItems()) items.swap(act.items);
-        if (act.kind == HistoryAction::Kind::AddStrokes) {
+        if (act.kind == HistoryAction::Kind::DocumentMetadata) {
+            std::swap(layers, act.layers);
+            uint32_t currentActive = activeLayerId;
+            activeLayerId = act.activeLayer;
+            act.activeLayer = currentActive;
+        } else if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) restoreStrokeInternal(s);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
@@ -377,11 +516,13 @@ public:
     RectF contentBounds() const {
         if (strokeBoundsDirty_) {
             strokeBounds_ = {};
-            for (const auto& kv : strokes_) strokeBounds_.include(kv.second.bounds);
+            for (const auto& kv : strokes_)
+                if (layerVisible(kv.second.layer_id)) strokeBounds_.include(kv.second.bounds);
             strokeBoundsDirty_ = false;
         }
         RectF bb = strokeBounds_;
-        for (const auto& item : items) bb.include(item.bounds());
+        for (const auto& item : items)
+            if (layerVisible(item.layer_id)) bb.include(item.bounds());
         return bb;
     }
 
@@ -411,7 +552,7 @@ public:
         if (fastDraft) surf.fillRect(r.x0, r.y0, r.x1, r.y1, 255);
         else surf.drawTemplate(bg_template, camera, r);
         for (size_t i = 0; i < items.size(); ++i)
-            if (int(i) != skipItem) items[i].draw(surf, camera, r);
+            if (int(i) != skipItem && layerVisible(items[i].layer_id)) items[i].draw(surf, camera, r);
 
         RectF world_clip;
         Vec2 w0 = camera.screenToWorld(static_cast<float>(r.x0), static_cast<float>(r.y0));
@@ -434,15 +575,16 @@ public:
             auto it = strokes_.find(id);
             if (it == strokes_.end()) continue;
             const Stroke& st = it->second;
+            if (!layerVisible(st.layer_id)) continue;
             if (!st.bounds.intersects(world_clip)) continue;
             if (st.tool == ToolType::Highlighter) hl_scratch_.push_back(&st);
             else ink_scratch_.push_back(&st);
         }
-        for (const Stroke* st : hl_scratch_) rasterizeStroke(surf, *st, camera, clipPixels, fastDraft);
-        for (const Stroke* st : ink_scratch_) rasterizeStroke(surf, *st, camera, clipPixels, fastDraft);
+        for (const Stroke* st : hl_scratch_) rasterizeStrokeBounded(surf, *st, camera, clipPixels, fastDraft);
+        for (const Stroke* st : ink_scratch_) rasterizeStrokeBounded(surf, *st, camera, clipPixels, fastDraft);
 
         if (active_stroke && !active_stroke->points.empty()) {
-            rasterizeStroke(surf, *active_stroke, camera, clipPixels, fastDraft);
+            rasterizeStrokeBounded(surf, *active_stroke, camera, clipPixels, fastDraft);
         }
 
     }
@@ -489,7 +631,10 @@ private:
             }
             auto at = [&](float u) {
                 return StrokePoint{a.x + u*v.x, a.y + u*v.y,
-                    uint16_t(std::lround(a.pressure + u*(b.pressure - a.pressure))), 0};
+                    uint16_t(std::lround(a.pressure + u*(b.pressure - a.pressure))), 0,
+                    int16_t(std::lround(a.tilt_x + u*(b.tilt_x-a.tilt_x))),
+                    int16_t(std::lround(a.tilt_y + u*(b.tilt_y-a.tilt_y))),
+                    int64_t(std::lround(a.timestamp_us + u*(b.timestamp_us-a.timestamp_us)))};
             };
             std::sort(cuts.begin(), cuts.end());
             float start = 0;

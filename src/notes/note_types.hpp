@@ -34,11 +34,15 @@ struct StrokePoint {
     float y = 0.0f;
     uint16_t pressure = 2048; // 0..4095
     uint16_t dt_ms = 0;       // milliseconds since the previous point
+    int16_t tilt_x = 0;       // -9000..+9000 when reported
+    int16_t tilt_y = 0;
+    int64_t timestamp_us = 0; // monotonic event time when available
 };
 
 struct Stroke {
     static constexpr float minWidth = 0.2f, maxWidth = 128.0f;
     uint32_t id = 0;
+    uint32_t layer_id = 1;
     ToolType tool = ToolType::Fineliner;
     uint8_t gray = 0;         // 0 is black, 255 is white
     float base_width = 2.6f;  // world units
@@ -59,6 +63,13 @@ struct Bookmark {
     float cam_x = 0.0f;
     float cam_y = 0.0f;
     float zoom = 1.0f;
+};
+
+struct LayerInfo {
+    uint32_t id = 1;
+    std::string name = "Ink";
+    bool visible = true;
+    bool locked = false;
 };
 
 } // namespace inkcanvas
