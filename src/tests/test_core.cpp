@@ -191,11 +191,36 @@ static void testAllFiveBrushesAndSixShapes() {
     // The first ink update stays local instead of stretching to the bottom-right badge.
     auto firstInk = app.consumeRefresh();
     assert(firstInk.kind == RefreshKind::Handwrite && firstInk.rect.x1 < 300 && firstInk.rect.y1 < 300);
-    assert(app.consumeRefresh().kind == RefreshKind::Fast); // badge erase follows on an idle flush
+    assert(app.consumeRefresh().kind == RefreshKind::None);
     app.onPointerFrame({}, t + 20);
+    app.consumeRefresh(); // Badge erase follows on an idle flush.
     assert(app.ui.badgeHidden); // no badge flash between consecutive strokes
-    app.onTick(t + 20 + 1000);
-    t += 1100;
+    app.onPointerFrame({}, t + 30);
+    assert(app.ui.badgeHidden && app.consumeRefresh().kind == RefreshKind::None);
+    app.canvas.camera.zoom = Camera::kMinZoom;
+    app.rebuildFull();
+    app.consumeRefresh();
+    app.onPointerFrame({{0, true, 240, 240, 2048, 0, 0, InputDevKind::Digitizer, kToolPen, t + 50}}, t + 50);
+    auto nextInk = app.consumeRefresh();
+    assert(nextInk.kind == RefreshKind::Handwrite && nextInk.rect.width() < 16 && nextInk.rect.height() < 16);
+    assert(app.surface.pixels[240 * app.surface.width + 240] == 0);
+    app.onPointerFrame({}, t + 70);
+    app.consumeRefresh();
+    // A resting palm, inside and after the post-lift debounce, must not drag the badge into the next ink update.
+    for (int64_t palmAt : {t + 100, t + 400}) {
+        PointerSample palm{1, true, 900, 1500, 0, 0, 0, InputDevKind::Capacitive, 0, palmAt};
+        app.onPointerFrame({palm}, palmAt);
+        app.consumeRefresh();
+        app.onPointerFrame({palm, {0, true, 300, 300, 2048, 0, 0, InputDevKind::Digitizer, kToolPen, palmAt + 20}}, palmAt + 20);
+        auto palmInk = app.consumeRefresh();
+        assert(palmInk.kind == RefreshKind::Handwrite && palmInk.rect.width() < 16 && palmInk.rect.height() < 16);
+        app.onPointerFrame({}, palmAt + 40);
+        app.consumeRefresh();
+    }
+    app.canvas.camera.zoom = 1.0f;
+    app.rebuildFull();
+    app.onTick(t + 1400);
+    t += 1450;
     assert(!app.ui.badgeHidden);
 
     // Test all 5 brushes

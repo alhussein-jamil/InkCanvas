@@ -129,6 +129,29 @@ int64_t nowMs() {
     return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+int64_t nowUs() {
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+// In-memory pen-down -> EPD submit timings; logged only on hide/exit to keep I/O off the pen path.
+struct PenDownStats {
+    unsigned count = 0;
+    int64_t sumUs = 0, maxUs = 0;
+    void add(int64_t us) {
+        ++count;
+        sumUs += us;
+        maxUs = std::max(maxUs, us);
+    }
+    void report() {
+        if (!count) return;
+        std::fprintf(stderr, "InkCanvas: pen-down to screen update n=%u avg=%lld us max=%lld us\n", count,
+                     static_cast<long long>(sumUs / count), static_cast<long long>(maxUs));
+        std::fflush(stderr);
+        *this = {};
+    }
+} g_penDown;
+
 void flushToScreen() {
     if (promptQueued && g_shell.idle()) {
         promptQueued = false;
@@ -323,12 +346,24 @@ int mainHandler(int type, int par1, int par2) {
             g_shell.onPointerFrame(frame, t);
         };
         unsigned idx = static_cast<unsigned>(par1);
+        int64_t startUs = nowUs();
+        auto submitPenDown = [&](bool hadStylus) {
+            if (hadStylus || !g_shell.activeStylus()) return;
+            // Submit pen-down before replaying the rest of a buffered input batch.
+            flushToScreen();
+            g_penDown.add(nowUs() - startUs);
+        };
         if (g_iv.GetTouchContainerLength && g_iv.GetTouchSection) {
-            unsigned n = g_iv.GetTouchContainerLength(idx);
-            for (unsigned i = 0; i < std::max(1u, n); ++i)
+            unsigned n = std::max(1u, g_iv.GetTouchContainerLength(idx));
+            for (unsigned i = 0; i < n; ++i) {
+                bool hadStylus = g_shell.activeStylus();
                 dispatch(g_iv.GetTouchSection(idx, i));
+                submitPenDown(hadStylus);
+            }
         } else if (g_iv.GetTouchInfoI) {
+            bool hadStylus = g_shell.activeStylus();
             dispatch(g_iv.GetTouchInfoI(idx));
+            submitPenDown(hadStylus);
         }
         flushToScreen();
         break;
@@ -367,6 +402,7 @@ int mainHandler(int type, int par1, int par2) {
     case kEvtExit: {
         if (g_initialized) {
             visible = false;
+            g_penDown.report();
             g_edges.restore(g_iv);
             g_shell.suspend();
             releaseFramebuffer();

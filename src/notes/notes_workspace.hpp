@@ -331,13 +331,16 @@ public:
                     cancelPreview();
                 else if (mode == Mode::Pinch && !moved)
                     mode = Mode::Idle;
-                else
+                else if (mode != Mode::Idle)
                     finish();
                 penDown = true;
                 if (!seenPen && StylusClassifier::explicitStylus(*pen)) {
                     rememberPen = seenPen = true;
                     if (!fingerPrefSet) ui.fingerDraws = false;
                 }
+                // Palm/badge cleanup must not widen the first ink update; show it after lift.
+                lowPending.merge(pending.kind, pending.rect);
+                pending.clear();
             }
             contact(*pen, true);
             syncSystemEdgePolicy(now);
@@ -1352,8 +1355,10 @@ private:
         auto& cam = canvas.camera;
         auto wp = cam.screenToWorld(pos.x, pos.y);
         StrokePoint pt{wp.x, wp.y, uint16_t(std::clamp(pressure, 0, 4095)), 0};
+        const bool first = stroke.points.empty();
         float radius = strokePointRadius(stroke, pt, cam.zoom);
-        float previous = stroke.points.empty() ? radius : strokePointRadius(stroke, stroke.points.back(), cam.zoom);
+        if (first) radius = std::max(radius, kMinDotRadius);
+        float previous = first ? radius : strokePointRadius(stroke, stroke.points.back(), cam.zoom);
         stroke.points.push_back(pt);
         bool mult = (stroke.tool == ToolType::Highlighter);
         bool textured = (stroke.tool == ToolType::Pencil);
@@ -1574,7 +1579,8 @@ private:
             Storage::writeTextAtomic(data + "/ink-width", std::to_string(ui.halfPixels));
             return;
         }
-        if (done == Mode::TouchButton || done == Mode::TouchHold || done == Mode::Idle || done == Mode::Button || done == Mode::Ignore) {
+        if (done == Mode::Idle) return;
+        if (done == Mode::TouchButton || done == Mode::TouchHold || done == Mode::Button || done == Mode::Ignore) {
             setBadgeHidden(false);
             return;
         }

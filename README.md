@@ -23,7 +23,7 @@ Built in C++20 for InkView, it uses the task framebuffer and E Ink update wavefo
   <img src="docs/images/notes.png" width="32%" alt="InkCanvas notes grid and drawing toolbar">
 </p>
 
-These are application-rendered previews from the host test suite, not photographs or on-device latency measurements.
+These are application-rendered previews from the host test suite, not photographs or on-device latency measurements. Freehand ink submits the first pen contact to InkView without waiting for pen motion or for buffered samples to finish processing.
 
 ## Highlights
 

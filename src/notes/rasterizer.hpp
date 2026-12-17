@@ -8,6 +8,9 @@
 
 namespace inkcanvas {
 
+// A tap on an integer coordinate must reach a pixel center even at minimum zoom.
+inline constexpr float kMinDotRadius = 0.707107f;
+
 inline float strokePointRadius(const Stroke& s, const StrokePoint& p, float zoom) {
     float w = s.base_width;
     if (s.tool == ToolType::Fountain) {
@@ -34,7 +37,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
 
     if (s.points.size() == 1) {
         Vec2 sp = cam.worldToScreen(s.points[0].x, s.points[0].y);
-        float r = strokePointRadius(s, s.points[0], cam.zoom);
+        float r = std::max(kMinDotRadius, strokePointRadius(s, s.points[0], cam.zoom));
         surf.fillCircle(sp.x, sp.y, r, gray, mult, clip);
         dirty = RectI{
             static_cast<int>(std::floor(sp.x - r - 1)),

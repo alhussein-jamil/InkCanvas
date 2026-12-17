@@ -23,6 +23,7 @@ static int attachments = 0;
 static int keyboardCalls = 0;
 
 static IvPointer g_mt_frame[kMtSectionLen]{};
+static bool g_batchedDown = false;
 
 extern "C" {
 
@@ -53,8 +54,14 @@ void FullUpdate() { ++g_full_calls; }
 void UpdateEx(int, int, int, int, int) { ++g_handwrite_calls; }
 void ExitUpdateA2() {}
 
-unsigned int GetTouchContainerLength(unsigned int) { return 1; }
-IvPointer* GetTouchSection(unsigned int, unsigned int) { return g_mt_frame; }
+unsigned int GetTouchContainerLength(unsigned int) { return g_batchedDown ? 2 : 1; }
+IvPointer* GetTouchSection(unsigned int, unsigned int section) {
+    if (g_batchedDown && section == 1) {
+        assert(g_handwrite_calls == 1);
+        assert(g_fb_mem[400 * stride + 300] < 50);
+    }
+    return g_mt_frame;
+}
 IvPointer* GetTouchInfoI(unsigned int) { return g_mt_frame; }
 void SetHardTimer(const char*, IvTimerProc, int) {}
 void SetWeakTimer(const char*, IvTimerProc, int) {}
@@ -95,7 +102,9 @@ void InkViewMain(IvHandler handler) {
         g_mt_frame[1].devtype = 1;
         g_mt_frame[1].timems = 1000 + i * 16;
 
+        g_batchedDown = i == 0;
         handler(kEvtMtSync, 0, 0);
+        g_batchedDown = false;
     }
     std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
     handler(kEvtMtSync, 0, 0);
@@ -110,17 +119,19 @@ void InkViewMain(IvHandler handler) {
             if (g_fb_mem[y * stride + x] < 50) ++palm_ink;
     assert(ink_pixels > 50 && palm_ink == 0);
 
-    // 2. Tap corner badge (bottom-right) to open sleek V2 floating dock!
+    // 2. Tap the corner with the stylus before the post-lift finger debounce ends.
+    int fastBeforeTap = g_fast_calls;
     std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
     g_mt_frame[0].active = true;
-    g_mt_frame[0].x = kW - 56;
+    g_mt_frame[0].x = kW - 152;
     g_mt_frame[0].y = kH - 56;
-    g_mt_frame[0].devtype = 1;
+    g_mt_frame[0].devtype = 2;
+    g_mt_frame[0].tools = 0x1;
     g_mt_frame[0].timems = 2000;
     handler(kEvtMtSync, 0, 0);
     std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
     handler(kEvtMtSync, 0, 0);
-    assert(g_fast_calls >= 1);
+    assert(g_fast_calls > fastBeforeTap);
 
     // 3. Hardware keys Undo/Redo
     handler(kEvtKeyPress, 24, 0);
