@@ -6,9 +6,11 @@
 #include "spatial_index.hpp"
 
 #include <algorithm>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -24,7 +26,7 @@ struct HistoryAction {
         Items,
         DocumentMetadata,
     };
-    std::vector<BoardItem> items;
+    std::optional<std::vector<BoardItem>> items;
     RectF repaintBounds;
     Kind kind = Kind::AddStrokes;
     std::vector<Stroke> strokes;
@@ -32,12 +34,8 @@ struct HistoryAction {
     size_t transformBytes = 0;
     std::vector<LayerInfo> layers;
     uint32_t activeLayer = 1;
-
-    bool changesItems() const {
-        return kind != Kind::TransformStrokes &&
-               kind != Kind::DocumentMetadata &&
-               !repaintBounds.empty();
-    }
+    std::vector<std::pair<uint32_t, uint32_t>> strokeLayers;
+    std::vector<uint32_t> itemLayers;
 };
 
 class Canvas {
@@ -77,6 +75,7 @@ public:
                 items.insert(firstLabel, placed);
             }
         } else items.erase(items.begin() + index);
+        selected_items_.reset();
         pushUndo(std::move(act));
         dirty_flag = true;
         return true;
@@ -87,7 +86,7 @@ public:
     size_t strokeCount() const { return stroke_order_.size(); }
     bool canUndo() const { return !undo_stack_.empty(); }
     bool canRedo() const { return !redo_stack_.empty(); }
-    bool hasSelection() const { return !selected_ids_.empty(); }
+    bool hasSelection() const { return !selected_ids_.empty() || selected_items_.any(); }
     const std::vector<uint32_t>& strokeOrder() const { return stroke_order_; }
 
     const LayerInfo* findLayer(uint32_t id) const {
@@ -196,6 +195,13 @@ public:
         act.kind = HistoryAction::Kind::DocumentMetadata;
         act.layers = layers;
         act.activeLayer = activeLayerId;
+        act.itemLayers.reserve(items.size());
+        for (const auto& item : items) act.itemLayers.push_back(item.layer_id);
+        act.strokeLayers.reserve(stroke_order_.size());
+        for (uint32_t strokeId : stroke_order_) {
+            auto stroke = strokes_.find(strokeId);
+            if (stroke != strokes_.end()) act.strokeLayers.emplace_back(strokeId, stroke->second.layer_id);
+        }
         pushUndo(std::move(act));
         for (auto& kv : strokes_) if (kv.second.layer_id == id) kv.second.layer_id = fallback;
         for (auto& item : items) if (item.layer_id == id) item.layer_id = fallback;
@@ -216,7 +222,7 @@ public:
         if (record_undo) {
             HistoryAction act;
             act.kind = HistoryAction::Kind::RemoveStrokes;
-            act.items = items;
+            if (!items.empty()) act.items = items;
             for (auto& obj : items) act.repaintBounds.include(obj.bounds());
             act.strokes.reserve(stroke_order_.size());
             for (uint32_t id : stroke_order_) {
@@ -232,7 +238,7 @@ public:
         index_.clear();
         strokeBounds_ = {};
         strokeBoundsDirty_ = false;
-        selected_ids_.clear();
+        clearSelection();
         dirty_flag = true;
     }
 
@@ -246,7 +252,7 @@ public:
         strokeBoundsDirty_ = false;
         undo_stack_.clear();
         redo_stack_.clear();
-        selected_ids_.clear();
+        clearSelection();
         bookmarks.clear();
         layers = {{}};
         activeLayerId = 1;
@@ -284,10 +290,16 @@ public:
     struct Erasure {
         std::vector<Stroke> originals;
         std::unordered_set<uint32_t> pieces;
+        bool started = false;
+        bool dirty_before = false;
     };
 
     // One spatial query and at most one split per stroke per input batch.
     RectF eraseBatch(Erasure& drag, const std::vector<Vec2>& centers, float radius, bool brush) {
+        if (!drag.started) {
+            drag.started = true;
+            drag.dirty_before = dirty_flag;
+        }
         RectF area, affected;
         for (auto p : centers) area.include(p.x, p.y, radius);
         index_.query(area, erase_ids_scratch_);
@@ -322,12 +334,15 @@ public:
     }
 
     void cancelErasure(Erasure& drag) {
+        if (!drag.started) return;
         for (auto id : drag.pieces) removeStrokeInternal(id);
         for (auto& s : drag.originals) addStroke(std::move(s), false);
+        dirty_flag = drag.dirty_before;
         drag = {};
     }
 
     void finishErasure(Erasure& drag) {
+        if (!drag.started) return;
         std::vector<Stroke> pieces;
         pieces.reserve(drag.pieces.size());
         for (auto id : drag.pieces) {
@@ -347,9 +362,8 @@ public:
         pushUndo(std::move(action));
     }
 
-    // Test stroke points in world coordinates, not screen coordinates.
     size_t selectByLasso(const std::vector<Vec2>& poly_world) {
-        selected_ids_.clear();
+        clearSelection();
         if (poly_world.size() < 3) return 0;
         RectF bb;
         for (const auto& p : poly_world) bb.include(p.x, p.y);
@@ -374,10 +388,25 @@ public:
                 selected_ids_.insert(id);
             }
         }
-        return selected_ids_.size();
+        for (size_t i = 0; i < items.size(); ++i) {
+            const auto& item = items[i];
+            const auto bounds = item.bounds();
+            if (!bounds.intersects(bb) || !layerVisible(item.layer_id) || layerLocked(item.layer_id)) continue;
+            // Sample across the item so a small loop over a photo doesn't select the whole photo.
+            int inside = 0;
+            for (float x : {0.25f, 0.5f, 0.75f})
+                for (float y : {0.25f, 0.5f, 0.75f})
+                    inside += pointInPolygon({bounds.x0 + x * bounds.width(), bounds.y0 + y * bounds.height()},
+                                             poly_world);
+            if (inside >= 5) selected_items_.set(i);
+        }
+        return selected_ids_.size() + selected_items_.count();
     }
 
-    void clearSelection() { selected_ids_.clear(); }
+    void clearSelection() {
+        selected_ids_.clear();
+        selected_items_.reset();
+    }
 
     RectF selectionBounds() const {
         RectF bb;
@@ -385,13 +414,34 @@ public:
             auto it = strokes_.find(id);
             if (it != strokes_.end()) bb.include(it->second.bounds);
         }
+        for (size_t i = 0; i < items.size(); ++i)
+            if (selected_items_.test(i)) bb.include(items[i].bounds());
         return bb;
     }
 
-    void transformSelection(Vec2 anchor, Vec2 delta, float scale) {
-        if (selected_ids_.empty() || (scale == 1.0f && delta.lengthSq() == 0.0f)) return;
+    bool transformSelection(Vec2 anchor, Vec2 delta, float scale) {
+        if (!hasSelection() || (scale == 1.0f && delta.lengthSq() == 0.0f)) return true;
+        for (size_t i = 0; i < items.size(); ++i) {
+            if (!selected_items_.test(i)) continue;
+            const float next = items[i].scale * scale;
+            if (!(next > 0.0f && next <= BoardItem::kMaxScale)) return false;
+        }
         HistoryAction act;
         act.kind = HistoryAction::Kind::TransformStrokes;
+        const auto transform = [&](Vec2 pos) {
+            return scale == 1.0f ? pos + delta : anchor + (pos - anchor) * scale + delta;
+        };
+        if (selected_items_.any()) {
+            act.items = items;
+            for (size_t i = 0; i < items.size(); ++i) {
+                if (!selected_items_.test(i)) continue;
+                auto& item = items[i];
+                act.repaintBounds.include(item.bounds());
+                item.origin = transform(item.origin);
+                item.scale *= scale;
+                act.repaintBounds.include(item.bounds());
+            }
+        }
         act.strokes.reserve(selected_ids_.size());
         for (uint32_t id : selected_ids_) {
             Stroke& s = strokes_.at(id);
@@ -399,11 +449,9 @@ public:
             act.strokes.push_back(s);
             act.transformBytes += sizeof(Stroke) + s.points.size() * sizeof(StrokePoint);
             for (auto& p : s.points) {
-                if (scale == 1.0f) { p.x += delta.x; p.y += delta.y; }
-                else {
-                    p.x = anchor.x + (p.x - anchor.x) * scale + delta.x;
-                    p.y = anchor.y + (p.y - anchor.y) * scale + delta.y;
-                }
+                const auto pos = transform({p.x, p.y});
+                p.x = pos.x;
+                p.y = pos.y;
             }
             if (scale != 1.0f)
                 s.base_width = std::clamp(s.base_width * scale, Stroke::minWidth, Stroke::maxWidth);
@@ -414,28 +462,58 @@ public:
         pushUndo(std::move(act));
         strokeBoundsDirty_ = true;
         dirty_flag = true;
+        return true;
     }
 
     void deleteSelection() {
-        if (selected_ids_.empty()) return;
+        if (!hasSelection()) return;
         HistoryAction act;
         act.kind = HistoryAction::Kind::RemoveStrokes;
+        if (selected_items_.any()) {
+            act.items = items;
+            for (size_t i = items.size(); i-- > 0;) {
+                if (!selected_items_.test(i)) continue;
+                act.repaintBounds.include(items[i].bounds());
+                items.erase(items.begin() + i);
+            }
+        }
         for (uint32_t id : selected_ids_) {
             auto it = strokes_.find(id);
             if (it != strokes_.end()) act.strokes.push_back(it->second);
         }
         for (const auto& s : act.strokes) removeStrokeInternal(s.id);
-        selected_ids_.clear();
-        if (!act.strokes.empty()) {
-            pushUndo(std::move(act));
-            dirty_flag = true;
-        }
+        clearSelection();
+        pushUndo(std::move(act));
+        dirty_flag = true;
     }
 
-    void duplicateSelection(Vec2 offset) {
-        if (selected_ids_.empty()) return;
+    bool duplicateSelection(Vec2 offset) {
+        if (!hasSelection()) return false;
         HistoryAction act;
         act.kind = HistoryAction::Kind::AddStrokes;
+        if (selected_items_.any()) {
+            const size_t count = items.size() + selected_items_.count();
+            if (count > maxItems) return false;
+            size_t pixels = 0;
+            for (size_t i = 0; i < items.size(); ++i)
+                pixels += items[i].bitmap->pixels.size() * (selected_items_.test(i) ? 2 : 1);
+            if (pixels > maxPixels) return false;
+
+            std::vector<BoardItem> copies;
+            copies.reserve(count);
+            std::bitset<maxItems> newItems;
+            for (size_t i = 0; i < items.size(); ++i) {
+                copies.push_back(items[i]);
+                if (!selected_items_.test(i)) continue;
+                newItems.set(copies.size());
+                auto& copy = copies.emplace_back(items[i]);
+                copy.origin = copy.origin + offset;
+                act.repaintBounds.include(copy.bounds());
+            }
+            act.items = std::move(items);
+            items = std::move(copies);
+            selected_items_ = newItems;
+        }
         std::unordered_set<uint32_t> new_sel;
         for (uint32_t id : selected_ids_) {
             auto it = strokes_.find(id);
@@ -450,10 +528,9 @@ public:
             }
         }
         selected_ids_ = std::move(new_sel);
-        if (!act.strokes.empty()) {
-            pushUndo(std::move(act));
-            dirty_flag = true;
-        }
+        pushUndo(std::move(act));
+        dirty_flag = true;
+        return true;
     }
 
     RectF historyBounds(bool redo) const {
@@ -471,12 +548,13 @@ public:
         if (undo_stack_.empty()) return false;
         HistoryAction act = std::move(undo_stack_.back());
         undo_stack_.pop_back();
-        if (act.changesItems()) items.swap(act.items);
+        swapHistoryItems(act);
         if (act.kind == HistoryAction::Kind::DocumentMetadata) {
             std::swap(layers, act.layers);
             uint32_t currentActive = activeLayerId;
             activeLayerId = act.activeLayer;
             act.activeLayer = currentActive;
+            swapLayerAssignments(act);
         } else if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
@@ -494,12 +572,13 @@ public:
         if (redo_stack_.empty()) return false;
         HistoryAction act = std::move(redo_stack_.back());
         redo_stack_.pop_back();
-        if (act.changesItems()) items.swap(act.items);
+        swapHistoryItems(act);
         if (act.kind == HistoryAction::Kind::DocumentMetadata) {
             std::swap(layers, act.layers);
             uint32_t currentActive = activeLayerId;
             activeLayerId = act.activeLayer;
             act.activeLayer = currentActive;
+            swapLayerAssignments(act);
         } else if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) restoreStrokeInternal(s);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
@@ -552,7 +631,8 @@ public:
         if (fastDraft) surf.fillRect(r.x0, r.y0, r.x1, r.y1, 255);
         else surf.drawTemplate(bg_template, camera, r);
         for (size_t i = 0; i < items.size(); ++i)
-            if (int(i) != skipItem && layerVisible(items[i].layer_id)) items[i].draw(surf, camera, r);
+            if (int(i) != skipItem && (!skipSelection || !selected_items_.test(i)) &&
+                layerVisible(items[i].layer_id)) items[i].draw(surf, camera, r);
 
         RectF world_clip;
         Vec2 w0 = camera.screenToWorld(static_cast<float>(r.x0), static_cast<float>(r.y0));
@@ -736,6 +816,22 @@ private:
         }
     }
 
+    void swapHistoryItems(HistoryAction& act) {
+        if (!act.items) return;
+        items.swap(*act.items);
+        if (act.kind != HistoryAction::Kind::TransformStrokes) selected_items_.reset();
+    }
+
+    void swapLayerAssignments(HistoryAction& act) {
+        for (auto& [id, layerId] : act.strokeLayers) {
+            auto stroke = strokes_.find(id);
+            if (stroke != strokes_.end()) std::swap(layerId, stroke->second.layer_id);
+        }
+        const size_t count = std::min(act.itemLayers.size(), items.size());
+        for (size_t i = 0; i < count; ++i) std::swap(act.itemLayers[i], items[i].layer_id);
+        if (!act.strokeLayers.empty()) strokeBoundsDirty_ = true;
+    }
+
     void pushUndo(HistoryAction act) {
         constexpr size_t kMaxHistory = 200;
         if (undo_stack_.size() >= kMaxHistory) {
@@ -755,7 +851,7 @@ private:
             }
         }
         // Cap history so deleted photos can't pile up in memory.
-        if (undo_stack_.back().changesItems()) {
+        if (undo_stack_.back().items) {
             std::unordered_set<const Surface8*> seen;
             size_t bytes = 0;
             auto account = [&](const auto& list) {
@@ -764,7 +860,7 @@ private:
             };
             account(items);
             for (size_t n = undo_stack_.size(); n > 0; --n) {
-                account(undo_stack_[n-1].items);
+                if (auto& saved = undo_stack_[n-1].items) account(*saved);
                 if (bytes > maxPixels * 2) {
                     undo_stack_.erase(undo_stack_.begin(), undo_stack_.begin() + n);
                     break;
@@ -786,6 +882,7 @@ private:
     mutable std::vector<uint32_t> erase_ids_scratch_;
     std::vector<std::pair<float, float>> cuts_scratch_;
     std::unordered_set<uint32_t> selected_ids_;
+    std::bitset<maxItems> selected_items_;
     std::vector<HistoryAction> undo_stack_;
     std::vector<HistoryAction> redo_stack_;
 };

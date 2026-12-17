@@ -27,7 +27,7 @@
 - Pan the infinite canvas with two fingers and pinch to zoom from 15% to 600%. A mini-map appears while you move around. Jump back to 100% or fit everything on screen.
 - Pick from five brushes (pen, pressure brush, graphite pencil, chisel marker and highlighter) and six shades. Adjust the width and see the stroke change in the preview.
 - Draw lines, arrows, rectangles, circles, triangles or coordinate axes. To snap a freehand stroke to a shape, hold the stylus still for 350 ms at the end.
-- Erase with the brush or remove whole strokes. The stylus eraser end and side button work too. Lasso strokes to move, resize, duplicate or delete them. Every edit can be undone or redone.
+- Erase with the brush or remove whole strokes. The stylus eraser end and side button work too. Lasso ink, text and images to move, resize, duplicate or delete them together. Every edit can be undone or redone.
 - Add text with math shortcuts such as `^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`, or insert a PNG, JPG or BMP. Move, resize, edit or remove items later.
 - Choose blank, dotted, square-grid, ruled or isometric paper.
 - Open or rename notes from the thumbnail grid. It takes one tap to make a note and two to delete one.
@@ -75,30 +75,33 @@ Other PocketBook models are not compatibility claims. InkCanvas probes InkView f
 
 | Action | How |
 |---|---|
-| Show or hide the toolbar | Tap the small badge in the bottom-right corner, or press the menu key. Drawing hides it again. |
+| Show or hide the toolbar | Tap the tool button on the screen edge, or press the menu key. Drawing hides it again. The toolbar opens as a column on the same edge as the tool button, and its arrow points back to the button. |
+| Move the tool button | Hold it for a third of a second until it turns dark, drag it, and let go. It snaps to the nearer side edge and keeps its place. |
 | Find out what an icon does | Hold it for half a second. |
+| Go back to the canvas | Tap with a finger outside an open panel to close it; tap outside again to hide the toolbar. |
 | Brush, shade, width | **Pen** icon. |
 | Erase | **Eraser** icon (stroke or brush mode), the stylus eraser end, or the side button. **Clear** asks for a second tap. |
 | Shapes | **Shapes** icon, or hold the stylus still for 350 ms at the end of a stroke. |
-| Select | **Select** icon: tap text or an image to edit it, or draw a loop around strokes. Drag inside the selection to move it or drag a corner to resize it proportionally. The outline follows your drag; the ink updates on lift. |
+| Select | **Select** icon: tap text or an image to edit it, or draw a loop around ink, text or images. Drag inside the selection to move it or drag a corner to resize it proportionally. The outline follows your drag; the page updates on lift. |
 | Insert | Tap **+**, then Text or Image. Put images in `InkCanvas/Images/`. The app also looks in `Downloads`, `My pictures` and `Photo`. |
-| Pan and zoom | Two-finger drag or pinch, or the zoom pill (**100%** / **Fit**). Pan stops at the note's coordinate limits. Use **Fit** to find your drawings again. |
+| Pan and zoom | Two-finger drag or pinch, even with a lasso selection active, or use the zoom pill (**100%** / **Fit**). Pan stops at the note's coordinate limits. Use **Fit** to find your drawings again. |
 | Undo / redo | Two-finger tap / three-finger tap, the toolbar arrows, or the hardware page keys. |
 | Notes | **Menu** icon: open, create, rename, delete and export notes. |
 | Finger drawing | Off by default once a stylus has been used; turn it on in the toolbar. |
 
-You can still use the reader's top and bottom edge swipes while writing with the stylus. InkCanvas pauses those gestures during finger drawing, item placement and lasso drags so a gesture near the edge doesn't open a system panel. It restores them when you close the app.
+Swipe from the top edge for notifications or from the bottom edge to go home at any time. The reader recognizes these swipes before InkCanvas sees the touch, but it ignores them while the panel is in fast (A2) mode. InkCanvas therefore uses A2 only while a finger or pen is on the screen and leaves it with a normal update as soon as the contact lifts. The toolbar, panels and tool button also stay clear of the top and bottom edges, and a touch that starts in the outer edge strip is left to the reader.
 
 ## Performance
 
 InkCanvas keeps app-side pen-down timings in memory and reports a summary on hide or exit. The log separates `PartialUpdateHandwrite`/fallback submission cost from panel-visible latency; it does not claim that the panel has updated. A PB1030 result is meaningful only after the external camera procedure in [pen-down verification](docs/pen-down-verification.md) is run and the handwrite update path is recorded.
 
-- **First contact.** InkCanvas draws the first pen sample and submits it with `PartialUpdateHandwrite` before processing the rest of the batch. Toolbar and badge redraws wait until the pen lifts, keeping them out of the first ink update.
+- **First contact.** InkCanvas draws the first pen sample and submits it with `PartialUpdateHandwrite` before processing the rest of the batch. The tool button hides as soon as the pen lands, but its erase goes out as a second update right after the first ink update. A grayscale repaint follows when the pen lifts.
 - **Drawing.** Each new stylus sample refreshes only the area around it. InkCanvas uses NEON for 8-bit rasterization and smooths strokes with quadratic curves.
 - **Variable-width brushes.** Fountain, pencil and highlighter strokes use bounded rasterization (4096 input samples and 4096 emitted segments per stroke). Dense page and highlighter cases run in `make bench`.
 - **Redraws.** For constant-width ink, the renderer merges nearly straight runs and fills each row of a segment in one pass.
+- **Tool button drag.** The button is black and white, so it moves with the same `Handwrite` (DU) updates as ink, at most once every 40 ms at the latest finger position. Dropping it repaints the trail in grayscale.
 - **Lasso.** While you drag, only an outline moves over a cached copy of the page. The selection is redrawn once, on lift.
-- **Panning.** The app shifts the image already on screen and draws only the newly exposed strip. Refreshes follow the pace of the panel's fast waveform. A spatial index finds the strokes in that strip, even on large notes.
+- **Panning.** The app shifts the image already on screen and draws only the newly exposed strip. On PB1030, fast previews don't wait for the previous panel update. When you lift, a grayscale redraw shows the final position. A spatial index finds the strokes in the exposed strip, even on large notes.
 - **Saving.** Autosave starts 2 s after the last input on a lower-priority thread. The UI thread only takes a flat copy of the note in memory.
 
 `make bench` replays drawing, shapes, panning and erasing on a page with about 1,800 strokes. Use the host timings to catch regressions, not to estimate device speed.
@@ -161,7 +164,8 @@ sudo apt-get install g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf qe
 | `make qemu-test` | Builds the ARM binary and runs it under QEMU against a mock InkView (drawing, palm, gestures, autosave) |
 | `python3 src/tests/test_launcher.py` | Checks deployment and home-screen registration in a temporary directory |
 | `make bench` | Deterministic host benchmark |
-| `./scripts/build_pb1030.sh` | Everything above plus an ABI report (architecture, stack flags, highest glibc version) |
+| `make icons` | Regenerates the icon atlas and launcher icons; requires `python3-cairosvg`, `python3-pil`, and `fonts-lato` |
+| `./scripts/build_pb1030.sh` | Host tests, ARM build and QEMU test, launcher and icon checks, and an ABI report |
 | `make dist` | Reproducible release archive and checksum in `build/dist/` |
 
 Every push runs the same checks in [CI](.github/workflows/ci.yml). Push a `v*` tag to run the checks again and publish the archive via the [release workflow](.github/workflows/release.yml). InkCanvas writes its build version to `launch.log` on startup.

@@ -7,7 +7,7 @@
     <rect x="64" y="74" width="136" height="84" rx="6" fill="#ffffff" stroke="#141414" stroke-width="2"/>
     <rect x="170" y="130" width="22" height="22" rx="6" fill="#141414"/>
     <text x="132" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Show the toolbar</text>
-    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap the badge. Drawing hides it.</text>
+    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap the tool button. Drawing hides it.</text>
 
     <rect x="256" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <circle cx="340" cy="116" r="14" fill="#141414"/>

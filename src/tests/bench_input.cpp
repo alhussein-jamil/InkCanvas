@@ -6,6 +6,15 @@
 using namespace inkcanvas;
 using Clock = std::chrono::steady_clock;
 
+static uint64_t surfaceHash(const Surface8& surface) {
+    uint64_t hash = 1469598103934665603ULL;
+    for (uint8_t pixel : surface.pixels) {
+        hash ^= pixel;
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
 int main() {
     char dir[] = "/tmp/ink-bench-XXXXXX";
     if (!mkdtemp(dir)) return 1;
@@ -136,6 +145,35 @@ int main() {
                         tool == ToolType::Pencil ? "pencil" : "highlight",
                         stats.pointsConsidered, stats.segmentsEmitted, us);
         }
+    }
+    // Enlarged opaque photo redraw: source rows repeat at zoom > 1. The
+    // partial crop checks the same optimization on a dirty rectangle.
+    {
+        InkCanvasApp a;
+        a.init(1404, 1872, dir);
+        auto photo = std::make_shared<Surface8>();
+        photo->resize(1200, 900);
+        for (int y = 0; y < photo->height; ++y)
+            for (int x = 0; x < photo->width; ++x)
+                photo->pixels[static_cast<size_t>(y) * photo->width + x] =
+                    static_cast<uint8_t>((x * 17 + y * 31) & 255);
+        BoardItem item;
+        item.origin = {0, 0};
+        item.bitmap = photo;
+        a.canvas.items.push_back(item);
+        a.canvas.camera.zoom = 2.25f;
+        auto render = [&](const RectI& clip) {
+            auto t0 = Clock::now();
+            for (int i = 0; i < 20; ++i) a.canvas.render(a.surface, clip);
+            auto t1 = Clock::now();
+            return std::chrono::duration<double, std::micro>(t1 - t0).count();
+        };
+        double full = render({0, 0, a.surface.width, a.surface.height});
+        uint64_t fullHash = surfaceHash(a.surface);
+        double crop = render({120, 180, 1180, 1620});
+        std::printf("photo-render full20 %.0f crop20 %.0f us hashes %016llx/%016llx\n",
+                    full, crop, static_cast<unsigned long long>(fullHash),
+                    static_cast<unsigned long long>(surfaceHash(a.surface)));
     }
     // Time the photo outline separately from the redraw on lift.
     {

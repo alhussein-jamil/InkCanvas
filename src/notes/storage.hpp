@@ -165,7 +165,7 @@ public:
             if (!canvas.layerVisible(item.layer_id)) continue;
             if (!item.bitmap || item.text.size() > 512 ||
                 !saneCoord(item.origin.x) || !saneCoord(item.origin.y) ||
-                !std::isfinite(item.scale) || item.scale <= 0.0f || item.scale > 512.0f ||
+                !(item.scale > 0.0f && item.scale <= BoardItem::kMaxScale) ||
                 !canvas.findLayer(item.layer_id)) {
                 snap.valid = false;
                 return snap;
@@ -212,6 +212,11 @@ public:
         auto put = [&](const auto& v) { out.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
 
         bool needsV3 = canvas.layers.size() != 1 || canvas.activeLayerId != 1;
+        if (canvas.layers.size() == 1) {
+            const auto& layer = canvas.layers.front();
+            if (layer.id != 1 || layer.name != "Ink" || !layer.visible || layer.locked)
+                needsV3 = true;
+        }
         for (const auto& item : canvas.items)
             if (item.layer_id != 1) needsV3 = true;
         for (uint32_t id : ordered_ids) {
@@ -579,7 +584,7 @@ public:
                 if (!readPod(item.origin.x) || !readPod(item.origin.y) || !readPod(item.scale) ||
                     (version == 3 && !readPod(item.layer_id)) ||
                     !readPod(nbytes) || nbytes > 512 || !sane(item.origin.x) || !sane(item.origin.y) ||
-                    !std::isfinite(item.scale) || !(item.scale > 0 && item.scale <= 512)) return false;
+                    !(item.scale > 0.0f && item.scale <= BoardItem::kMaxScale)) return false;
                 if (version == 3 && !canvas.findLayer(item.layer_id)) return false;
                 if (nbytes) {
                     if (nbytes > left()) return false;

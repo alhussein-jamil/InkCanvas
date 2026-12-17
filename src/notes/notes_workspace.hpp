@@ -128,6 +128,12 @@ public:
         }
         bool bErase = false;
         if (std::ifstream(data + "/brush-eraser") >> bErase) ui.brushErase = bErase;
+        std::string side;
+        float badgeY = 0;
+        if (std::ifstream(data + "/badge-pos") >> side >> badgeY && badgeY >= 0.0f && badgeY <= 1.0f) {
+            ui.badgeLeft = (side == "left");
+            ui.badgeY = badgeY;
+        }
 
         auto names = Storage::listNotebooks(data);
         std::string last;
@@ -155,7 +161,6 @@ public:
             canvas = page->canvas;
         }
         rebuildFull(RefreshKind::Full);
-        syncSystemEdgePolicy(0, true);
     }
 
     void resize(int w, int h) override {
@@ -164,7 +169,6 @@ public:
         surface.resize(w, h);
         ui.layout.resize(w, h);
         rebuildFull(RefreshKind::Full);
-        syncSystemEdgePolicy(0, true);
     }
 
     bool idle() const override { return mode == Mode::Idle; }
@@ -178,13 +182,19 @@ public:
         if (mode == Mode::Erase && lastInput >= nextErase)
             paintErasure();
         if (navigationPending && lastInput >= nextPan)
-            presentNavigation();
+            presentNavigation(lastInput);
+        paintBadgeMove(lastInput);
         auto result = pending;
         pending.clear();
-        // Wait for pen lift before repainting the UI, even if the nib is still.
-        if (!lowPending.rect.empty() && result.rect.empty() && mode == Mode::Idle) {
-            result.merge(lowPending.kind, lowPending.rect);
-            lowPending.clear();
+        if (!deferredUi.empty() && result.rect.empty()) {
+            if (mode == Mode::Idle) {
+                result.merge(RefreshKind::Partial, deferredUi);
+                deferredUi = {};
+                deferredShown = false;
+            } else if (!deferredShown) {
+                result.merge(RefreshKind::Handwrite, deferredUi);
+                deferredShown = true;
+            }
         }
         return result;
     }
@@ -223,7 +233,8 @@ public:
         if (mode == Mode::Erase && now >= nextErase)
             paintErasure();
         if (navigationPending && now >= nextPan)
-            presentNavigation();
+            presentNavigation(now);
+        paintBadgeMove(now);
 
         // Snap a freehand stroke after a 350 ms pause.
         if (mode == Mode::Ink && !snapped && stroke.points.size() >= 8 && (now - holdStart) >= 350) {
@@ -243,7 +254,18 @@ public:
             }
         }
 
-        // A 450 ms hold shows the tooltip without pressing the button.
+        // A 300 ms hold picks up the tool button; any other 450 ms hold shows a tooltip.
+        if (mode == Mode::TouchButton && touchAction == Controls::CornerToggle && ui.hidden &&
+            (now - downTime) >= 300) {
+            badgeLeftBeforeDrag = ui.badgeLeft;
+            badgeYBeforeDrag = ui.badgeY;
+            mode = Mode::BadgeDrag;
+            badgeShown = ui.badgeRect().expanded(14);
+            ui.badgeDragging = true;
+            nextBadgeFrame = 0;
+            moveBadge(origin);
+            paintBadgeMove(now);
+        }
         if (mode == Mode::TouchButton && !tooltipShown && touchAction >= 0 &&
             touchAction != Controls::DismissHint && (now - downTime) >= 450) {
             if (const char* tip = Controls::actionTooltip(touchAction)) {
@@ -283,7 +305,6 @@ public:
         if (expire && now >= expire) {
             clearBubble();
         }
-        syncSystemEdgePolicy(now);
     }
 
     void rebuildFull(RefreshKind kind = RefreshKind::Partial) override {
@@ -296,7 +317,8 @@ public:
         awaitingEnd = false;
         navigationPending = false;
         miniMapVisible = false;
-        lowPending.clear();
+        deferredUi = {};
+        deferredShown = false;
         RectI full{0, 0, surface.width, surface.height};
         canvas.render(surface, full, (mode == Mode::Ink || mode == Mode::Shape) ? &stroke : nullptr,
                       placing() ? int(draft.index) : -1);
@@ -329,6 +351,12 @@ public:
     void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) override {
         std::vector<PointerSample> normalized = frame;
         normalizePointerFrame(normalized, now * 1000LL);
+        if (cancelUntilClear) {
+            const bool anyActive = std::any_of(normalized.begin(), normalized.end(),
+                                               [](const PointerSample& p) { return p.active; });
+            if (!anyActive) cancelUntilClear = false;
+            else return;
+        }
         int touches = 0;
         const PointerSample* pen = nullptr;
         const PointerSample* first = nullptr;
@@ -368,12 +396,13 @@ public:
                     rememberPen = seenPen = true;
                     if (!fingerPrefSet) ui.fingerDraws = false;
                 }
-                // Save palm and badge cleanup for pen lift to keep the first update small.
-                lowPending.merge(pending.kind, pending.rect);
-                pending.clear();
+                // Keep the first ink update small; queued UI repaints follow it.
+                if (pending.kind != RefreshKind::Full) {
+                    deferUi(pending.rect);
+                    pending.clear();
+                }
             }
             contact(*pen, true);
-            syncSystemEdgePolicy(now);
             return;
         }
 
@@ -385,8 +414,7 @@ public:
             if (mode == Mode::TouchButton)
                 releaseButton(now);
             else
-                finish();
-            syncSystemEdgePolicy(now);
+                finish(true);
             return;
         }
 
@@ -408,11 +436,26 @@ public:
                 execute(tapFingers == 3 ? int(art::Redo) : int(art::Undo));
                 return;
             }
-            finish();
+            if (mode == Mode::TouchHold && tapCandidate && tapFingers == 1 &&
+                (ui.panel != Controls::Panel::None || !ui.hidden)) {
+                mode = Mode::Idle;
+                execute(ui.panel != Controls::Panel::None ? -1 : int(Controls::Hide));
+                return;
+            }
+            finish(true);
             return;
         }
 
-        if (mode == Mode::Ignore || mode == Mode::Button) return;
+        if (mode == Mode::Ignore || mode == Mode::Button || mode == Mode::SystemEdge) return;
+
+        // The reader owns top and bottom edge swipes; their first contact is never a tap or ink.
+        if (mode == Mode::Idle && maxTouchCount == 0) {
+            const int edge = ui.layout.px(32);
+            if (first->y < edge || first->y >= surface.height - edge) {
+                mode = Mode::SystemEdge;
+                return;
+            }
+        }
 
         // Ignore new touches during the 220 ms cooldown after pen lift.
         if (now < rejectUntil) {
@@ -438,11 +481,25 @@ public:
         }
 
         if (touches >= 2) {
-            if (mode == Mode::Sliding || ui.panel != Controls::Panel::None) {
+            if (mode == Mode::Sliding || mode == Mode::BadgeDrag ||
+                (ui.panel != Controls::Panel::None && !selecting())) {
                 finish();
                 resetMultiTouch();
                 mode = Mode::Ignore;
                 return;
+            }
+            if (mode == Mode::LassoDraw || mode == Mode::LassoDrag) {
+                RectI dirty = preview;
+                dirty.include(lasso.swept);
+                lassoWorld.clear();
+                preview = {};
+                lasso = {};
+                mode = Mode::TouchHold;
+                if (!dirty.empty()) {
+                    canvas.render(surface, dirty);
+                    overlay();
+                    pending.merge(RefreshKind::Fast, dirty);
+                }
             }
             if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
                 cancelPreview();
@@ -481,14 +538,73 @@ public:
 
         lastInput = now;
         contact(*first, false);
-        syncSystemEdgePolicy(now);
     }
 
-    void suspend() override {
-        finish();
-        clearAnchor();
+    void onPointerCancel(bool awaitClear = false) override {
+        // Cancellation means the input stream was interrupted by the system
+        // (for example, an edge gesture or control panel).  It is not a
+        // pointer-up: committing the current mode here can create a partial
+        // stroke or apply an unfinished lasso transform.
+        if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase) {
+            cancelPreview();
+        } else if (mode == Mode::Pan || mode == Mode::Pinch) {
+            canvas.camera = gestureCamera;
+            canvas.dirty_flag = gestureDirty;
+            anchor = gestureAnchor;
+            awaitingEnd = gestureAwaitingEnd;
+            navigationPending = false;
+            nextPan = 0;
+            renderedCamera = canvas.camera;
+            renderedFast = false;
+            pending.clear();
+            deferredUi = {};
+            deferredShown = false;
+            ui.badgeHidden = navigationBadgeHiddenBefore;
+            mode = Mode::Idle;
+            clearMiniMap();
+            rebuildFull();
+        } else if (mode == Mode::LassoDraw || mode == Mode::LassoDrag ||
+                   mode == Mode::DragItem || mode == Mode::ResizeItem) {
+            const bool cancelItem = mode == Mode::DragItem || mode == Mode::ResizeItem;
+            clearMiniMap();
+            lassoWorld.clear();
+            lasso = {};
+            preview = {};
+            draft.endInteraction();
+            if (cancelItem) {
+                if (interactionDraftValid) draft.item = interactionDraft;
+                draft.dirty = false;
+                draft.lastPainted = {};
+                draft.endInteraction();
+                interactionDraftValid = false;
+            }
+            mode = Mode::Idle;
+            rebuildFull();
+        } else {
+            mode = Mode::Idle;
+            clearMiniMap();
+            if (ui.badgeDragging) {
+                ui.badgeDragging = false;
+                ui.badgeLeft = badgeLeftBeforeDrag;
+                ui.badgeY = badgeYBeforeDrag;
+                badgeMovePending = false;
+                badgeTrail = {};
+                rebuildFull();
+            }
+        }
+        navigationPending = false;
+        nextPan = 0;
+        badgeMovePending = false;
+        eraserRingRect = {};
+        eraseCenters.clear();
+        resetMultiTouch();
         penDown = waitForClear = false;
-        syncSystemEdgePolicy(lastInput, true);
+        cancelUntilClear = awaitClear;
+    }
+
+    void suspend(bool contactMayContinue = false) override {
+        onPointerCancel(contactMayContinue);
+        clearAnchor();
         forceSave();
     }
 
@@ -510,15 +626,16 @@ private:
     void exitApp() {
         if (host_ && host_->requestExit) host_->requestExit();
     }
-    enum class Mode { Idle, DragItem, ResizeItem, Sliding, Button, TouchButton, TouchHold, Ignore, Ink, Shape, Erase, Pan, Pinch, LassoDraw, LassoDrag };
+    enum class Mode { Idle, DragItem, ResizeItem, Sliding, Button, TouchButton, BadgeDrag, TouchHold, Ignore, SystemEdge, Ink, Shape, Erase, Pan, Pinch, LassoDraw, LassoDrag };
     Mode mode = Mode::Idle;
 
     std::string data, current = "notebook_1", renameTarget;
     NotebookDocument document;
     bool navigationPending = false, saved = false, penDown = false, seenPen = false;
     bool fingerPrefSet = false, waitForClear = false, rememberPen = false;
+    bool cancelUntilClear = false;
     bool moved = false, awaitingEnd = false, shapePending = false, tooltipShown = false;
-    bool snapped = false, systemEdgesBlocked_ = false;
+    bool snapped = false;
     bool anyFingerMoved = false, zoomUnlocked = false, miniMapVisible = false;
     int touchAction = -1, maxTouchCount = 0;
     Vec2 touchStartPos[10]{};
@@ -533,30 +650,37 @@ private:
         for (int i = 0; i < 10; ++i) touchSeen[i] = false;
     }
 
-    // Pause system edge swipes for finger drawing or item placement only.
-    // mainHandler consumes stylus events without a gesture IPC round trip.
-    void syncSystemEdgePolicy(int64_t /*now*/, bool force = false) {
-        bool shouldBlock = ui.fingerDraws || placing() || mode == Mode::LassoDrag;
-        if (force || shouldBlock != systemEdgesBlocked_) {
-            systemEdgesBlocked_ = shouldBlock;
-            if (host_ && host_->setSystemEdgesBlocked) host_->setSystemEdgesBlocked(shouldBlock);
-        }
-    }
-
     int64_t lastInput = 0, rejectUntil = 0, expire = 0, downTime = 0, holdStart = 0;
-    int64_t nextPan = 0, nextErase = 0, nextPreview = 0, badgeShowAt = 0;
+    int64_t nextPan = 0, nextErase = 0, nextPreview = 0, badgeShowAt = 0, nextBadgeFrame = 0;
+    bool badgeMovePending = false;
+    RectI badgeShown; // Badge area on screen during a drag, shadow included.
+    RectI badgeTrail; // Everything the drag painted, for the grayscale repaint on drop.
     static constexpr int64_t kBadgeDelayMs = 900;
 
     Stroke stroke;
     Canvas::Erasure erasure;
     Surface8 background;
     AsyncSaver saver;
-    RefreshRequest pending, lowPending;
+    RefreshRequest pending;
+    // UI repaints held back so a contact's first ink update goes out alone. They follow
+    // as a Handwrite (DU) update while the contact lasts, then as a grayscale Partial
+    // once it ends, which restores the grays DU flattened.
+    RectI deferredUi;
+    bool deferredShown = false;
     DraftController draft;
     Camera renderedCamera;
     bool renderedFast = false;
 
     Vec2 origin, last, anchor, gestureStart, startPoint, holdAnchor;
+    Camera gestureCamera;
+    bool gestureDirty = false;
+    Vec2 gestureAnchor{};
+    bool gestureAwaitingEnd = false;
+    bool navigationBadgeHiddenBefore = false;
+    bool badgeLeftBeforeDrag = false;
+    float badgeYBeforeDrag = 0.86f;
+    BoardItem interactionDraft;
+    bool interactionDraftValid = false;
     float initialSpan = 1.0f, initialZoom = 1.0f;
     RectI preview, eraserRingRect;
     std::vector<Vec2> eraseCenters;
@@ -581,6 +705,7 @@ private:
     std::string thumbPath() const { return data + "/" + current + ".thumb"; }
     std::string documentPath() const { return data + "/" + current + ".indb"; }
     bool placing() const { return ui.panel == Controls::Panel::Place && draft.active; }
+    bool selecting() const { return ui.panel == Controls::Panel::Pick || ui.panel == Controls::Panel::Lasso; }
 
     std::string unusedName() const {
         std::error_code ec;
@@ -622,7 +747,7 @@ private:
         ui.canRedo = canvas.canRedo();
         ui.showWhisper = (canvas.strokeCount() == 0 && canvas.items.empty());
         if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && !lasso.cached)
-            DraftController::drawHandles(surface, selectionBox(canvas.selectionBounds()), lassoCanvasHeight(), false);
+            DraftController::drawHandles(surface, selectionBox(canvas.selectionBounds()), surface.height, false);
         ui.draw(surface, canvas.camera.zoom, canvas.bg_template, current);
     }
 
@@ -639,13 +764,60 @@ private:
     void setBadgeHidden(bool hide, bool deferRefresh = false) {
         if (!hide) badgeShowAt = 0;
         if (!ui.hidden || ui.badgeHidden == hide) return;
-        RectI br = ui.cornerBadgeRect().expanded(14).clipped(surface.width, surface.height);
+        RectI br = ui.badgeRect().expanded(14).clipped(surface.width, surface.height);
         ui.badgeHidden = hide;
         canvas.render(surface, br);
         if (!hide) overlay();
-        if (!hide) lowPending.clear();
         // Use Handwrite (DU) for the 1-bit badge to stay out of A2.
-        (deferRefresh ? lowPending : pending).merge(RefreshKind::Handwrite, br);
+        if (deferRefresh) deferUi(br);
+        else pending.merge(RefreshKind::Handwrite, br);
+    }
+
+    void deferUi(RectI r) {
+        if (r.empty()) return;
+        deferredUi.include(r);
+        deferredShown = false;
+    }
+
+    // The dragged button is black and white, so it moves with Handwrite (DU) updates,
+    // the panel's quickest path and the one ink uses. Every sample moves the target;
+    // the screen gets at most one frame per kBadgeFrameMs. The drop repaints the whole
+    // trail in grayscale.
+    static constexpr int64_t kBadgeFrameMs = 40;
+
+    void moveBadge(Vec2 pos) {
+        ui.badgeDragPos = pos;
+        badgeMovePending = true;
+    }
+
+    void paintBadgeMove(int64_t now) {
+        if (mode != Mode::BadgeDrag || !badgeMovePending || now < nextBadgeFrame) return;
+        badgeMovePending = false;
+        nextBadgeFrame = now + kBadgeFrameMs;
+        RectI dirty = badgeShown;
+        badgeShown = ui.badgeRect().expanded(14);
+        dirty.include(badgeShown);
+        dirty = dirty.clipped(surface.width, surface.height);
+        badgeTrail.include(dirty);
+        canvas.render(surface, dirty);
+        overlay();
+        pending.merge(RefreshKind::Handwrite, dirty);
+    }
+
+    void dropBadge() {
+        badgeMovePending = false;
+        RectI dirty = badgeTrail;
+        dirty.include(badgeShown);
+        badgeTrail = {};
+        ui.dropBadge();
+        dirty.include(ui.badgeRect().expanded(14));
+        dirty = dirty.clipped(surface.width, surface.height);
+        canvas.render(surface, dirty);
+        overlay();
+        pending.merge(RefreshKind::Partial, dirty);
+        char pos[32];
+        std::snprintf(pos, sizeof(pos), "%s %.4f", ui.badgeLeft ? "left" : "right", double(ui.badgeY));
+        Storage::writeTextAtomic(data + "/badge-pos", pos);
     }
 
     void showBubble(std::string msg, int64_t now, int64_t durationMs = 2600) {
@@ -847,7 +1019,7 @@ private:
     }
 
     void startDraft(BoardItem item, size_t index) {
-        int canvasH = surface.height - ui.dockHeight();
+        int canvasH = surface.height;
         draft.begin(std::move(item), index, canvas.items.size(), surface.width, canvasH, canvas.camera);
         ui.existing = draft.existing;
         ui.textItem = !draft.item.text.empty();
@@ -857,17 +1029,14 @@ private:
     }
 
     void paintDraft(bool wireframeMode = false) {
-        int canvasH = surface.height - ui.dockHeight();
         bool useWire = wireframeMode && draft.item.text.empty();
-        RectI changed = draft.paint(surface, background, canvas.camera, canvasH, useWire, lastInput);
+        RectI changed = draft.paint(surface, background, canvas.camera, surface.height, useWire, lastInput);
         if (changed.empty()) return;
-        if (changed.y1 >= canvasH) overlay();
+        if (ui.overChrome(changed)) overlay();
         pending.merge(useWire ? RefreshKind::Handwrite
                               : (wireframeMode ? RefreshKind::Fast : RefreshKind::Partial),
                       changed);
     }
-
-    int lassoCanvasHeight() const { return surface.height - ui.dockHeight(); }
 
     RectI selectionBox(const RectF& bounds) const {
         auto a = canvas.camera.worldToScreen(bounds.x0, bounds.y0);
@@ -900,7 +1069,7 @@ private:
         if (mode != Mode::LassoDrag || !lasso.dirty || now < lasso.nextPaint) return;
         RectI changed;
         if (!lasso.cached) {
-            // Erase the source ink once. Subsequent frames only restore and draw the outline.
+            // Erase the source selection once. Then only restore and draw the outline.
             changed = selectionBox(lasso.bounds).expanded(DraftController::kWireRefreshPad)
                           .clipped(surface.width, surface.height);
             canvas.render(surface, changed, nullptr, -1, false, true);
@@ -909,10 +1078,10 @@ private:
             background = surface;
         }
         auto box = selectionBox(lasso.transformed());
-        auto dirty = box.expanded(DraftController::kWireRefreshPad).clipped(surface.width, lassoCanvasHeight());
+        auto dirty = box.expanded(DraftController::kWireRefreshPad).clipped(surface.width, surface.height);
         background.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height,
                                      surface.width, 8, lasso.painted);
-        DraftController::drawHandles(surface, box, lassoCanvasHeight(), true);
+        DraftController::drawHandles(surface, box, surface.height, true);
         changed.include(lasso.painted);
         changed.include(dirty);
         lasso.swept.include(changed);
@@ -963,7 +1132,7 @@ private:
         using Panel = Controls::Panel;
         bool hadHint = !ui.hint.empty();
         Panel old = ui.panel;
-        int oldPanelTop = ui.panelTop(old);
+        RectI oldChrome = ui.chromeRect(old);
         ui.panel = Panel::None;
         ui.hint.clear();
         expire = 0;
@@ -976,9 +1145,9 @@ private:
                 if (action == Controls::LassoDone || action == Controls::Cancel || action < 0) return;
             }
             if (action == Controls::LassoDup) {
-                canvas.duplicateSelection({36.0f / canvas.camera.zoom, 36.0f / canvas.camera.zoom});
+                bool duplicated = canvas.duplicateSelection({36.0f / canvas.camera.zoom, 36.0f / canvas.camera.zoom});
                 ui.panel = Controls::Panel::Lasso;
-                ui.hint = "Selection duplicated";
+                ui.hint = duplicated ? "Selection duplicated" : "Too many items or image pixels to duplicate.";
                 expire = lastInput + 1800;
                 rebuildFull();
                 return;
@@ -996,10 +1165,11 @@ private:
         if (ui.hidden && (action == Controls::CornerToggle || action == art::Menu)) {
             ui.hidden = false;
             ui.badgeHidden = false;
-            RectI dockRect{0, surface.height - ui.dockHeight() - 16, surface.width, surface.height};
-            canvas.render(surface, dockRect);
+            RectI dirty = oldChrome;
+            dirty.include(ui.chromeRect(ui.panel));
+            canvas.render(surface, dirty);
             overlay();
-            pending.merge(RefreshKind::Fast, hadHint ? RectI{0, 0, surface.width, surface.height} : dockRect);
+            pending.merge(RefreshKind::Fast, hadHint ? RectI{0, 0, surface.width, surface.height} : dirty);
             return;
         }
 
@@ -1064,7 +1234,7 @@ private:
                     ui.confirmDeleteId = targetId;
                     ui.panel = Panel::Menu;
                     overlay();
-                    pending.merge(RefreshKind::Fast, {0, ui.panelTop(Panel::Menu), surface.width, surface.height});
+                    pending.merge(RefreshKind::Fast, ui.chromeRect(Panel::Menu));
                     if (hadHint) refreshHintBand();
                     return;
                 }
@@ -1093,10 +1263,11 @@ private:
                     ui.panel = Panel::None;
                     ui.hint = "Keyboard unavailable.";
                 }
-                int y = std::min(ui.panelTop(old), ui.panelTop(ui.panel));
-                canvas.render(surface, {0, y, surface.width, surface.height});
+                RectI dirty = oldChrome;
+                dirty.include(ui.chromeRect(ui.panel));
+                canvas.render(surface, dirty);
                 overlay();
-                pending.merge(RefreshKind::Fast, {0, y, surface.width, surface.height});
+                pending.merge(RefreshKind::Fast, dirty);
             }
             return;
         }
@@ -1139,7 +1310,7 @@ private:
                     showBubble(bName, lastInput, 2200);
             }
             overlay();
-            pending.merge(RefreshKind::Fast, {0, ui.panelTop(Panel::Brushes), surface.width, surface.height});
+            pending.merge(RefreshKind::Fast, ui.chromeRect(Panel::Brushes));
             return;
         }
 
@@ -1150,14 +1321,14 @@ private:
                 ui.hint = std::string(sName) + ": drag or tap two points";
                 expire = lastInput + 2400;
             }
-            canvas.render(surface, {0, ui.panelTop(old), surface.width, surface.height});
+            canvas.render(surface, oldChrome);
             if (!ui.hint.empty()) {
                 RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
                 canvas.render(surface, topBand);
                 pending.merge(RefreshKind::Fast, topBand);
             }
             overlay();
-            pending.merge(RefreshKind::Fast, {0, ui.panelTop(old), surface.width, surface.height});
+            pending.merge(RefreshKind::Fast, oldChrome);
             return;
         }
 
@@ -1243,7 +1414,6 @@ private:
                 fingerPrefSet = true;
                 ui.fingerDraws = !ui.fingerDraws;
                 Storage::writeTextAtomic(data + "/finger-draws", ui.fingerDraws ? "1" : "0");
-                syncSystemEdgePolicy(lastInput, true);
                 ui.panel = Panel::Settings;
                 ui.hint = ui.fingerDraws ? "Finger drawing on" : "Finger drawing off";
                 expire = lastInput + 2400;
@@ -1262,7 +1432,7 @@ private:
                 break;
             case Controls::SelectItem:
                 ui.panel = Panel::Pick;
-                ui.hint = "Tap an item to edit it, or draw a loop around strokes.";
+                ui.hint = "Tap to edit, or loop around ink, text or images.";
                 expire = lastInput + 2600;
                 break;
             case Controls::ClearCanvas:
@@ -1276,7 +1446,7 @@ private:
                     ui.confirmClear = true;
                     ui.panel = Panel::Eraser;
                     overlay();
-                    pending.merge(RefreshKind::Fast, {0, ui.panelTop(Panel::Eraser), surface.width, surface.height});
+                    pending.merge(RefreshKind::Fast, ui.chromeRect(Panel::Eraser));
                     if (hadHint) refreshHintBand();
                     return;
                 }
@@ -1303,7 +1473,7 @@ private:
                     auto dirty = screenBounds(bounds);
                     canvas.render(surface, dirty);
                     if (!ui.hidden) {
-                        RectI dockStrip{0, surface.height - ui.dockHeight(), surface.width, surface.height};
+                        RectI dockStrip = ui.dockRect();
                         canvas.render(surface, dockStrip);
                         overlay();
                         dirty.include(dockStrip);
@@ -1314,8 +1484,7 @@ private:
                 return;
             }
             case art::Fit: {
-                int dock = ui.hidden ? 0 : ui.dockHeight();
-                canvas.fitContent(surface.width, surface.height - dock, 70);
+                canvas.fitContent(surface.width, surface.height, 70);
                 canvas.dirty_flag = true;
                 break;
             }
@@ -1381,11 +1550,11 @@ private:
         if (!hadHint && ui.hint.empty() &&
             action != Controls::New && action != art::Fit &&
             action != Controls::Smaller && action != Controls::Actual && action != Controls::Larger) {
-            int y = std::min(oldPanelTop, ui.panelTop(ui.panel));
-            y = std::min(y, surface.height - ui.dockHeight() - 16);
-            canvas.render(surface, {0, y, surface.width, surface.height});
+            RectI dirty = oldChrome;
+            dirty.include(ui.chromeRect(ui.panel));
+            canvas.render(surface, dirty);
             overlay();
-            pending.merge(RefreshKind::Fast, {0, y, surface.width, surface.height});
+            pending.merge(RefreshKind::Fast, dirty);
             return;
         }
         rebuildFull();
@@ -1394,11 +1563,11 @@ private:
     void contact(const PointerSample& p, bool pen) {
         Vec2 pos{p.x, p.y};
         if (mode == Mode::DragItem) {
-            draft.updateMove(pos, surface.width, surface.height - ui.dockHeight(), canvas.camera);
+            draft.updateMove(pos, surface.width, surface.height, canvas.camera);
             return;
         }
         if (mode == Mode::ResizeItem) {
-            draft.updateResize(pos, surface.width, surface.height - ui.dockHeight(), canvas.camera);
+            draft.updateResize(pos, surface.width, surface.height, canvas.camera);
             return;
         }
         if (mode == Mode::LassoDraw) {
@@ -1418,7 +1587,7 @@ private:
             if (float lenSq = lasso.diagonal.lengthSq(); lenSq > 0) {
                 float span = std::max(lasso.bounds.width(), lasso.bounds.height()) * canvas.camera.zoom;
                 float minScale = std::min(1.0f, DraftController::kMinScreenDim / span);
-                float maxScale = std::max(1.0f, 3.0f * std::max(surface.width, lassoCanvasHeight()) / span);
+                float maxScale = std::max(1.0f, 3.0f * std::max(surface.width, surface.height) / span);
                 auto d = lasso.diagonal;
                 lasso.scale = std::clamp(1.0f + (delta.x * d.x + delta.y * d.y) / lenSq, minScale, maxScale);
             } else {
@@ -1433,17 +1602,26 @@ private:
             if ((pos - origin).lengthSq() > 625) mode = Mode::Ignore;
             return;
         }
+        if (mode == Mode::BadgeDrag) {
+            moveBadge(pos);
+            return;
+        }
 
         if (mode == Mode::Idle) {
             downTime = lastInput;
             int action = ui.hit(pos);
             // The badge reappears shortly after a stroke; keep its target live meanwhile.
             if (action < 0 && badgeShowAt && ui.hidden && ui.badgeHidden && ui.panel == Controls::Panel::None &&
-                ui.cornerBadgeRect().expanded(12).contains(int(pos.x), int(pos.y)))
+                ui.badgeRect().expanded(12).contains(int(pos.x), int(pos.y)))
                 action = Controls::CornerToggle;
 
-            if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && pos.y < surface.height - ui.dockHeight()) {
+            const bool onDock = ui.dockRect().contains(int(pos.x), int(pos.y));
+            if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && !onDock) {
                 if (startLassoTransform(pos)) return;
+                if (!pen) {
+                    mode = Mode::TouchHold;
+                    return;
+                }
                 canvas.clearSelection();
                 ui.panel = Controls::Panel::None;
                 rebuildFull();
@@ -1451,17 +1629,8 @@ private:
                 return;
             }
 
-            // The same tool can pick an item or lasso strokes.
-            if ((placing() || ui.panel == Controls::Panel::Pick) && pos.y < surface.height - ui.dockHeight()) {
+            if ((placing() || ui.panel == Controls::Panel::Pick) && !onDock) {
                 if (!placing()) {
-                    for (size_t i = canvas.items.size(); i > 0; --i) {
-                        if (canvas.items[i - 1].screen(canvas.camera).expanded(16).contains(int(pos.x), int(pos.y))) {
-                            startDraft(canvas.items[i - 1], i - 1);
-                            rebuildFull();
-                            mode = Mode::Button;
-                            return;
-                        }
-                    }
                     origin = last = pos;
                     lassoWorld.clear();
                     lassoWorld.push_back(canvas.camera.screenToWorld(pos.x, pos.y));
@@ -1474,12 +1643,14 @@ private:
                     rebuildFull(RefreshKind::Fast);
                 }
                 if (draft.startInteraction(pos, canvas.camera, pen)) {
+                    interactionDraft = draft.item;
+                    interactionDraftValid = true;
                     if (draft.activeCorner != DraftController::Corner::None) {
                         mode = Mode::ResizeItem;
-                        draft.updateResize(pos, surface.width, surface.height - ui.dockHeight(), canvas.camera);
+                        draft.updateResize(pos, surface.width, surface.height, canvas.camera);
                     } else {
                         mode = Mode::DragItem;
-                        draft.updateMove(pos, surface.width, surface.height - ui.dockHeight(), canvas.camera);
+                        draft.updateMove(pos, surface.width, surface.height, canvas.camera);
                     }
                 } else {
                     mode = Mode::Ignore;
@@ -1487,8 +1658,7 @@ private:
                 return;
             }
 
-            bool onDock = !ui.hidden && p.y >= surface.height - ui.dockHeight();
-            bool onPanel = ui.panel != Controls::Panel::None && p.y >= ui.panelTop(ui.panel);
+            bool onPanel = ui.panelRect(ui.panel).contains(int(pos.x), int(pos.y));
             bool modalPanel = (ui.panel == Controls::Panel::ConfirmExit ||
                                ui.panel == Controls::Panel::Menu ||
                                ui.panel == Controls::Panel::Images);
@@ -1505,25 +1675,22 @@ private:
                 return;
             }
 
-            // Draw through the popup. Refresh the bottom strip after pen lift so
-            // the first dot uses a small PartialUpdateHandwrite, not DynamicUpdateA2.
-            if (ui.panel != Controls::Panel::None || !ui.hidden) {
-                int clearTop = (ui.panel != Controls::Panel::None)
-                                   ? ui.panelTop(ui.panel)
-                                   : (surface.height - ui.dockHeight() - 16);
-                clearTop = std::clamp(clearTop, 0, surface.height);
-                ui.panel = Controls::Panel::None;
-                ui.hidden = true;
-                ui.badgeHidden = true;
-                RectI strip{0, clearTop, surface.width, surface.height};
-                canvas.render(surface, strip);
-                lowPending.merge(RefreshKind::Fast, strip);
-            }
-
-            // Ignore stray palm touches. Pan with two fingers or the Move tool.
+            // A finger that doesn't draw holds until lift: a quick tap dismisses the open
+            // panel or toolbar, a second finger pans, and anything else is a resting palm.
             if (!pen && !ui.fingerDraws && ui.tool != art::Move) {
                 mode = Mode::TouchHold;
                 return;
+            }
+
+            // Draw through the popup. Clear the toolbar after pen lift so
+            // the first dot uses a small PartialUpdateHandwrite, not DynamicUpdateA2.
+            if (ui.panel != Controls::Panel::None || !ui.hidden) {
+                RectI strip = ui.chromeRect(ui.panel);
+                ui.panel = Controls::Panel::None;
+                ui.hidden = true;
+                ui.badgeHidden = true;
+                canvas.render(surface, strip);
+                deferUi(strip);
             }
 
             badgeShowAt = 0;
@@ -1608,7 +1775,7 @@ private:
         auto dirty = surface.drawCapsule(last.x, last.y, previous, pos.x, pos.y, radius, shade, mult, nullptr, textured)
                          .expanded(2)
                          .clipped(surface.width, surface.height);
-        if (!ui.hidden && dirty.y1 > surface.height - ui.dockHeight()) overlay();
+        if (ui.overChrome(dirty)) overlay();
         pending.merge(RefreshKind::Handwrite, dirty);
     }
 
@@ -1634,7 +1801,7 @@ private:
         surface.fillRect(x - 12, y - 1, x + 13, y + 2, 0);
         surface.fillRect(x - 1, y - 12, x + 2, y + 13, 0);
         dirty.include(preview);
-        if (!ui.hidden && dirty.y1 > surface.height - ui.dockHeight()) overlay();
+        if (ui.overChrome(dirty)) overlay();
         pending.merge(RefreshKind::Fast, dirty);
     }
 
@@ -1646,7 +1813,7 @@ private:
                       .expanded(2)
                       .clipped(surface.width, surface.height);
         dirty.include(preview);
-        if (!ui.hidden && dirty.y1 > surface.height - ui.dockHeight()) overlay();
+        if (ui.overChrome(dirty)) overlay();
         pending.merge(livePreview ? RefreshKind::Handwrite : RefreshKind::Partial, dirty);
     }
 
@@ -1695,21 +1862,21 @@ private:
             eraserRingRect = {};
         }
         if (dirty.empty()) return;
-        if (!ui.hidden && dirty.y1 > surface.height - ui.dockHeight()) overlay();
+        if (ui.overChrome(dirty)) overlay();
         pending.merge(RefreshKind::Handwrite, dirty);
     }
 
     // ############################################
     // ##  Pan, pinch, repaint                   ##
     // ############################################
-    void presentNavigation() {
+    void presentNavigation(int64_t now) {
         auto& cam = canvas.camera;
-        int w = surface.width, h = surface.height - (ui.hidden ? 0 : ui.dockHeight());
+        int w = surface.width, h = surface.height;
         // Pace updates to A2 (~75 ms) so the panel doesn't queue stale frames.
-        nextPan = lastInput + 75;
+        nextPan = now + 75;
         int dx = int(std::lround((renderedCamera.x - cam.x) * cam.zoom));
         int dy = int(std::lround((renderedCamera.y - cam.y) * cam.zoom));
-        if (ui.panel != Controls::Panel::None || !ui.hint.empty() || renderedCamera.zoom != cam.zoom ||
+        if ((ui.panel != Controls::Panel::None && !selecting()) || !ui.hint.empty() || renderedCamera.zoom != cam.zoom ||
             std::abs(dx) >= w / 2 || std::abs(dy) >= h / 2) {
             navigationPending = false;
             // Skip curves and the dot grid during pinch. Draw both again on lift.
@@ -1726,12 +1893,16 @@ private:
         if (!dx && !dy) return;
         const Camera target = cam;
         cam = renderedCamera;
-        // Remove the badge before shifting pixels so it stays in its corner.
+        // Remove the badge and toolbar before shifting pixels so they stay in place.
         if (ui.hidden && !ui.badgeHidden) {
             ui.badgeHidden = true;
-            RectI br = ui.cornerBadgeRect().expanded(14).clipped(w, h);
+            RectI br = ui.badgeRect().expanded(14).clipped(w, h);
             if (!br.empty()) canvas.render(surface, br, nullptr, -1, renderedFast);
         }
+        if (!ui.hidden) canvas.render(surface, ui.dockRect(), nullptr, -1, renderedFast);
+        if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection())
+            canvas.render(surface, selectionBox(canvas.selectionBounds()).expanded(DraftController::kWireRefreshPad),
+                          nullptr, -1, renderedFast);
         // Erase the mini-map before shifting its corner of the framebuffer.
         if (miniMapVisible) {
             RectI mm = ui.miniMapRect().clipped(w, h);
@@ -1757,6 +1928,7 @@ private:
         }
         renderedCamera = cam;
         cam = target;
+        if (!ui.hidden) overlay();
         ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
         miniMapVisible = true;
         pending.merge(RefreshKind::Fast, {0, 0, w, h});
@@ -1765,11 +1937,21 @@ private:
     void navigate(Vec2 center, float distance, Mode type) {
         auto& cam = canvas.camera;
         if (mode != type) {
+            const bool continuingNavigation =
+                (mode == Mode::Pan || mode == Mode::Pinch) &&
+                (type == Mode::Pan || type == Mode::Pinch);
             mode = type;
+            if (!continuingNavigation) {
+                gestureCamera = cam;
+                gestureDirty = canvas.dirty_flag;
+                gestureAnchor = anchor;
+                gestureAwaitingEnd = awaitingEnd;
+                navigationBadgeHiddenBefore = ui.badgeHidden;
+            }
             setBadgeHidden(true);
             navContentBounds = canvas.contentBounds();
             zoomUnlocked = false;
-            if (navigationPending) presentNavigation();
+            if (navigationPending) presentNavigation(lastInput);
             renderedCamera = cam;
             renderedFast = false;
             nextPan = 0;
@@ -1823,7 +2005,7 @@ private:
         setBadgeHidden(false);
     }
 
-    void finish() {
+    void finish(bool released = false) {
         Mode done = mode;
         mode = Mode::Idle;
         clearMiniMap();
@@ -1836,7 +2018,11 @@ private:
             Storage::writeTextAtomic(data + "/ink-width", std::to_string(ui.halfPixels));
             return;
         }
-        if (done == Mode::Idle) return;
+        if (done == Mode::BadgeDrag) {
+            dropBadge();
+            return;
+        }
+        if (done == Mode::Idle || done == Mode::SystemEdge) return;
         if (done == Mode::TouchButton || done == Mode::TouchHold || done == Mode::Button || done == Mode::Ignore) {
             setBadgeHidden(false);
             return;
@@ -1856,6 +2042,17 @@ private:
             shapePending = false;
         }
         if (done == Mode::LassoDraw) {
+            if (released && lassoWorld.size() == 1) {
+                for (size_t i = canvas.items.size(); i-- > 0;) {
+                    const auto& item = canvas.items[i];
+                    if (!canvas.layerVisible(item.layer_id) || canvas.layerLocked(item.layer_id)) continue;
+                    if (!item.screen(canvas.camera).expanded(16).contains(int(origin.x), int(origin.y))) continue;
+                    lassoWorld.clear();
+                    startDraft(item, i);
+                    rebuildFull();
+                    return;
+                }
+            }
             RectI oldBox = canvas.hasSelection()
                 ? selectionBox(canvas.selectionBounds()).expanded(DraftController::kWireRefreshPad) : RectI{};
             size_t count = canvas.selectByLasso(lassoWorld);
@@ -1866,16 +2063,16 @@ private:
                 expire = lastInput + 2200;
             } else {
                 ui.panel = Controls::Panel::None;
-                ui.hint = "No strokes inside the loop.";
+                ui.hint = "Nothing selected.";
                 expire = lastInput + 1600;
             }
             // Clear only the dashed loop, the hint band and the panel strip; a full-screen
             // re-render here cost ~70 ms with dense notes.
             const int w = surface.width, h = surface.height;
-            int y = std::min({ui.panelTop(Controls::Panel::Pick), ui.panelTop(ui.panel), h - ui.dockHeight() - 16});
+            RectI chrome = ui.dockRect(Controls::Panel::Pick);
+            chrome.include(ui.chromeRect(ui.panel));
             RectI parts[] = {preview.expanded(4).clipped(w, h), oldBox.clipped(w, h),
-                             RectI{0, 0, w, std::min(h, ui.hintBandHeight())},
-                             RectI{0, std::max(0, y), w, h}};
+                             RectI{0, 0, w, std::min(h, ui.hintBandHeight())}, chrome};
             preview = {};
             for (const RectI& r : parts) {
                 if (r.empty()) continue;
@@ -1895,7 +2092,7 @@ private:
             RectI dirty = selectionBox(lasso.bounds).expanded(DraftController::kWireRefreshPad);
             dirty.include(lasso.painted);
             RectI settle = lasso.swept;
-            if (valid) canvas.transformSelection(lasso.anchor, lasso.delta, lasso.scale);
+            valid = valid && canvas.transformSelection(lasso.anchor, lasso.delta, lasso.scale);
             lasso = {};
             dirty.include(selectionBox(canvas.selectionBounds()).expanded(DraftController::kWireRefreshPad));
             dirty = dirty.clipped(surface.width, surface.height);
@@ -1924,7 +2121,7 @@ private:
         }
         if (done == Mode::Shape && !ui.hidden) {
             overlay();
-            pending.merge(RefreshKind::Fast, {0, surface.height - ui.dockHeight(), surface.width, surface.height});
+            pending.merge(RefreshKind::Fast, ui.dockRect());
         }
         // Showing the badge between strokes would add an A2 refresh to every pen lift.
         if (ui.hidden && ui.badgeHidden) badgeShowAt = lastInput + kBadgeDelayMs;

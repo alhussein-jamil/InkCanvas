@@ -54,6 +54,10 @@ public:
         if (workspace_) workspace_->onPointerFrame(frame, now);
     }
 
+    void onPointerCancel(bool awaitClear = false) {
+        if (workspace_) workspace_->onPointerCancel(awaitClear);
+    }
+
     void onKey(int key, int64_t now) {
         if (workspace_) workspace_->onKey(key, now);
     }
@@ -66,8 +70,8 @@ public:
         if (workspace_) workspace_->onTextInput(prompt_id, value, accepted);
     }
 
-    void suspend() {
-        if (workspace_) workspace_->suspend();
+    void suspend(bool contactMayContinue = false) {
+        if (workspace_) workspace_->suspend(contactMayContinue);
     }
 
     bool idle() const { return !workspace_ || workspace_->idle(); }

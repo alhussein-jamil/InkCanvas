@@ -23,82 +23,8 @@ bool g_initialized = false;
 bool g_seen_mtsync = false;
 IvCanvas* framebuffer = nullptr;
 bool visible = false;
+bool contactDown = false; // Any finger or pen on the screen in the last input frame.
 
-// Restore the notification-bar and home swipes when InkCanvas no longer needs them.
-class EdgeGestureGuard {
-public:
-    static constexpr int kDisabled = 0;
-    static constexpr int kEnabledVisible = 3;
-
-    void capture(const InkViewAPI& iv) {
-        if (!iv.GetGestureFlags) return;
-        for (int area = 0; area < 2; ++area) {
-            if (savedFlags_[area] < 0) {
-                int f = iv.GetGestureFlags(area, kEnabledVisible);
-                // Restore usable defaults if the last session left swipes disabled.
-                savedFlags_[area] = (f > 0) ? f : (area == 0 ? kEnabledVisible : 1);
-            }
-        }
-    }
-
-    void requestBlocked(bool block) {
-        wanted_ = block;
-        dirty_ = true;
-    }
-
-    void apply(const InkViewAPI& iv, bool isVisible) {
-        if (!dirty_ || !isVisible) return;
-        dirty_ = false;
-        setBlocked(iv, wanted_);
-    }
-
-    void reapply(const InkViewAPI& iv) {
-        capture(iv);
-        dirty_ = false;
-        applied_ = false;
-        setBlocked(iv, wanted_);
-    }
-
-    void setBlocked(const InkViewAPI& iv, bool block) {
-        if (!iv.SetGestureState) {
-            blocked_ = block;
-            return;
-        }
-        capture(iv);
-        if (applied_ && blocked_ == block) return;
-        blocked_ = block;
-        applied_ = true;
-        for (int area = 0; area < 2; ++area) {
-            if (savedFlags_[area] < 0) continue;
-            int desired = block ? kDisabled : savedFlags_[area];
-            iv.SetGestureState(area, desired);
-        }
-    }
-
-    void restore(const InkViewAPI& iv) {
-        if (!iv.SetGestureState) return;
-        for (int area = 0; area < 2; ++area) {
-            if (savedFlags_[area] < 0) continue;
-            iv.SetGestureState(area, savedFlags_[area]);
-            savedFlags_[area] = -1;
-        }
-        blocked_ = false;
-        applied_ = false;
-        dirty_ = false;
-    }
-
-    bool isBlocked() const { return blocked_; }
-    int savedFlag(int area) const { return (area >= 0 && area < 2) ? savedFlags_[area] : -1; }
-
-private:
-    int savedFlags_[2] = {-1, -1};
-    bool blocked_ = false;
-    bool applied_ = false;
-    bool wanted_ = false;
-    bool dirty_ = false;
-};
-
-EdgeGestureGuard g_edges;
 
 char promptBuffer[512]{};
 TextPromptRequest pendingPrompt;
@@ -110,7 +36,6 @@ void flushToScreen();
 void onKeyboardDone(char* text) {
     g_shell.onTextInput(pendingPrompt.prompt_id, text ? std::string(text) : std::string{}, text != nullptr);
     flushToScreen();
-    g_edges.apply(g_iv, visible);
 }
 
 IvCanvas* acquireFramebuffer() {
@@ -168,6 +93,65 @@ struct PenDownStats {
     }
 } g_penDown;
 
+// InkView's top and bottom swipe recognizers only arm on a pointer-down while the
+// screen is not in A2 mode (global_gesture.c checks IsInA2Update()). A2 is therefore
+// used only while a contact is down; once every contact lifts, the A2 area gets one
+// grayscale partial update, which ends A2 mode and clears its ghosting.
+struct ScreenUpdates {
+    RectI a2; // Painted in A2 since the last grayscale update of that area.
+
+    void present(RefreshKind kind, RectI r) {
+        int64_t start = nowUs();
+        submit(kind, r);
+        // Updates wait for earlier ones on the panel; long waits show up as input lag.
+        int64_t waitedMs = (nowUs() - start) / 1000;
+        if (waitedMs >= 60)
+            std::fprintf(stderr, "InkCanvas: update kind %d %dx%d took %lld ms\n", int(kind), r.width(),
+                         r.height(), static_cast<long long>(waitedMs));
+    }
+
+    void submit(RefreshKind kind, RectI r) {
+        switch (kind) {
+        case RefreshKind::Handwrite:
+            g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
+            break;
+        case RefreshKind::Fast:
+            if (contactDown) {
+                g_iv.updateFast(r.x0, r.y0, r.width(), r.height());
+                a2.include(r);
+                break;
+            }
+            [[fallthrough]];
+        case RefreshKind::Partial:
+            r.include(a2);
+            a2 = {};
+            g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
+            break;
+        case RefreshKind::Full:
+            a2 = {};
+            g_iv.updateFull();
+            break;
+        default:
+            break;
+        }
+    }
+
+    void settle() {
+        if (contactDown) return;
+        if (!a2.empty()) {
+            RectI r = a2;
+            a2 = {};
+            g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
+        }
+        if (g_iv.inA2() && g_iv.ExitUpdateA2) {
+            std::fprintf(stderr, "InkCanvas: A2 mode left on with no contact; exiting it\n");
+            g_iv.ExitUpdateA2();
+        }
+    }
+} g_screen;
+
+void presentRequest(const RefreshRequest& req);
+
 void flushToScreen() {
     if (promptQueued && g_shell.idle()) {
         promptQueued = false;
@@ -176,9 +160,18 @@ void flushToScreen() {
         g_iv.OpenKeyboard(pendingPrompt.title.c_str(), promptBuffer, maxLen, 0, onKeyboardDone);
         return;
     }
-    RefreshRequest req = g_shell.consumeRefresh();
-    if (req.kind == RefreshKind::None || req.rect.empty())
-        return;
+    // A workspace can queue more than one update, e.g. pen-down ink, then the UI it
+    // held back. Each goes out as its own update, in order.
+    for (int i = 0; i < 4; ++i) {
+        RefreshRequest req = g_shell.consumeRefresh();
+        if (req.kind == RefreshKind::None || req.rect.empty())
+            break;
+        presentRequest(req);
+    }
+    g_screen.settle();
+}
+
+void presentRequest(const RefreshRequest& req) {
     const Surface8* surf = g_shell.surface();
     if (!surf || !g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
         return;
@@ -206,22 +199,7 @@ void flushToScreen() {
             g_iv.SetFont(oldFont, 0);
     }
 
-    switch (req.kind) {
-    case RefreshKind::Handwrite:
-        g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
-        break;
-    case RefreshKind::Fast:
-        g_iv.updateFast(r.x0, r.y0, r.width(), r.height());
-        break;
-    case RefreshKind::Partial:
-        g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
-        break;
-    case RefreshKind::Full:
-        g_iv.updateFull();
-        break;
-    default:
-        break;
-    }
+    g_screen.present(req.kind, r);
 }
 
 void onTimerTick() {
@@ -230,7 +208,6 @@ void onTimerTick() {
     if (visible) {
         g_shell.onTick(nowMs());
         flushToScreen();
-        g_edges.apply(g_iv, visible);
     }
     if (g_iv.SetWeakTimer) {
         g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
@@ -276,9 +253,6 @@ int mainHandler(int type, int par1, int par2) {
             if (g_iv.CloseApp)
                 g_iv.CloseApp();
         };
-        g_shell.host.setSystemEdgesBlocked = [](bool blocked) {
-            g_edges.requestBlocked(blocked);
-        };
         if (g_iv.OpenKeyboard) {
             g_shell.host.requestTextInput = [](const TextPromptRequest& req) {
                 pendingPrompt = req;
@@ -298,7 +272,6 @@ int mainHandler(int type, int par1, int par2) {
         }
 
         visible = true;
-        g_edges.capture(g_iv);
         const char* env_dir = std::getenv("INKCANVAS_DATA_DIR");
         std::string data_dir = (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas";
 
@@ -307,12 +280,11 @@ int mainHandler(int type, int par1, int par2) {
         g_shell.init(w, h, data_dir);
         g_initialized = true;
         flushToScreen();
-        g_edges.apply(g_iv, visible);
 
         for (int area = 0; area < 2; ++area)
-            std::fprintf(stderr, "InkCanvas: %s gesture flags %d -> %d (-1 if unavailable)\n",
-                         area ? "bottom" : "top", g_edges.savedFlag(area),
-                         g_edges.savedFlag(area) < 0 ? -1 : g_iv.GetGestureFlags(area, EdgeGestureGuard::kEnabledVisible));
+            std::fprintf(stderr, "InkCanvas: %s gesture flags %d (-1 if unavailable)\n",
+                         area ? "bottom" : "top",
+                         g_iv.GetGestureFlags ? g_iv.GetGestureFlags(area, 3) : -1);
         const char* hwPath = g_iv.PartialUpdateHandwrite ? "PartialUpdateHandwrite"
                            : g_iv.UpdateEx               ? "UpdateEx(kUpdHandwrite)"
                            : g_iv.DynamicUpdateA2        ? "DynamicUpdateA2"
@@ -327,12 +299,12 @@ int mainHandler(int type, int par1, int par2) {
     }
 
     case kEvtShow:
+    case kEvtForeground:
     case kEvtRepaint:
     case kEvtOrientation: {
-        if (!g_initialized || (!visible && type != kEvtShow))
+        if (!g_initialized || (!visible && type != kEvtShow && type != kEvtForeground))
             break;
         visible = true;
-        g_edges.reapply(g_iv);
         releaseFramebuffer();
         syncScreenSize();
         g_shell.rebuildFull(RefreshKind::Full);
@@ -340,8 +312,17 @@ int mainHandler(int type, int par1, int par2) {
         break;
     }
 
-    case kEvtControlPanelAboutToOpen:
-        return (g_initialized && visible && (g_edges.isBlocked() || g_shell.activeStylus())) ? 1 : 0;
+    case kEvtControlPanelAboutToOpen: {
+        // The reader is taking the screen; drop any contact it started.
+        std::fprintf(stderr, "InkCanvas: control panel opening\n");
+        const bool awaitClear = contactDown;
+        if (g_initialized && visible) {
+            g_shell.onPointerCancel(awaitClear);
+            flushToScreen();
+        }
+        contactDown = false;
+        break;
+    }
 
     case kEvtMtSync: {
         if (!g_initialized || !visible)
@@ -370,6 +351,7 @@ int mainHandler(int type, int par1, int par2) {
                 }
             }
             normalizePointerFrame(frame, nowUs());
+            contactDown = !frame.empty();
             g_shell.onPointerFrame(frame, t);
         };
         unsigned idx = static_cast<unsigned>(par1);
@@ -404,17 +386,26 @@ int mainHandler(int type, int par1, int par2) {
         break;
     }
 
+    case kEvtPointerCancel: {
+        const bool awaitClear = contactDown;
+        contactDown = false;
+        if (!g_initialized || !visible)
+            break;
+        g_shell.onPointerCancel(awaitClear);
+        flushToScreen();
+        break;
+    }
+
     // Use single-pointer events only if InkView isn't sending EVT_MTSYNC.
     case kEvtPointerDown:
     case kEvtPointerMove:
     case kEvtPointerDrag:
-    case kEvtPointerUp:
-    case kEvtPointerCancel: {
+    case kEvtPointerUp: {
         if (!g_initialized || !visible || g_seen_mtsync)
             break;
         PointerSample ps;
         ps.slot = 0;
-        ps.active = (type != kEvtPointerUp && type != kEvtPointerCancel);
+        ps.active = type != kEvtPointerUp;
         ps.x = static_cast<float>(par1);
         ps.y = static_cast<float>(par2);
         ps.pressure = 0;
@@ -423,6 +414,7 @@ int mainHandler(int type, int par1, int par2) {
         ps.hardware_time_us = 0;
         ps.monotonic_time_us = nowUs();
         ps.source = PointerSource::InkViewSinglePointer;
+        contactDown = ps.active;
         g_shell.onPointerFrame({ps}, t);
         flushToScreen();
         break;
@@ -437,12 +429,16 @@ int mainHandler(int type, int par1, int par2) {
     }
 
     case kEvtHide:
+    case kEvtBackground:
     case kEvtExit: {
-        if (g_initialized) {
+        contactDown = false;
+        if (g_initialized && visible) {
             visible = false;
             g_penDown.report();
-            g_edges.restore(g_iv);
-            g_shell.suspend();
+            // A hide/background transition terminates the platform stream.
+            // Do not wait for an empty frame that may never arrive; resume
+            // must accept the first new pen contact.
+            g_shell.suspend(false);
             releaseFramebuffer();
         }
         break;
@@ -451,13 +447,7 @@ int mainHandler(int type, int par1, int par2) {
     default:
         break;
     }
-    g_edges.apply(g_iv, visible);
-
-    // Let InkView handle edge swipes unless the stylus or a workspace mode owns them.
-    if (visible && (g_edges.isBlocked() || g_shell.activeStylus()) &&
-        (type == kEvtMtSync || type == kEvtPointerDown || type == kEvtPointerUp ||
-         type == kEvtPointerMove || type == kEvtPointerDrag || type == kEvtPointerCancel))
-        return 1;
+    // Never consume events: InkView's top and bottom swipes must always reach the reader.
     return 0;
 }
 
@@ -479,7 +469,6 @@ int main() {
                  caps.hardwareTimestampField, caps.handwriteUpdate,
                  caps.edgeGestureApi, caps.keyboardApi);
     g_iv.InkViewMain(mainHandler);
-    g_edges.restore(g_iv);
     if (noteFont)
         g_iv.CloseFont(noteFont);
     releaseFramebuffer();

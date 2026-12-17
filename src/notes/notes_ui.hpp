@@ -130,12 +130,23 @@ public:
     bool badgeHidden = false;
     std::string hint;
 
+    // The tool button sits on either side edge; badgeY is its center as a fraction of the height.
+    // The toolbar opens as a column on the same edge, clear of the reader's top and bottom swipes.
+    bool badgeLeft = false;
+    float badgeY = 0.86f;
+    bool badgeDragging = false;
+    Vec2 badgeDragPos;
+
     static constexpr int pageSize = 5;
     static constexpr int notesPageSize = 6; // 3 by 2 thumbnail grid
-    static constexpr int bar = 116;
+    static constexpr int sideW = 104, sideGap = 14, sidePad = 14, dividerGap = 18;
+    static constexpr int edgeReserve = 150; // Keep chrome out of the system swipe zones.
+    static constexpr int badgeSize = 82, badgePad = 22;
+    static constexpr int kDockCount = 11;
 
     int widthAt(float x) const {
-        float fraction = std::clamp(0.5f + (x - layout.width * 0.5f) / (2.0f * sliderRadius * layout.scale), 0.0f, 1.0f);
+        float center = float(panelLayout(Panel::Brushes).x(layout.span / 2));
+        float fraction = std::clamp(0.5f + (x - center) / (2.0f * sliderRadius * layout.scale), 0.0f, 1.0f);
         return minWidth + int(std::lround((maxWidth - minWidth) * fraction));
     }
     float inkWidth() const { return halfPixels * 0.5f; }
@@ -209,11 +220,110 @@ public:
         }
     }
 
-    int dockHeight() const { return layout.px(bar); }
+    static bool columnPanel(Panel p) { return p == Panel::Lasso || p == Panel::Pick || p == Panel::Place; }
 
-    RectI cornerBadgeRect() const {
-        int pad = 22, sz = 82;
-        return layout.rect({layout.span - pad - sz, -pad - sz, layout.span - pad, -pad});
+    int columnCount(Panel p) const {
+        if (p == Panel::Lasso) return 3;
+        if (p == Panel::Pick) return 2;
+        if (p == Panel::Place) return 2 + (existing ? 1 : 0) + (textItem ? 1 : 0);
+        return kDockCount;
+    }
+
+    int dockUnit() const {
+        int room = int(layout.height / layout.scale) - 2 * edgeReserve - 2 * sidePad - 3 * dividerGap;
+        return std::clamp(room / kDockCount, 72, 108);
+    }
+
+    int columnLength(Panel p) const {
+        return 2 * sidePad + columnCount(p) * dockUnit() + (columnPanel(p) ? 0 : 3 * dividerGap);
+    }
+
+    // Screen rect of the toolbar card for panel p, without its shadow.
+    RectI columnCard(Panel p) const {
+        int w = layout.px(sideW), h = layout.px(columnLength(p)), gap = layout.px(sideGap);
+        int x0 = badgeLeft ? gap : layout.width - gap - w;
+        int y0 = (layout.height - h) / 2;
+        return {x0, y0, x0 + w, y0 + h};
+    }
+
+    RectI dockRect(Panel p) const {
+        if (hidden) return {};
+        return columnCard(p).expanded(layout.px(sideGap)).clipped(layout.width, layout.height);
+    }
+    RectI dockRect() const { return dockRect(panel); }
+
+    struct Extent {
+        int half = 0, depth = 0;
+    };
+
+    // Virtual half-width and height of each floating panel card.
+    Extent panelExtent(Panel p) const {
+        switch (p) {
+            case Panel::Brushes:     return {460, 410};
+            case Panel::Eraser:      return {266, 148};
+            case Panel::Shapes:      return {432, 124};
+            case Panel::Insert:      return {154, 124};
+            case Panel::Scale:       return {350, 124};
+            case Panel::Settings:    return {500, 396};
+            case Panel::Menu:        return {486, notesDepth()};
+            case Panel::Images:      return {500, imagesDepth()};
+            case Panel::ConfirmExit: return {320, 204};
+            case Panel::Document:    return {520, 124};
+            default:                 return {};
+        }
+    }
+
+    // Panels sit beside the toolbar, centered in the free area and on the screen's middle.
+    UiLayout panelLayout(Panel p) const {
+        RectI col = columnCard(Panel::None);
+        int gap = layout.px(24);
+        int x0 = badgeLeft ? col.x1 + gap : 0;
+        int x1 = badgeLeft ? layout.width : col.x0 - gap;
+        int bottom = (layout.height + layout.px(panelExtent(p).depth)) / 2;
+        return layout.anchored(layout.span / 2, 0, (x0 + x1) / 2, bottom);
+    }
+
+    RectI panelRect(Panel p) const {
+        Extent e = panelExtent(p);
+        if (hidden || e.depth == 0) return {};
+        int c = layout.span / 2;
+        return panelLayout(p).rect({c - e.half, -e.depth, c + e.half, 0})
+            .expanded(layout.px(12)).clipped(layout.width, layout.height);
+    }
+
+    // Everything the UI covers for panel p: the toolbar and panel, or the tool button.
+    RectI chromeRect(Panel p) const {
+        if (hidden) return badgeHidden ? RectI{} : badgeRect().expanded(14).clipped(layout.width, layout.height);
+        RectI r = dockRect(p);
+        r.include(panelRect(p));
+        return r;
+    }
+
+    bool overChrome(const RectI& r) const {
+        RectI c = chromeRect(panel);
+        return !r.empty() && !c.empty() && r.x0 < c.x1 && c.x0 < r.x1 && r.y0 < c.y1 && c.y0 < r.y1;
+    }
+
+    int badgeMinY() const { return layout.px(edgeReserve + badgeSize / 2); }
+    int badgeMaxY() const { return layout.height - badgeMinY(); }
+
+    RectI badgeRect() const {
+        int sz = layout.px(badgeSize), pad = layout.px(badgePad);
+        int cx = badgeDragging ? int(badgeDragPos.x)
+                               : (badgeLeft ? pad + sz / 2 : layout.width - pad - sz + sz / 2);
+        int cy = badgeDragging ? int(badgeDragPos.y) : int(std::lround(badgeY * layout.height));
+        cx = std::clamp(cx, pad + sz / 2, std::max(pad + sz / 2, layout.width - pad - sz + sz / 2));
+        cy = std::clamp(cy, badgeMinY(), std::max(badgeMinY(), badgeMaxY()));
+        return {cx - sz / 2, cy - sz / 2, cx - sz / 2 + sz, cy - sz / 2 + sz};
+    }
+
+    // Snap a dragged badge to the nearer side edge.
+    void dropBadge() {
+        if (!badgeDragging) return;
+        RectI r = badgeRect();
+        badgeDragging = false;
+        badgeLeft = (r.x0 + r.x1) < layout.width;
+        badgeY = float(r.y0 + r.y1) * 0.5f / float(std::max(1, layout.height));
     }
 
     static int listDepth(size_t count, int header, int row) {
@@ -226,34 +336,21 @@ public:
     }
     int imagesDepth() const { return listDepth(files.size(), 176, 104); }
 
-    int panelTop(Panel p) const {
-        int depth = 0;
-        switch (p) {
-            case Panel::Brushes:     depth = 426; break;
-            case Panel::Eraser:      depth = 164; break;
-            case Panel::Shapes:      depth = 142; break;
-            case Panel::Insert:      depth = 142; break;
-            case Panel::Scale:       depth = 142; break;
-            case Panel::Settings:    depth = 412; break;
-            case Panel::Menu:        depth = notesDepth() + 16; break;
-            case Panel::Images:      depth = imagesDepth() + 16; break;
-            case Panel::ConfirmExit: depth = 224; break;
-            case Panel::Document:    depth = 142; break;
-            default: break;
-        }
-        return layout.y(-bar - depth);
-    }
-
     RectI widthArea() const {
         int c = layout.span / 2;
-        int cardBottom = -bar - 16;
-        return layout.rect({c - 420, cardBottom - 208, c + 420, cardBottom - 12});
+        return panelLayout(Panel::Brushes).rect({c - 420, -208, c + 420, -12});
     }
 
     void draw(Surface8& s, float zoom, TemplateType paper, const std::string& name) {
         beginFrame(s.width, s.height, !hidden || !badgeHidden || !hint.empty() || showWhisper, 54);
-        drawControls(s, zoom, paper, name);
-        endFrame();
+        if (showWhisper && hint.empty()) drawWhisper(s);
+        if (hidden) {
+            if (!badgeHidden) drawBadge(s);
+        } else {
+            drawColumn(s, zoom);
+            drawPanel(s, paper, name);
+        }
+        if (!hint.empty()) drawHint(s);
     }
 
     RectI miniMapRect() const {
@@ -300,9 +397,10 @@ public:
                      std::max(1, layout.px(2)), 0);
     }
 
-    void drawWidthPreview(Surface8& s) const {
+    void drawWidthPreview(Surface8& s) {
+        auto scope = withLayout(panelLayout(Panel::Brushes));
         int c = layout.span / 2;
-        int cardBottom = -bar - 16;
+        const int cardBottom = 0;
         auto area = widthArea();
         s.fillRect(area.x0, area.y0, area.x1, area.y1, 255);
 
@@ -339,47 +437,55 @@ public:
     }
 
 private:
-    void drawControls(Surface8& s, float zoom, TemplateType paper, const std::string& name) {
-        int w = layout.span;
-        const int dock = -bar;
-        const int cardBottom = dock - 16;
-
-        if (hidden) {
-            if (showWhisper && hint.empty()) {
-                std::string msg = "Pan or pinch with two fingers; tap with two to undo. Tap the corner for tools.";
-                int cx = w / 2 - measure(msg) / 2;
-                for (auto ch : msg) {
-                    int i = glyph(ch);
-                    letters.draw(s, layout.x(cx), layout.y(-64), i, false, true);
-                    cx += art::advance[i];
-                }
-            }
-            if (!badgeHidden) {
-                int pad = 22, sz = 82;
-                RectI br{w - pad - sz, -pad - sz, w - pad, -pad};
-                floatingCard(s, br);
-                int bcx = (br.x0 + br.x1) / 2, bcy = (br.y0 + br.y1) / 2;
-                if (tool == art::Erase) stamp(s, bcx, bcy, art::Erase, false);
-                else if (tool == art::Line) drawShapeGlyph(s, bcx, bcy, activeShape, false);
-                else if (tool == art::Move) stamp(s, bcx, bcy, art::Move, false);
-                else drawBrushGlyph(s, bcx, bcy, activeBrush, false);
-                buttons.push_back({br.expanded(12), CornerToggle});
-            }
-            if (!hint.empty()) drawHint(s);
-            return;
+    void drawWhisper(Surface8& s) {
+        std::string msg = "Pan or pinch with two fingers; tap with two to undo. Tap the tool button for tools.";
+        int cx = layout.span / 2 - measure(msg) / 2;
+        for (auto ch : msg) {
+            int i = glyph(ch);
+            letters.draw(s, layout.x(cx), layout.y(-64), i, false, true);
+            cx += art::advance[i];
         }
+    }
+
+    // The collapsed toolbar: one button drawn in its own badgeSize square.
+    void drawBadge(Surface8& s) {
+        RectI br = badgeRect();
+        auto scope = withLayout(layout.anchored(0, 0, br.x0, br.y0));
+        RectI vb{0, 0, badgeSize, badgeSize};
+        // A dark button shows the hold took and the button now follows the finger.
+        if (badgeDragging) box(s, vb, true, 18);
+        else floatingCard(s, vb);
+        int bc = badgeSize / 2;
+        if (tool == art::Erase) stamp(s, bc, bc, art::Erase, badgeDragging);
+        else if (tool == art::Line) drawShapeGlyph(s, bc, bc, activeShape, badgeDragging);
+        else if (tool == art::Move) stamp(s, bc, bc, art::Move, badgeDragging);
+        else drawBrushGlyph(s, bc, bc, activeBrush, badgeDragging);
+        addHit(vb.expanded(12), CornerToggle);
+    }
+
+    void drawColumn(Surface8& s, float zoom) {
+        // Each toolbar layout is a column of slots on the chosen side.
+        const int unit = dockUnit();
+        const int mid = sideW / 2;
+        RectI card = columnCard(panel);
+        auto scope = withLayout(layout.anchored(0, 0, card.x0, card.y0));
+        floatingCard(s, {0, 0, sideW, columnLength(panel)});
+        int slotY = sidePad;
+        auto slot = [&](int action, bool dark, auto drawFn) {
+            int cy = slotY + unit / 2;
+            int half = std::min(38, unit / 2 - 4);
+            if (dark) box(s, {mid - 42, cy - half, mid + 42, cy + half}, true, 16);
+            drawFn(mid, cy, dark);
+            if (action >= 0) addHit({-sideGap, slotY, sideW + sideGap, slotY + unit}, action);
+            slotY += unit;
+        };
+        auto iconSlot = [&](int icon, int action, bool dark = false) {
+            slot(action, dark, [&](int cx, int cy, bool inv) { stamp(s, cx, cy, icon, inv); });
+        };
 
         // Keep lasso actions close while the selection is active.
         if (panel == Panel::Lasso) {
-            int c = w / 2;
-            floatingCard(s, {c - 228, dock + 10, c + 228, -10});
-            auto lBtn = [&](int cx, int action, bool dark, auto drawFn) {
-                RectI vis{cx - 46, dock + 18, cx + 46, dock + 98};
-                if (dark) box(s, vis, true, 16);
-                drawFn(cx, dock + 58, dark);
-                buttons.push_back({{cx - 56, dock + 6, cx + 56, -6}, action});
-            };
-            lBtn(c - 144, LassoDup, false, [&](int cx, int cy, bool inv) {
+            slot(LassoDup, false, [&](int cx, int cy, bool inv) {
                 uint8_t fg = inv ? 255 : 0;
                 seg(s, cx - 18, cy - 16, cx + 8,  cy - 16, 2.2f, fg);
                 seg(s, cx - 18, cy - 16, cx - 18, cy + 10, 2.2f, fg);
@@ -390,40 +496,26 @@ private:
                 seg(s, cx + 18, cy + 18, cx - 6,  cy + 18, 2.4f, fg);
                 seg(s, cx - 6,  cy + 18, cx - 6,  cy - 4,  2.4f, fg);
             });
-            lBtn(c, LassoDelete, false, [&](int cx, int cy, bool inv) { stamp(s, cx, cy, art::Trash, inv); });
-            lBtn(c + 144, LassoDone, true, [&](int cx, int cy, bool inv) { stamp(s, cx, cy, art::Check, inv); });
-            if (!hint.empty()) drawHint(s);
+            iconSlot(art::Trash, LassoDelete);
+            iconSlot(art::Check, LassoDone, true);
             return;
         }
 
-        if (panel == Panel::Place || panel == Panel::Pick) {
-            int c = w / 2;
-            auto iconBtn = [&](int cx, int icon, int action, bool dark = false) {
-                RectI vis{cx - 46, dock + 18, cx + 46, dock + 98};
-                if (dark) box(s, vis, true, 16);
-                stamp(s, cx, dock + 58, icon, dark);
-                buttons.push_back({{cx - 56, dock + 6, cx + 56, -6}, action});
-            };
-            if (panel == Panel::Pick) {
-                floatingCard(s, {c - 180, dock + 10, c + 180, -10});
-                iconBtn(c - 90, art::Close, Cancel);
-                stamp(s, c + 60, dock + 58, art::Select);
-                if (!hint.empty()) drawHint(s);
-                return;
-            }
-            int count = 2 + (existing ? 1 : 0) + (textItem ? 1 : 0);
-            int half = count * 68 + 32;
-            floatingCard(s, {c - half, dock + 10, c + half, -10});
-            int cur = c - (count - 1) * 68;
-            iconBtn(cur, art::Close, Cancel); cur += 136;
-            if (existing) { iconBtn(cur, art::Trash, Remove); cur += 136; }
-            if (textItem) { iconBtn(cur, art::Text, EditText); cur += 136; }
-            iconBtn(cur, art::Check, Accept, true);
-            if (!hint.empty()) drawHint(s);
+        if (panel == Panel::Pick) {
+            iconSlot(art::Close, Cancel);
+            iconSlot(art::Select, -1);
             return;
         }
 
-        constexpr int dockIcons[] = {
+        if (panel == Panel::Place) {
+            iconSlot(art::Close, Cancel);
+            if (existing) iconSlot(art::Trash, Remove);
+            if (textItem) iconSlot(art::Text, EditText);
+            iconSlot(art::Check, Accept, true);
+            return;
+        }
+
+        constexpr int dockIcons[kDockCount] = {
             art::Pen,
             art::Erase,
             art::Circle, // Shape picker
@@ -434,22 +526,14 @@ private:
             art::Zoom,
             art::Gear,
             art::Menu, // Notes
-            art::Down  // Collapse to the corner badge
+            art::Down  // Collapse; drawn as an arrow toward the tool button
         };
-        constexpr int kCount = int(std::size(dockIcons));
-        int unit = std::min(116, (w - 110) / kCount);
-        int divCount = 3;
-        int totalW = unit * kCount + divCount * 18;
-        int x = (w - totalW) / 2;
-        floatingCard(s, {std::max(14, x - 18), dock + 10, std::min(w - 14, x + totalW + 18), -10});
-
-        for (int i = 0; i < kCount; ++i) {
+        for (int i = 0; i < kDockCount; ++i) {
             if (i == 5 || i == 7 || i == 10) {
-                fill(s, {x + 8, dock + 34, x + 10, dock + 82}, 195);
-                x += 18;
+                fill(s, {mid - 24, slotY + dividerGap / 2 - 1, mid + 24, slotY + dividerGap / 2 + 1}, 195);
+                slotY += dividerGap;
             }
             int icon = dockIcons[i];
-            int cx = x + unit / 2;
             bool open = (icon == art::Pen && panel == Panel::Brushes) ||
                         (icon == art::Erase && panel == Panel::Eraser) ||
                         (icon == art::Circle && panel == Panel::Shapes) ||
@@ -460,26 +544,55 @@ private:
             bool selected = (icon == art::Pen && tool == art::Pen) ||
                             (icon == art::Erase && tool == art::Erase) ||
                             (icon == art::Circle && tool == art::Line) ||
-                            (icon == art::Select && (panel == Panel::Pick || panel == Panel::Lasso)) ||
                             (icon == art::Zoom && tool == art::Move) ||
                             open;
-            if (selected) {
-                box(s, {cx - 42, dock + 20, cx + 42, dock + 96}, true, 16);
-            }
             int act = (icon == art::Down) ? int(Hide) : (icon == art::Select ? int(SelectItem) : icon);
-            buttons.push_back({{x, dock, x + unit, 0}, act});
-            if (icon == art::Zoom) {
-                label(s, cx, dock + 58, std::to_string(int(std::round(zoom * 100))) + "%", selected);
-            } else if (icon == art::Pen && !open) {
-                drawBrushGlyph(s, cx, dock + 58, activeBrush, selected);
-            } else {
-                int drawIcon = icon;
-                if (icon == art::Circle && activeShape == ShapeKind::Line) drawIcon = art::Line;
-                bool dim = (icon == art::Undo && !canUndo) || (icon == art::Redo && !canRedo);
-                stamp(s, cx, dock + 58, open ? art::Close : drawIcon, selected, dim);
-            }
-            x += unit;
+            slot(act, selected, [&](int cx, int cy, bool inv) {
+                if (icon == art::Zoom) {
+                    label(s, cx, cy, std::to_string(int(std::round(zoom * 100))) + "%", inv);
+                } else if (icon == art::Pen && !open) {
+                    drawBrushGlyph(s, cx, cy, activeBrush, inv);
+                } else if (icon == art::Down) {
+                    drawArrowToBadge(s, cx, cy, inv);
+                } else {
+                    int drawIcon = icon;
+                    if (icon == art::Circle && activeShape == ShapeKind::Line) drawIcon = art::Line;
+                    bool dim = (icon == art::Undo && !canUndo) || (icon == art::Redo && !canRedo);
+                    stamp(s, cx, cy, open ? art::Close : drawIcon, inv, dim);
+                }
+            });
         }
+    }
+
+    // An arrow from the collapse slot to where the toolbar folds away: the tool button.
+    void drawArrowToBadge(Surface8& s, int cx, int cy, bool inv) {
+        RectI b = badgeRect();
+        float dx = float(b.x0 + b.x1) * 0.5f - float(layout.x(cx));
+        float dy = float(b.y0 + b.y1) * 0.5f - float(layout.y(cy));
+        float len = std::hypot(dx, dy);
+        if (len < 1.0f) { dx = 0; dy = 1; len = 1; }
+        dx /= len;
+        dy /= len;
+        auto at = [&](float along, float across) {
+            return std::pair<int, int>{cx + int(std::lround(dx * along - dy * across)),
+                                       cy + int(std::lround(dy * along + dx * across))};
+        };
+        uint8_t fg = inv ? 255 : 0;
+        auto [tx, ty] = at(18, 0);
+        auto [bx, by] = at(-18, 0);
+        auto [lx, ly] = at(4, -14);
+        auto [rx, ry] = at(4, 14);
+        seg(s, bx, by, tx, ty, 2.6f, fg);
+        seg(s, lx, ly, tx, ty, 2.6f, fg);
+        seg(s, rx, ry, tx, ty, 2.6f, fg);
+    }
+
+    void drawPanel(Surface8& s, TemplateType paper, const std::string& name) {
+        if (!panelExtent(panel).depth) return;
+        // Panels are drawn upward from virtual y = 0 at their bottom edge.
+        auto scope = withLayout(panelLayout(panel));
+        const int w = layout.span;
+        const int cardBottom = 0;
 
         // ############################################
         // ##  What's in the toolbar?                ##
@@ -503,7 +616,7 @@ private:
                 RectI tile{bx - 64, by - 42, bx + 64, by + 42};
                 if (sel) box(s, tile, true, 16);
                 drawBrushGlyph(s, bx, by, bTypes[i], sel);
-                buttons.push_back({tile.expanded(8), bActs[i]});
+                addHit(tile.expanded(8), bActs[i]);
             }
 
             fill(s, {c - 410, y0 + 114, c + 410, y0 + 116}, 215);
@@ -520,22 +633,22 @@ private:
                     s.fillCircle(fx, fy, float(layout.px(28)), 140);
                 }
                 s.fillCircle(fx, fy, float(layout.px(25)), g);
-                buttons.push_back({{sx - 44, shadeY - 40, sx + 44, shadeY + 40}, Shade0 + i});
+                addHit({sx - 44, shadeY - 40, sx + 44, shadeY + 40}, Shade0 + i);
             }
             fill(s, {c - 410, y0 + 206, c + 410, y0 + 208}, 215);
 
             drawWidthPreview(s);
-            buttons.push_back({{c - 400, cardBottom - 102, c + 400, cardBottom - 12}, Slider});
+            addHit({c - 400, cardBottom - 102, c + 400, cardBottom - 12}, Slider);
 
         } else if (panel == Panel::Eraser) {
-            int c = w / 2 - 180;
+            int c = w / 2;
             floatingCard(s, {c - 266, cardBottom - 148, c + 266, cardBottom});
             auto tile = [&](int cx, int act, bool sel, bool brushMode, const char* lbl) {
                 RectI r{cx - 72, cardBottom - 134, cx + 72, cardBottom - 14};
                 if (sel) box(s, r, true, 16);
                 drawEraserGlyph(s, cx, cardBottom - 92, brushMode, sel);
                 label(s, cx, cardBottom - 36, lbl, sel);
-                buttons.push_back({r.expanded(6), act});
+                addHit(r.expanded(6), act);
             };
             tile(c - 176, WholeErase, !brushErase, false, "Stroke");
             tile(c - 16,  BrushErase, brushErase, true, "Brush");
@@ -550,7 +663,7 @@ private:
                     drawStopClearGlyph(s, cx, cardBottom - 92);
                     label(s, cx, cardBottom - 36, "Clear");
                 }
-                buttons.push_back({r.expanded(8), ClearCanvas});
+                addHit(r.expanded(8), ClearCanvas);
             }
 
         } else if (panel == Panel::Shapes) {
@@ -567,7 +680,7 @@ private:
                 RectI tile{bx - 56, cy - 44, bx + 56, cy + 44};
                 if (sel) box(s, tile, true, 16);
                 drawShapeGlyph(s, bx, cy, sks[i], sel);
-                buttons.push_back({tile.expanded(8), ShapeLine + i});
+                addHit(tile.expanded(8), ShapeLine + i);
             }
 
         } else if (panel == Panel::Document) {
@@ -589,9 +702,9 @@ private:
             floatingCard(s, {c - 154, cardBottom - 124, c + 154, cardBottom});
             int cy = cardBottom - 62;
             stamp(s, c - 72, cy, art::Text);
-            buttons.push_back({{c - 140, cardBottom - 118, c - 4, cardBottom - 6}, AddText});
+            addHit({c - 140, cardBottom - 118, c - 4, cardBottom - 6}, AddText);
             stamp(s, c + 72, cy, art::Picture);
-            buttons.push_back({{c + 4, cardBottom - 118, c + 140, cardBottom - 6}, AddImage});
+            addHit({c + 4, cardBottom - 118, c + 140, cardBottom - 6}, AddImage);
 
         } else if (panel == Panel::Images) {
             int c = w / 2, y = cardBottom - imagesDepth();
@@ -605,7 +718,7 @@ private:
                 auto fname = files[index].name;
                 int cy = y + 196 + i * 104;
                 if (nativeText && fname.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 /._-") != std::string::npos) {
-                    nativeLabels.push_back({{c - 415, cy - 30, c + 415, cy + 30}, fname, false});
+                    addLabel({c - 415, cy - 30, c + 415, cy + 30}, fname);
                     fname.clear();
                 }
                 if (measure(fname) > 810) {
@@ -628,13 +741,13 @@ private:
             {
                 RectI r{c + 78, cy - 42, c + 190, cy + 42};
                 stamp(s, (r.x0 + r.x1) / 2, cy, art::Fit);
-                buttons.push_back({r.expanded(6), art::Fit});
+                addHit(r.expanded(6), art::Fit);
             }
             {
                 RectI r{c + 206, cy - 42, c + 318, cy + 42};
                 if (tool == art::Move) box(s, r, true, 16);
                 stamp(s, (r.x0 + r.x1) / 2, cy, art::Move, tool == art::Move);
-                buttons.push_back({r.expanded(6), art::Move});
+                addHit(r.expanded(6), art::Move);
             }
 
         } else if (panel == Panel::Menu) {
@@ -650,7 +763,7 @@ private:
                 RectI nb{right - 216, y0 + 24, right - 36, y0 + 92};
                 box(s, nb, true, 16);
                 label(s, (nb.x0 + nb.x1) / 2, (nb.y0 + nb.y1) / 2, "+ New", true);
-                buttons.push_back({nb.expanded(8), New});
+                addHit(nb.expanded(8), New);
             }
             fill(s, {left + 32, y0 + 114, right - 32, y0 + 116}, 205);
 
@@ -684,21 +797,21 @@ private:
                 }
                 fill(s, {x0 + 14, yCard + 216, x0 + cardW - 14, yCard + 218}, 220);
 
-                buttons.push_back({{x0, yCard, x0 + cardW, yCard + 220}, Note + index});
+                addHit({x0, yCard, x0 + cardW, yCard + 220}, Note + index);
 
                 int fy = yCard + 256;
                 if (confirming) {
                     RectI cf{x0 + 24, fy - 28, x0 + cardW - 24, fy + 28};
                     box(s, cf, true, 12);
                     label(s, (cf.x0 + cf.x1) / 2, fy, "Delete?", true);
-                    buttons.push_back({cf.expanded(6), DeleteRow + index});
+                    addHit(cf.expanded(6), DeleteRow + index);
                 } else {
                     bool canDel = (notes.size() > 1);
                     int actLeft = canDel ? (x0 + cardW - 118) : (x0 + cardW - 64);
                     int maxTitleW = actLeft - (x0 + 16);
                     std::string t = row.title;
                     if (nativeText && std::any_of(t.begin(), t.end(), [](unsigned char ch) { return ch >= 128; })) {
-                        nativeLabels.push_back({{x0 + 14, fy - 24, actLeft, fy + 24}, t, false});
+                        addLabel({x0 + 14, fy - 24, actLeft, fy + 24}, t);
                         t.clear();
                     } else if (measure(t) > maxTitleW) {
                         while (!t.empty() && measure(t) > std::max(40, maxTitleW - 32)) t.pop_back();
@@ -708,11 +821,11 @@ private:
 
                     int renX = canDel ? (x0 + cardW - 86) : (x0 + cardW - 36);
                     stamp(s, renX, fy, art::Pen, false);
-                    buttons.push_back({{renX - 28, yCard + 222, renX + 28, yCard + cardH}, RenameRow + index});
+                    addHit({renX - 28, yCard + 222, renX + 28, yCard + cardH}, RenameRow + index);
                     if (canDel) {
                         int delX = x0 + cardW - 32;
                         stamp(s, delX, fy, art::Trash, false);
-                        buttons.push_back({{delX - 28, yCard + 222, delX + 28, yCard + cardH}, DeleteRow + index});
+                        addHit({delX - 28, yCard + 222, delX + 28, yCard + cardH}, DeleteRow + index);
                     }
                 }
             }
@@ -727,7 +840,7 @@ private:
 
         } else if (panel == Panel::Settings) {
             int c = w / 2;
-            int y0 = cardBottom - 394;
+            int y0 = cardBottom - panelExtent(Panel::Settings).depth;
             floatingCard(s, {c - 500, y0, c + 500, cardBottom});
 
             for (int i = 0; i < 5; ++i) {
@@ -739,7 +852,7 @@ private:
                 cam.zoom = 0.52f * layout.scale;
                 s.drawTemplate(TemplateType(i), cam, layout.rect(inside));
                 if (int(paper) == i) fill(s, {cx - 56, y0 + 164, cx + 56, y0 + 171}, 0);
-                buttons.push_back({tile, Paper + i});
+                addHit(tile, Paper + i);
             }
 
             fill(s, {c - 445, y0 + 194, c + 445, y0 + 196}, 215);
@@ -750,7 +863,7 @@ private:
                 box(s, sw, fingerDraws, 26);
                 int kx = fingerDraws ? (sw.x1 - 26) : (sw.x0 + 26);
                 s.fillCircle(float(layout.x(kx)), float(layout.y(ty)), float(layout.px(18)), fingerDraws ? 255 : 0);
-                buttons.push_back({{c - 430, ty - 42, c + 430, ty + 42}, FingerDrawsToggle});
+                addHit({c - 430, ty - 42, c + 430, ty + 42}, FingerDrawsToggle);
             }
 
             fill(s, {c - 445, y0 + 292, c + 445, y0 + 294}, 215);
@@ -759,7 +872,7 @@ private:
             for (int i = 0; i < 5; ++i) {
                 int cx = c - 420 + i * 210;
                 stamp(s, cx, y0 + 344, symbols[i]);
-                buttons.push_back({{cx - 94, y0 + 298, cx + 94, cardBottom - 6}, actions[i]});
+                addHit({cx - 94, y0 + 298, cx + 94, cardBottom - 6}, actions[i]);
             }
 
         } else if (panel == Panel::ConfirmExit) {
@@ -769,8 +882,6 @@ private:
             button(s, c - 148, cardBottom - 62, 264, -1, "Cancel");
             button(s, c + 148, cardBottom - 62, 264, Leave, "Save and exit", true);
         }
-
-        if (!hint.empty()) drawHint(s);
     }
 
     void drawHint(Surface8& s) {

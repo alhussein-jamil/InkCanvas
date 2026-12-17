@@ -23,7 +23,8 @@ cross-model or cross-firmware behavior. Probe values are written to
 4. Capture `InkCanvas/launch.log` for the capability report.
 5. Verify stylus draw, pen lift, pressure, side/eraser tools and tilt when supported.
 6. Rest a palm on the panel while drawing and verify that only the stylus creates ink.
-7. Exercise two-finger pan/zoom and two-/three-finger undo/redo.
+7. Exercise two-finger pan/zoom and two-/three-finger undo/redo. Swipe home with the toolbar hidden, reopen InkCanvas, then try Home and notifications with the toolbar both open and hidden, with finger drawing on and off, and with the stylus held near the screen. Every swipe must reach the reader, including right after tapping a toolbar icon, panning, or dragging the tool button. Hold the tool button, drag it quickly to the other side, check it keeps up with the finger and check it snaps and stays there after a restart. Open the toolbar and check the column opens on the button's side with its arrow pointing at the button. Put the pen down, or write with a finger with finger drawing on, and check the tool button disappears as soon as it touches the screen, not when it lifts. Open Settings, tap outside it with a finger and check it closes; tap outside again and check the toolbar hides. `launch.log` lines `update kind ... took N ms` flag slow screen updates.
+   For panning, try a short flick and a sustained drag on a dense note, both with two fingers and with the Move tool. Check that the view tracks during the gesture and settles at the last position on lift. Look for repeated slow `update kind 2` calls or `full container` warnings.
 8. Create, reopen and corrupt-save test notes; verify layers and page switching.
 9. Export PDF, SVG and PNG and open each file outside the reader.
 10. Run the [pen-down camera procedure](pen-down-verification.md) with 30 to 50 contacts.

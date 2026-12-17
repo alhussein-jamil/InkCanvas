@@ -46,6 +46,8 @@ constexpr int kEvtPointerDrag  = 44;
 constexpr int kEvtPointerCancel = 45;
 constexpr int kEvtPointer      = 61;
 constexpr int kEvtControlPanelAboutToOpen = 94;
+constexpr int kEvtForeground   = 151;
+constexpr int kEvtBackground   = 152;
 
 constexpr int kUpdHandwrite = (1 << 24);
 
@@ -77,7 +79,6 @@ struct InkViewAPI {
     char* (*DrawTextRect)(int,int,int,int,const char*,int)=nullptr;
     // InkView 6.11 inkview/global_gesture.h (area, flags).
     int (*GetGestureFlags)(int, int) = nullptr;
-    void (*SetGestureState)(int, int) = nullptr;
     void (*SetPanelType)(int)=nullptr;
     void (*OpenKeyboard)(const char*,char*,int,int,void(*)(char*))=nullptr;
     void (*OpenScreen)() = nullptr;
@@ -99,6 +100,7 @@ struct InkViewAPI {
     void (*FullUpdate)() = nullptr;
     void (*UpdateEx)(int, int, int, int, int) = nullptr;
     void (*ExitUpdateA2)() = nullptr;
+    int  (*IsInA2Update)() = nullptr;
 
     // Touch and stylus
     IvPointer* (*GetTouchInfoI)(unsigned int) = nullptr;
@@ -129,7 +131,6 @@ struct InkViewAPI {
         sym(CloseFont,"CloseFont");
         sym(DrawTextRect,"DrawTextRect");
         sym(GetGestureFlags, "iv_global_gesture_get_current_flags");
-        sym(SetGestureState, "iv_global_gesture_set_state");
         sym(SetPanelType,"SetPanelType");
         sym(OpenKeyboard,"OpenKeyboard");
         sym(OpenScreen, "OpenScreen");
@@ -150,6 +151,7 @@ struct InkViewAPI {
         sym(FullUpdate, "FullUpdate");
         sym(UpdateEx, "UpdateEx");
         sym(ExitUpdateA2, "ExitUpdateA2");
+        sym(IsInA2Update, "IsInA2Update");
 
         sym(GetTouchInfoI, "GetTouchInfoI");
         sym(GetTouchContainerLength, "GetTouchContainerLength");
@@ -175,7 +177,7 @@ struct InkViewAPI {
                                        DynamicUpdateBW != nullptr ||
                                        DynamicUpdate != nullptr ||
                                        PartialUpdate != nullptr;
-        capabilities.edgeGestureApi = GetGestureFlags != nullptr && SetGestureState != nullptr;
+        capabilities.edgeGestureApi = GetGestureFlags != nullptr;
         capabilities.keyboardApi = OpenKeyboard != nullptr;
 
         return InkViewMain != nullptr && OpenScreen != nullptr;
@@ -200,7 +202,12 @@ struct InkViewAPI {
 
     void updateFast(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
-        if (DynamicUpdateA2) {
+        if (UpdateEx && DynamicUpdateA2 && IsInA2Update) {
+            // DynamicUpdateA2 is UpdateEx(UPD_NOREFRESH | UPD_WAIT_BEFORE | A2/A2IN) in
+            // SDK 6.11. Skip UPD_WAIT_BEFORE so a full-screen pan frame never blocks input.
+            constexpr int a2 = 4, enterA2 = 6, kUpdNoRefresh = 0x40000;
+            UpdateEx(x, y, w, h, kUpdNoRefresh | (inA2() ? a2 : enterA2));
+        } else if (DynamicUpdateA2) {
             DynamicUpdateA2(x, y, w, h);
         } else if (DynamicUpdateBW) {
             DynamicUpdateBW(x, y, w, h);
@@ -211,9 +218,9 @@ struct InkViewAPI {
         }
     }
 
+    // A non-A2 update also ends InkView's A2 mode, without ExitUpdateA2's full-screen flash.
     void updatePartial(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
-        if (ExitUpdateA2) ExitUpdateA2();
         if (PartialUpdate) {
             PartialUpdate(x, y, w, h);
         } else if (FullUpdate) {
@@ -222,9 +229,11 @@ struct InkViewAPI {
     }
 
     void updateFull() const {
-        if (ExitUpdateA2) ExitUpdateA2();
         if (FullUpdate) FullUpdate();
+        else if (ExitUpdateA2) ExitUpdateA2();
     }
+
+    bool inA2() const { return IsInA2Update && IsInA2Update(); }
 };
 
 } // namespace inkcanvas

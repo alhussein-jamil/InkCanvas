@@ -23,10 +23,11 @@ public:
     virtual void setNativeTextAvailable(bool available) = 0;
 
     virtual void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) = 0;
+    virtual void onPointerCancel(bool awaitClear = false) = 0;
     virtual void onKey(int key, int64_t now) = 0;
     virtual void onTick(int64_t now) = 0;
     virtual void onTextInput(int prompt_id, const std::string& value, bool accepted) = 0;
-    virtual void suspend() = 0;
+    virtual void suspend(bool contactMayContinue = false) = 0;
 
     virtual bool idle() const = 0;
     virtual bool activeStylus() const { return false; }

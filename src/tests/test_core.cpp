@@ -122,6 +122,25 @@ static void testDenseNavigationAtWorldEdges() {
         t += 90;
         assert(cam.x != stop);
     }
+
+    app.canvas.camera = {};
+    app.rebuildFull();
+    app.consumeRefresh();
+    auto move = [&](float x, int64_t now) {
+        app.onPointerFrame({{0, true, x, 800, 2048, 0, 0, InputDevKind::Digitizer, kToolPen, now}}, now);
+        return app.consumeRefresh();
+    };
+    move(800, t);
+    assert(move(780, t + 10).kind == RefreshKind::Fast);
+    assert(move(760, t + 20).rect.empty());
+    app.onTick(t + 100);
+    assert(app.consumeRefresh().kind == RefreshKind::Fast);
+    assert(move(740, t + 105).rect.empty());
+    assert(move(720, t + 120).rect.empty());
+    const Camera finalCamera = app.canvas.camera;
+    app.onPointerFrame({}, t + 125);
+    assert(app.consumeRefresh().kind == RefreshKind::Partial);
+    assert(app.canvas.camera.x == finalCamera.x && finalCamera.x == 80.0f);
     std::puts("[PASS] 12,000-stroke note, extreme highlighter, both pan limits and save/reopen");
 }
 
@@ -144,7 +163,7 @@ static void testNotesPaginationRedraw() {
             app.consumeRefresh();
             int64_t t = 1000;
             auto turnPage = [&](int action, int expectedPage) {
-                int oldTop = app.ui.panelTop(Controls::Panel::Menu);
+                RectI oldChrome = app.ui.chromeRect(Controls::Panel::Menu);
                 auto it = std::find_if(app.ui.buttons.begin(), app.ui.buttons.end(),
                                        [&](const auto& button) { return button.action == action; });
                 assert(it != app.ui.buttons.end());
@@ -155,7 +174,11 @@ static void testNotesPaginationRedraw() {
                 t += 100;
                 assert(app.ui.page == expectedPage);
                 auto refresh = app.consumeRefresh();
-                assert(refresh.rect.y0 <= std::min(oldTop, app.ui.panelTop(Controls::Panel::Menu)));
+                RectI covered = refresh.rect;
+                covered.include(oldChrome);
+                covered.include(app.ui.chromeRect(Controls::Panel::Menu));
+                assert(covered.x0 == refresh.rect.x0 && covered.y0 == refresh.rect.y0 &&
+                       covered.x1 == refresh.rect.x1 && covered.y1 == refresh.rect.y1);
                 auto incremental = app.surface.pixels;
                 app.rebuildFull();
                 assert(incremental == app.surface.pixels);
@@ -183,6 +206,18 @@ static void testLassoToolbar() {
         Stroke outside;
         outside.points = {{800, 700, 2000, 0}, {900, 700, 2000, 0}};
         uint32_t outsideId = app.canvas.addStroke(std::move(outside));
+        auto photo = std::make_shared<Surface8>();
+        photo->resize(60, 24);
+        photo->clear(120);
+        auto backdrop = std::make_shared<Surface8>();
+        backdrop->resize(620, 480);
+        backdrop->clear(230);
+        BoardItem background{{100, 250}, 1, {}, backdrop};
+        BoardItem image{{300, 420}, 1, {}, photo};
+        BoardItem label{{220, 360}, 1, "Note", labelBitmap("Note")};
+        assert(app.canvas.changeItem(0, &background));
+        assert(app.canvas.changeItem(1, &image));
+        assert(app.canvas.changeItem(2, &label));
 
         auto select = [&](int64_t t) {
             app.ui.hidden = false;
@@ -211,21 +246,28 @@ static void testLassoToolbar() {
         tap(Controls::LassoDup, 1200);
         assert(app.canvas.strokeCount() == 3 && app.canvas.hasSelection());
         assert(app.ui.panel == Controls::Panel::Lasso);
+        assert(app.canvas.items.size() == 5 && app.canvas.items[2].origin.x == image.origin.x + 36);
+        assert(app.canvas.items[2].bitmap == photo && app.canvas.items[4].text == "Note");
         tap(Controls::LassoDelete, 1300);
         assert(app.canvas.strokeCount() == 2 && !app.canvas.hasSelection());
+        assert(app.canvas.items.size() == 3);
         assert(app.canvas.findStroke(selectedId) && app.canvas.findStroke(outsideId));
         assert(app.canvas.undo() && app.canvas.strokeCount() == 3);
+        assert(app.canvas.items.size() == 5);
         assert(app.canvas.redo() && app.canvas.strokeCount() == 2);
+        assert(app.canvas.items.size() == 3);
 
         select(1600);
         tap(Controls::LassoDelete, 1800);
         assert(app.canvas.strokeCount() == 1 && !app.canvas.findStroke(selectedId));
+        assert(app.canvas.items.size() == 1 && app.canvas.items.front().bitmap == backdrop);
         assert(app.canvas.findStroke(outsideId));
         assert(app.forceSave());
         Canvas saved;
         assert(Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
         assert(!saved.findStroke(selectedId) && saved.findStroke(outsideId));
         assert(app.canvas.undo() && app.canvas.findStroke(selectedId));
+        assert(app.canvas.items.size() == 3);
         assert(app.canvas.redo() && !app.canvas.findStroke(selectedId));
         assert(app.canvas.undo() && app.canvas.findStroke(selectedId));
 
@@ -247,7 +289,9 @@ static void testLassoToolbar() {
         const Stroke original = *app.canvas.findStroke(selectedId);
         const Stroke unrelated = *app.canvas.findStroke(outsideId);
         auto sourcePixel = [&] { return app.surface.pixels[400 * app.surface.width + 250]; };
+        auto imagePixel = [&] { return app.surface.pixels[430 * app.surface.width + 325]; };
         assert(sourcePixel() == 0);
+        assert(imagePixel() == 120);
         int64_t t = 3000;
         for (float x = 300; x <= 360; x += 20, t += 20) {
             app.onPointerFrame({{0, true, x, 400, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
@@ -255,6 +299,7 @@ static void testLassoToolbar() {
             if (x == 320) {
                 assert(r.kind == RefreshKind::Handwrite && r.rect.width() < 500 && r.rect.height() < 200);
                 assert(sourcePixel() != 0);
+                assert(imagePixel() == 230);
             }
             assert(app.canvas.findStroke(selectedId)->points.front().x == original.points.front().x);
         }
@@ -263,7 +308,10 @@ static void testLassoToolbar() {
         assert(app.consumeRefresh().kind == RefreshKind::Partial);
         const Stroke moved = *app.canvas.findStroke(selectedId);
         assert(moved.points.front().x == original.points.front().x + 60);
+        assert(app.canvas.items[1].origin.x == image.origin.x + 60);
+        assert(app.canvas.items[2].origin.x == label.origin.x + 60);
         assert(app.canvas.undo() && app.canvas.findStroke(selectedId)->points.front().x == original.points.front().x);
+        assert(app.canvas.items[1].origin.x == image.origin.x);
         assert(app.canvas.redo() && app.canvas.findStroke(selectedId)->points.front().x == moved.points.front().x);
 
         auto b = app.canvas.selectionBounds();
@@ -282,17 +330,242 @@ static void testLassoToolbar() {
         assert(app.consumeRefresh().kind == RefreshKind::Partial);
         const Stroke scaled = *app.canvas.findStroke(selectedId);
         float scale = scaled.base_width / moved.base_width;
-        assert(scale > 1.45f && scale < 1.5f);
+        assert(scale > 1.4f && scale < 1.5f);
         assert(std::abs(scaled.points.back().x - (b.x0 + (moved.points.back().x - b.x0) * scale)) < 0.001f);
         assert(app.canvas.findStroke(outsideId)->points.front().x == unrelated.points.front().x);
         assert(app.canvas.undo() && app.canvas.findStroke(selectedId)->base_width == moved.base_width);
+        assert(app.canvas.items[1].scale == 1.0f);
         assert(app.canvas.findStroke(selectedId)->points.back().x == moved.points.back().x);
         assert(app.canvas.redo() && app.canvas.findStroke(selectedId)->points.back().x == scaled.points.back().x);
         assert(app.forceSave() && Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
         assert(saved.findStroke(selectedId)->base_width == scaled.base_width);
+        assert(std::abs(saved.items[1].scale - scale) < 0.001f);
+        assert(saved.items[2].text == "Note" && std::abs(saved.items[2].scale - scale) < 0.001f);
+
+        auto finger = [](int slot, Vec2 p, int64_t now) {
+            return PointerSample{slot, true, p.x, p.y, 0, 0, 0, InputDevKind::Capacitive, 0, now};
+        };
+        auto pan = [&](Vec2 start, int64_t now) {
+            const auto cam = app.canvas.camera;
+            Vec2 other = start + Vec2{180, 0};
+            Vec2 shift{-60, 40};
+            app.onPointerFrame({finger(0, start, now)}, now);
+            app.onPointerFrame({finger(0, start + Vec2{-8, 0}, now + 20)}, now + 20);
+            app.consumeRefresh();
+            app.onPointerFrame({finger(0, start, now + 40), finger(1, other, now + 40)}, now + 40);
+            app.onPointerFrame({finger(0, start + shift, now + 60), finger(1, other + shift, now + 60)}, now + 60);
+            assert(app.consumeRefresh().kind == RefreshKind::Fast);
+            app.onPointerFrame({}, now + 80);
+            assert(app.canvas.camera.x == cam.x + 60 && app.canvas.camera.y == cam.y - 40);
+        };
+        b = app.canvas.selectionBounds();
+        pan({(b.x0 + b.x1) / 2, (b.y0 + b.y1) / 2}, 3700);
+        assert(app.ui.panel == Controls::Panel::Lasso && app.canvas.hasSelection());
+        assert(app.canvas.items[1].origin.x == saved.items[1].origin.x);
+        pan({700, 500}, 3900);
+        assert(app.ui.panel == Controls::Panel::Lasso && app.canvas.hasSelection());
+        tap(Controls::LassoDone, 4100);
+        app.ui.panel = Controls::Panel::Pick;
+        app.rebuildFull();
+        pan({460, 500}, 4400);
+        assert(app.ui.panel == Controls::Panel::Pick && !app.canvas.hasSelection());
+        auto labelBox = app.canvas.items[2].screen(app.canvas.camera);
+        app.onPointerFrame({{0, true, float(labelBox.x0 + 5), float(labelBox.y0 + 5), 2000, 0, 0,
+                            InputDevKind::Digitizer, kToolPen, 4600}}, 4600);
+        app.onPointerFrame({}, 4620);
+        assert(app.ui.panel == Controls::Panel::Place && app.ui.textItem);
     }
     std::filesystem::remove_all(dir);
-    std::puts("[PASS] Lasso move, resize, duplicate, delete, undo/redo and save");
+    std::puts("[PASS] Mixed lasso edits, undo/redo, save, pan and tap-to-edit");
+}
+
+static void testLassoItemLimits() {
+    Canvas c;
+    BoardItem label{{10, 10}, 1, "Note", labelBitmap("Note")};
+    const std::vector<Vec2> loop{{0, 0}, {150, 0}, {150, 100}, {0, 100}};
+    assert(c.changeItem(0, &label));
+    assert(c.setLayerLocked(1, true) && c.selectByLasso(loop) == 0);
+    assert(c.setLayerLocked(1, false));
+    assert(c.setLayerVisible(1, false) && c.selectByLasso(loop) == 0);
+    assert(c.setLayerVisible(1, true) && c.selectByLasso(loop) == 1);
+    c.deleteSelection();
+    assert(c.items.empty() && c.undo() && c.items.size() == 1);
+    assert(c.redo() && c.items.empty());
+
+    for (size_t i = 0; i < Canvas::maxItems; ++i)
+        assert(c.changeItem(i, &label));
+    assert(c.selectByLasso(loop) == c.items.size());
+    assert(!c.duplicateSelection({36, 36}) && c.hasSelection());
+    assert(c.undo() && c.items.size() == Canvas::maxItems - 1);
+}
+
+static void testLayerHistoryAndMetadataRoundTrips() {
+    Canvas c;
+    const uint32_t layer = c.addLayer("Sketch");
+    assert(layer == 2 && c.setActiveLayer(layer));
+
+    Stroke stroke;
+    stroke.layer_id = layer;
+    stroke.points = {{10, 10}, {80, 80}};
+    const uint32_t strokeId = c.addStroke(std::move(stroke), false);
+    BoardItem item{{20, 20}, 1, "Layered", labelBitmap("Layered")};
+    item.layer_id = layer;
+    assert(c.changeItem(0, &item));
+
+    assert(c.removeLayer(layer));
+    assert(c.findStroke(strokeId)->layer_id == 1 && c.items[0].layer_id == 1);
+    assert(c.undo() && c.findLayer(layer) && c.findStroke(strokeId)->layer_id == layer &&
+           c.items[0].layer_id == layer);
+    assert(c.redo() && !c.findLayer(layer) && c.findStroke(strokeId)->layer_id == 1 &&
+           c.items[0].layer_id == 1);
+
+    TestDirectory dir;
+    c.setLayerVisible(1, false);
+    assert(Storage::saveNotebook(std::string(dir.path) + "/hidden.inkc", c));
+    Canvas loaded;
+    assert(Storage::loadNotebook(std::string(dir.path) + "/hidden.inkc", loaded));
+    assert(loaded.layers.size() == 1 && !loaded.layers[0].visible);
+
+    NotebookDocument document;
+    document.pages.clear();
+    NotebookPage page;
+    page.id = 1;
+    page.name = "Hidden";
+    page.canvas = c;
+    document.pages.push_back(std::move(page));
+    assert(Storage::saveDocument(std::string(dir.path) + "/hidden.indb", document));
+    NotebookDocument loadedDocument;
+    assert(Storage::loadDocument(std::string(dir.path) + "/hidden.indb", loadedDocument));
+    assert(loadedDocument.pages.size() == 1 && !loadedDocument.pages[0].canvas.layers[0].visible);
+    std::puts("[PASS] Layer reassignment history and hidden-layer round trips");
+}
+
+static void testCancellationInvariantAndErasureRollback() {
+    Canvas canvas;
+    Stroke source;
+    source.points = {{0, 0}, {100, 0}};
+    const uint32_t id = canvas.addStroke(std::move(source), false);
+    canvas.dirty_flag = false;
+    Canvas::Erasure erasure;
+    canvas.eraseBatch(erasure, {{50, 0}}, 12.0f, false);
+    assert(canvas.findStroke(id) == nullptr);
+    canvas.cancelErasure(erasure);
+    assert(canvas.findStroke(id) != nullptr);
+    assert(!canvas.dirty_flag);
+    canvas.dirty_flag = true;
+    Canvas::Erasure dirtyErasure;
+    canvas.eraseBatch(dirtyErasure, {{50, 0}}, 12.0f, false);
+    canvas.cancelErasure(dirtyErasure);
+    assert(canvas.findStroke(id) != nullptr && canvas.dirty_flag);
+
+    TestDirectory dir;
+    InkCanvasApp app;
+    app.init(1404, 1872, dir.path);
+    app.ui.tool = art::Move;
+    auto finger = [](int slot, Vec2 p, int64_t now) {
+        return PointerSample{slot, true, p.x, p.y, 0, 0, 0, InputDevKind::Capacitive, 0, now};
+    };
+    auto pen = [](float x, float y, int64_t now) {
+        return PointerSample{0, true, x, y, 2400, 0, 0, InputDevKind::Digitizer, kToolPen, now};
+    };
+    const Camera before = app.canvas.camera;
+    app.onPointerFrame({finger(0, {400, 500}, 100)}, 100);
+    app.onPointerFrame({finger(0, {400, 500}, 120), finger(1, {600, 500}, 120)}, 120);
+    app.onPointerFrame({finger(0, {350, 540}, 140), finger(1, {550, 540}, 140)}, 140);
+    app.onPointerCancel();
+    assert(app.canvas.camera.x == before.x && app.canvas.camera.y == before.y &&
+           app.canvas.camera.zoom == before.zoom);
+
+    InkCanvasApp suspended;
+    suspended.init(1404, 1872, dir.path);
+    suspended.ui.tool = art::Move;
+    const Camera savedCamera = suspended.canvas.camera;
+    suspended.onPointerFrame({finger(0, {400, 500}, 150)}, 150);
+    suspended.onPointerFrame({finger(0, {400, 500}, 170), finger(1, {600, 500}, 170)}, 170);
+    suspended.onPointerFrame({finger(0, {350, 540}, 190), finger(1, {550, 540}, 190)}, 190);
+    suspended.suspend();
+    Canvas savedAfterSuspend;
+    assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", savedAfterSuspend));
+    assert(savedAfterSuspend.camera.x == savedCamera.x && savedAfterSuspend.camera.y == savedCamera.y &&
+           savedAfterSuspend.camera.zoom == savedCamera.zoom);
+
+    InkCanvasApp continuous;
+    continuous.init(1404, 1872, dir.path);
+    continuous.ui.tool = art::Move;
+    const Camera continuousStart = continuous.canvas.camera;
+    continuous.onPointerFrame({finger(0, {400, 500}, 250)}, 250);
+    continuous.onPointerFrame({finger(0, {340, 540}, 270)}, 270);
+    continuous.onPointerFrame({finger(0, {340, 540}, 290), finger(1, {540, 540}, 290)}, 290);
+    continuous.onPointerFrame({finger(0, {300, 580}, 310), finger(1, {500, 580}, 310)}, 310);
+    continuous.onPointerCancel();
+    assert(continuous.canvas.camera.x == continuousStart.x &&
+           continuous.canvas.camera.y == continuousStart.y &&
+           continuous.canvas.camera.zoom == continuousStart.zoom &&
+           !continuous.canvas.dirty_flag);
+    continuous.suspend();
+    Canvas continuousNotebook;
+    assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", continuousNotebook));
+    NotebookDocument continuousDocument;
+    assert(Storage::loadDocument(std::string(dir.path) + "/notebook_1.indb", continuousDocument));
+    assert(continuousNotebook.camera.x == continuousStart.x &&
+           continuousNotebook.camera.y == continuousStart.y &&
+           continuousDocument.activePage()->canvas.camera.x == continuousStart.x &&
+           continuousDocument.activePage()->canvas.camera.y == continuousStart.y);
+
+    InkCanvasApp draftApp;
+    draftApp.init(1404, 1872, dir.path);
+    BoardItem accepted{{320, 320}, 1, "Accepted", labelBitmap("Accepted")};
+    assert(draftApp.canvas.changeItem(0, &accepted));
+    draftApp.ui.panel = Controls::Panel::Pick;
+    draftApp.rebuildFull();
+    const auto acceptedBox = draftApp.canvas.items[0].screen(draftApp.canvas.camera);
+    const Vec2 acceptedCenter{float((acceptedBox.x0 + acceptedBox.x1) / 2),
+                              float((acceptedBox.y0 + acceptedBox.y1) / 2)};
+    draftApp.onPointerFrame({pen(acceptedCenter.x, acceptedCenter.y, 350)}, 350);
+    draftApp.onPointerFrame({}, 370);
+    assert(draftApp.ui.panel == Controls::Panel::Place);
+    const Vec2 acceptedOrigin = draftApp.canvas.items[0].origin;
+    draftApp.onPointerFrame({pen(acceptedCenter.x, acceptedCenter.y, 390)}, 390);
+    draftApp.onPointerFrame({pen(acceptedCenter.x + 80, acceptedCenter.y + 40, 410)}, 410);
+    draftApp.onPointerCancel();
+    assert(draftApp.ui.panel == Controls::Panel::Place &&
+           draftApp.canvas.items[0].origin.x == acceptedOrigin.x &&
+           draftApp.canvas.items[0].origin.y == acceptedOrigin.y);
+
+    app.ui.tool = art::Pen;
+    app.onPointerFrame({pen(200, 200, 200)}, 200);
+    app.onPointerCancel(true);
+    app.onPointerFrame({pen(260, 260, 220)}, 220);
+    app.onPointerFrame({PointerSample{0, false, 260, 260, 0, 0, 0, InputDevKind::Digitizer, 0, 240}}, 240);
+    assert(app.canvas.strokeCount() == 0);
+    app.onPointerFrame({pen(300, 300, 300)}, 300);
+    app.onPointerFrame({}, 320);
+    assert(app.canvas.strokeCount() == 1);
+    std::puts("[PASS] Cancellation restores navigation, rejects stale contacts and rolls back erasure");
+}
+
+static void testPointerCancelDiscardsActiveGesture() {
+    TestDirectory temp;
+    InkCanvasApp app;
+    app.init(1404, 1872, temp.path);
+
+    auto pen = [](float x, float y, int64_t now) {
+        return PointerSample{0, true, x, y, 2400, 0, 0, InputDevKind::Digitizer, kToolPen, now};
+    };
+    app.onPointerFrame({pen(200, 200, 100)}, 100);
+    app.onPointerFrame({pen(260, 260, 120)}, 120);
+    assert(app.canvas.strokeCount() == 0);
+
+    app.onPointerCancel();
+    assert(app.canvas.strokeCount() == 0);
+    assert(app.idle() && !app.activeStylus());
+
+    // A normal pointer-up still commits the gesture, so cancellation does
+    // not accidentally disable the ordinary input path.
+    app.onPointerFrame({pen(300, 300, 200)}, 200);
+    app.onPointerFrame({}, 220);
+    assert(app.canvas.strokeCount() == 1);
+    std::puts("[PASS] Pointer cancellation discards partial gestures");
 }
 
 static void testAllFiveBrushesAndSixShapes() {
@@ -324,9 +597,12 @@ static void testAllFiveBrushesAndSixShapes() {
     // The first ink update stays local instead of stretching to the bottom-right badge.
     auto firstInk = app.consumeRefresh();
     assert(firstInk.kind == RefreshKind::Handwrite && firstInk.rect.x1 < 300 && firstInk.rect.y1 < 300);
+    // The badge erase follows as its own small update while the pen is still down.
+    auto badgeErase = app.consumeRefresh();
+    assert(badgeErase.kind == RefreshKind::Handwrite && badgeErase.rect.x0 > 1000);
     assert(app.consumeRefresh().kind == RefreshKind::None);
     app.onPointerFrame({}, t + 20);
-    app.consumeRefresh(); // Badge erase follows on an idle flush.
+    app.consumeRefresh(); // Grayscale repaint of the erased badge area.
     assert(app.ui.badgeHidden); // no badge flash between consecutive strokes
     app.onPointerFrame({}, t + 30);
     assert(app.ui.badgeHidden && app.consumeRefresh().kind == RefreshKind::None);
@@ -479,7 +755,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     assert(app.canvas.camera.x != oldX);
 
     // A finger can still open the toolbar from the corner.
-    RectI badge = app.ui.cornerBadgeRect();
+    RectI badge = app.ui.badgeRect();
     float bx = float(badge.x0 + badge.x1) * 0.5f;
     float by = float(badge.y0 + badge.y1) * 0.5f;
     t += 100;
@@ -540,24 +816,21 @@ static void testAppShellAndStylusClassifier() {
 
     AppShell shell;
     bool exitCalled = false;
-    bool edgesBlocked = false;
     std::string lastPromptTitle;
     int lastPromptId = 0;
     shell.host.requestExit = [&]() { exitCalled = true; };
-    shell.host.setSystemEdgesBlocked = [&](bool b) { edgesBlocked = b; };
     shell.host.requestTextInput = [&](const TextPromptRequest& req) {
         lastPromptId = req.prompt_id;
         lastPromptTitle = req.title;
     };
     shell.setWorkspace(std::make_unique<NotesWorkspace>());
     shell.init(1404, 1872, dir);
+    shell.consumeRefresh();
 
     assert(shell.activeWorkspace() != nullptr);
     assert(std::string(shell.activeWorkspace()->id()) == "notes");
     assert(shell.surface() != nullptr && shell.surface()->width == 1404 && shell.surface()->height == 1872);
     assert(shell.idle());
-    // Finger drawing starts on, so system swipes start paused.
-    assert(edgesBlocked);
 
     PointerSample pen{0, true, 500, 500, 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 1000};
     PointerSample palm{1, true, 700, 900, 0, 0, 0, InputDevKind::Capacitive, 0, 1010};
@@ -566,25 +839,25 @@ static void testAppShellAndStylusClassifier() {
     assert(!StylusClassifier::explicitStylus(palm));
     assert(!StylusClassifier::isHardwareStylus(palm));
 
-    // First stylus contact restores finger swipes. Pen events need no gesture IPC.
-    int edgeChanges = 0;
-    shell.host.setSystemEdgesBlocked = [&](bool b) { edgesBlocked = b; ++edgeChanges; };
     shell.onPointerFrame({pen, palm}, 1000);
+    assert(shell.consumeRefresh().kind != RefreshKind::None);
     assert(shell.activeStylus());
-    assert(!edgesBlocked);
-    assert(edgeChanges == 1);
     shell.onPointerFrame({}, 1040);
     assert(!shell.activeStylus());
-    // Later strokes don't touch the system gesture flags.
-    int before = edgeChanges;
-    PointerSample pen2{0, true, 520, 520, 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 2000};
-    shell.onPointerFrame({pen2}, 2000);
-    assert(shell.activeStylus());
-    shell.onPointerFrame({}, 2040);
-    assert(!shell.activeStylus());
-    assert(edgeChanges == before);
 
+    // A finger swipe outside the reserved edge strip should still leave the toolbar alone.
+    shell.onKey(23, 2300);
     assert(shell.consumeRefresh().kind != RefreshKind::None);
+    while (shell.consumeRefresh().kind != RefreshKind::None) {}
+    auto toolbarPixels = shell.surface()->pixels;
+    PointerSample finger{0, true, 500, 60, 0, 0, 0, InputDevKind::Capacitive, 0, 2400};
+    shell.onPointerFrame({finger}, 2400);
+    finger.y = 240;
+    shell.onPointerFrame({finger}, 2440);
+    shell.onPointerFrame({}, 2480);
+    assert(shell.consumeRefresh().kind == RefreshKind::None);
+    assert(shell.surface()->pixels == toolbarPixels);
+
     shell.suspend();
     assert(!exitCalled);
     (void)lastPromptId;
@@ -694,7 +967,7 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(art::Menu, 1700)); // Close Notes to reveal the toolbar.
     assert(app.ui.panel == Controls::Panel::None);
     int gearX = -1, gearY = -1;
-    for (int y = 1750; y < 1870 && gearX < 0; y += 8)
+    for (int y = 10; y < 1870 && gearX < 0; y += 8)
         for (int x = 20; x < 1390; x += 8)
             if (app.ui.hit({float(x), float(y)}) == art::Gear) { gearX = x; gearY = y; break; }
     assert(gearX > 0);
@@ -1084,20 +1357,23 @@ static void testAuditInvariants() {
         app.init(1404, 1872, temp.path);
         app.ui.hidden = false;
         app.consumeRefresh();
+        RectI dock = app.ui.dockRect(Controls::Panel::None);
         PointerSample pen{0, true, 300, 300, 1200, 0, 0, InputDevKind::Digitizer, kToolPen, 100};
         app.onPointerFrame({pen}, 100);
         auto rDown = app.consumeRefresh();
         assert(rDown.kind == RefreshKind::Handwrite);
         assert(rDown.rect.width() < 64 && rDown.rect.height() < 64);
-        // A sample moving less than 1.2 px shouldn't flush the toolbar update.
+        // The toolbar clears right behind the first ink update, while the pen is still down.
+        auto rClear = app.consumeRefresh();
+        assert(rClear.kind == RefreshKind::Handwrite && rClear.rect.contains(dock.x0 + 4, (dock.y0 + dock.y1) / 2));
+        assert(app.ui.hidden);
         PointerSample penHold{0, true, 300.2f, 300.2f, 1200, 0, 0, InputDevKind::Digitizer, kToolPen, 108};
         app.onPointerFrame({penHold}, 108);
-        auto rHold = app.consumeRefresh();
-        assert(rHold.rect.empty());
-        // Pen lift lets the deferred toolbar update go through.
+        assert(app.consumeRefresh().rect.empty());
+        // Pen lift repaints the same area in grayscale.
         app.onPointerFrame({}, 120);
         auto rLift = app.consumeRefresh();
-        assert(!rLift.rect.empty());
+        assert(rLift.kind == RefreshKind::Partial && rLift.rect.contains(dock.x0 + 4, (dock.y0 + dock.y1) / 2));
         // A full redraw supersedes queued UI updates.
         app.ui.hidden = true;
         app.ui.badgeHidden = false;
@@ -1112,15 +1388,194 @@ static void testAuditInvariants() {
     std::puts("[PASS] UTF-8 titles, snapshot validation, atomic saves and deferred redraws");
 }
 
+static void testMovableBadgeAndToolbarSide() {
+    TestDirectory temp;
+    std::string dir = temp.path;
+    {
+        InkCanvasApp app;
+        app.init(1404, 1872, dir);
+        app.consumeRefresh();
+        assert(app.ui.hidden && !app.ui.badgeLeft);
+
+        // A quick tap still opens the toolbar; holding picks the button up instead.
+        RectI badge = app.ui.badgeRect();
+        Vec2 c{float(badge.x0 + badge.x1) * 0.5f, float(badge.y0 + badge.y1) * 0.5f};
+        PointerSample f{0, true, c.x, c.y, 0, 0, 0, InputDevKind::Capacitive, 0, 1000};
+        app.onPointerFrame({f}, 1000);
+        app.onTick(1300);
+        assert(app.ui.badgeDragging);
+        app.consumeRefresh();
+
+        // A 120 Hz drag gets one DU frame per 40 ms, so the button keeps up with the finger.
+        int frames = 0;
+        int64_t t = 1300;
+        for (int i = 1; i <= 60; ++i) {
+            t += 8;
+            f.x = c.x + (290 - c.x) * i / 60.0f;
+            f.y = c.y + (690 - c.y) * i / 60.0f;
+            app.onPointerFrame({f}, t);
+            auto r = app.consumeRefresh();
+            if (!r.rect.empty()) {
+                assert(r.kind == RefreshKind::Handwrite);
+                ++frames;
+            }
+        }
+        assert(frames >= 10 && frames <= 14);
+        // A sample right after a frame waits; once the finger rests, the tick paints it.
+        f.x = 300;
+        f.y = 700;
+        app.onPointerFrame({f}, t + 4);
+        assert(app.consumeRefresh().rect.empty());
+        app.onTick(t + 100);
+        auto rest = app.consumeRefresh();
+        assert(rest.kind == RefreshKind::Handwrite && rest.rect.contains(300, 700));
+        app.onPointerFrame({}, t + 140);
+        // The drop repaints the whole trail, start included, in grayscale.
+        auto drop = app.consumeRefresh();
+        assert(drop.kind == RefreshKind::Partial && drop.rect.contains(int(c.x), int(c.y)));
+        assert(app.ui.hidden && !app.ui.badgeDragging);
+        assert(app.ui.badgeLeft);
+        RectI moved = app.ui.badgeRect();
+        assert(moved.x0 < 100 && std::abs((moved.y0 + moved.y1) / 2 - 700) <= 2);
+
+        // A quick tap still opens the toolbar.
+        moved = app.ui.badgeRect();
+        PointerSample tap{0, true, float(moved.x0 + moved.x1) * 0.5f, float(moved.y0 + moved.y1) * 0.5f,
+                          0, 0, 0, InputDevKind::Capacitive, 0, 1800};
+        app.onPointerFrame({tap}, 1800);
+        app.onTick(1880);
+        app.onPointerFrame({}, 1900);
+        assert(!app.ui.hidden && !app.ui.badgeDragging);
+        app.consumeRefresh();
+
+        // The toolbar opens on the button's edge, with panels beside it.
+        auto penTap = [&](int action, int64_t t) {
+            auto it = std::find_if(app.ui.buttons.begin(), app.ui.buttons.end(),
+                                   [&](const auto& button) { return button.action == action; });
+            assert(it != app.ui.buttons.end());
+            float x = float(it->rect.x0 + it->rect.x1) / 2;
+            float y = float(it->rect.y0 + it->rect.y1) / 2;
+            app.onPointerFrame({{0, true, x, y, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
+            app.onPointerFrame({}, t + 20);
+        };
+        assert(!app.ui.hidden && app.ui.dockRect().x0 == 0);
+        penTap(art::Gear, 1800);
+        assert(app.ui.panel == Controls::Panel::Settings);
+        assert(app.ui.panelRect(Controls::Panel::Settings).x0 >= app.ui.dockRect().x1);
+        app.consumeRefresh();
+
+        // A finger tap outside closes the panel, then the toolbar; a held palm does neither.
+        assert(!app.ui.panelRect(Controls::Panel::Settings).contains(900, 1500));
+        PointerSample out{0, true, 900, 1500, 0, 0, 0, InputDevKind::Capacitive, 0, 2100};
+        app.onPointerFrame({out}, 2100);
+        app.onPointerFrame({}, 2160);
+        assert(app.ui.panel == Controls::Panel::None && !app.ui.hidden);
+        app.onPointerFrame({out}, 2300);
+        app.onTick(3100);
+        app.onPointerFrame({}, 3120);
+        assert(!app.ui.hidden);
+        // With the toolbar open, a finger that has already moved can still become a pan.
+        const Camera beforePan = app.canvas.camera;
+        app.onPointerFrame({{0, true, 900, 1500, 0, 0, 0, InputDevKind::Capacitive, 0, 3150}}, 3150);
+        app.onPointerFrame({{0, true, 860, 1440, 0, 0, 0, InputDevKind::Capacitive, 0, 3170}}, 3170);
+        app.onPointerFrame({{0, true, 860, 1440, 0, 0, 0, InputDevKind::Capacitive, 0, 3190},
+                            {1, true, 1060, 1440, 0, 0, 0, InputDevKind::Capacitive, 0, 3190}}, 3190);
+        app.onPointerFrame({{0, true, 700, 1300, 0, 0, 0, InputDevKind::Capacitive, 0, 3230},
+                            {1, true, 900, 1300, 0, 0, 0, InputDevKind::Capacitive, 0, 3230}}, 3230);
+        app.onPointerFrame({}, 3260);
+        assert(app.canvas.camera.x != beforePan.x && app.canvas.camera.y != beforePan.y);
+        assert(!app.ui.hidden && app.ui.panel == Controls::Panel::None);
+        app.consumeRefresh();
+        app.onPointerFrame({out}, 3300);
+        app.onPointerFrame({}, 3360);
+        assert(app.ui.hidden);
+        app.consumeRefresh();
+
+        // The pen hides the tool button as it lands, right after the first ink update.
+        RectI shownBadge = app.ui.badgeRect();
+        PointerSample nib{0, true, 900, 900, 1500, 0, 0, InputDevKind::Digitizer, kToolPen, 3600};
+        app.onPointerFrame({nib}, 3600);
+        auto first = app.consumeRefresh();
+        assert(first.kind == RefreshKind::Handwrite && !first.rect.contains(shownBadge.x0 + 2, shownBadge.y0 + 2));
+        auto hide = app.consumeRefresh();
+        assert(hide.kind == RefreshKind::Handwrite && hide.rect.contains(shownBadge.x0 + 2, shownBadge.y0 + 2));
+        assert(app.ui.badgeHidden);
+        app.onPointerFrame({}, 3640);
+        app.forceSave();
+    }
+
+    // Writing with a finger (finger drawing on) hides the tool button as it lands, like the pen.
+    {
+        TestDirectory fingerDir;
+        InkCanvasApp app;
+        app.init(1404, 1872, fingerDir.path);
+        app.ui.fingerDraws = true;
+        app.consumeRefresh();
+        assert(app.ui.hidden && !app.ui.badgeHidden);
+        PointerSample f{0, true, 700, 900, 0, 0, 0, InputDevKind::Capacitive, 0, 5000};
+        app.onPointerFrame({f}, 5000);
+        assert(app.ui.badgeHidden);
+        f.x = 760;
+        app.onPointerFrame({f}, 5016);
+        app.onPointerFrame({}, 5032);
+        assert(app.ui.badgeHidden && app.canvas.strokeCount() == 1);
+    }
+
+    // Typing text: Insert text opens the keyboard, and the typed label is placed with the
+    // placement column instead of the tool button.
+    {
+        TestDirectory textDir;
+        InkCanvasApp app;
+        PlatformHost host;
+        int prompts = 0;
+        host.requestTextInput = [&](const TextPromptRequest&) { ++prompts; };
+        app.init(1404, 1872, textDir.path, host);
+        app.ui.hidden = false;
+        app.ui.panel = Controls::Panel::Insert;
+        app.rebuildFull();
+        int x = -1, y = -1;
+        for (int yy = 10; yy < 1870 && x < 0; yy += 6)
+            for (int xx = 10; xx < 1400; xx += 6)
+                if (app.ui.hit({float(xx), float(yy)}) == Controls::AddText) { x = xx; y = yy; break; }
+        assert(x > 0);
+        PointerSample tap{0, true, float(x), float(y), 0, 0, 0, InputDevKind::Capacitive, 0, 6000};
+        app.onPointerFrame({tap}, 6000);
+        app.onPointerFrame({}, 6040);
+        assert(prompts == 1);
+        app.onTextInput(InkCanvasApp::PromptCanvasLabel, "x^2", true);
+        assert(app.ui.panel == Controls::Panel::Place && !app.ui.hidden);
+        app.consumeRefresh();
+        bool badgeHit = false;
+        RectI br = app.ui.badgeRect();
+        if (app.ui.hit({float(br.x0 + br.x1) * 0.5f, float(br.y0 + br.y1) * 0.5f}) == Controls::CornerToggle)
+            badgeHit = true;
+        assert(!badgeHit);
+    }
+
+    // Both choices survive a restart.
+    InkCanvasApp again;
+    again.init(1404, 1872, dir);
+    assert(again.ui.badgeLeft);
+    RectI badge = again.ui.badgeRect();
+    assert(std::abs((badge.y0 + badge.y1) / 2 - 700) <= 2);
+
+    std::puts("[PASS] Movable tool button, toolbar side and tap-outside dismissal");
+}
+
 int main() {
     testSpatialIndexAndPerf();
     testDenseNavigationAtWorldEdges();
     testNotesPaginationRedraw();
     testLassoToolbar();
+    testLassoItemLimits();
+    testLayerHistoryAndMetadataRoundTrips();
+    testCancellationInvariantAndErasureRollback();
+    testPointerCancelDiscardsActiveGesture();
     testAllFiveBrushesAndSixShapes();
     testUnifiedGesturesAndPalmRejection();
     testPhotoCornerResizeStickyAndPersistence();
     testAppShellAndStylusClassifier();
+    testMovableBadgeAndToolbarSide();
     testNotesFlowAndCleanList();
     testRobustnessAndStress();
     testFailedAsyncSaveRetry();

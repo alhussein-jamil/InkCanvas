@@ -9,6 +9,7 @@ namespace inkcanvas {
 
 // Payloads are immutable and shared across moves, resizes and undo history.
 struct BoardItem {
+    static constexpr float kMaxScale = 512.0f;
     Vec2 origin{};
     float scale = 1;
     std::string text;
@@ -56,22 +57,31 @@ struct BoardItem {
         const uint32_t stepY = (static_cast<uint32_t>(bh) << 16) / static_cast<uint32_t>(boxH);
         uint32_t v = static_cast<uint32_t>(y0 - box.y0) * stepY;
         const uint32_t uStart = static_cast<uint32_t>(x0 - box.x0) * stepX;
+        int previousSy = -1;
 
         for (int y = y0; y < y1; ++y, v += stepY) {
             int sy = std::min(bh - 1, static_cast<int>(v >> 16));
             const uint8_t* src = bitmap->pixels.data() + static_cast<size_t>(sy) * bw;
             uint8_t* row = dst.pixels.data() + static_cast<size_t>(y) * dst.width;
             if (opaque && boxW == bw) {
-                std::memcpy(row + x0, src + (x0 - box.x0), static_cast<size_t>(x1 - x0));
+                if (sy == previousSy) {
+                    std::memcpy(row + x0, row - dst.width + x0, static_cast<size_t>(x1 - x0));
+                } else {
+                    std::memcpy(row + x0, src + (x0 - box.x0), static_cast<size_t>(x1 - x0));
+                }
+                previousSy = sy;
                 continue;
             }
             uint32_t u = uStart;
-            if (opaque) {
+            if (opaque && sy == previousSy) {
+                std::memcpy(row + x0, row - dst.width + x0, static_cast<size_t>(x1 - x0));
+            } else if (opaque) {
                 for (int x = x0; x < x1; ++x, u += stepX) row[x] = src[u >> 16];
             } else {
                 for (int x = x0; x < x1; ++x, u += stepX)
                     row[x] = std::min(row[x], src[u >> 16]);
             }
+            if (opaque) previousSy = sy;
         }
     }
 };

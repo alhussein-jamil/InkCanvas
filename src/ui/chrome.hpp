@@ -18,12 +18,16 @@ struct NativeLabel {
     bool selected = false;
 };
 
-// Scale the shared UI from the bottom edge of the screen.
+// Scale the shared UI. A layout maps virtual units to screen pixels: by default
+// x is centered on the screen and y counts up from the bottom edge. A layout can
+// also be anchored elsewhere, for the side toolbar and the panels beside it.
 struct UiLayout {
     int width = 0;
     int height = 0;
     int span = 1404;
     float scale = 1.0f;
+    int ox = 0; // Screen offset applied after scaling; zero for the default bottom anchor.
+    int oy = 0;
 
     void resize(int w, int h) {
         if (width == w && height == h) return;
@@ -35,9 +39,18 @@ struct UiLayout {
     }
 
     int px(int units) const { return int(std::lround(units * scale)); }
-    int x(int u) const { return width / 2 + px(u - span / 2); }
-    int y(int v) const { return height + px(v); }
-    int topY(int v) const { return px(v); }
+    int x(int u) const { return width / 2 + px(u - span / 2) + ox; }
+    int y(int v) const { return height + px(v) + oy; }
+    int topY(int v) const { return px(v) + oy; }
+
+    // The same scale, with the virtual point (u, v) at the screen pixel (sx, sy).
+    UiLayout anchored(int u, int v, int sx, int sy) const {
+        UiLayout l = *this;
+        l.ox = l.oy = 0;
+        l.ox = sx - l.x(u);
+        l.oy = sy - l.y(v);
+        return l;
+    }
     RectI rect(RectI r) const { return {x(r.x0), y(r.y0), x(r.x1), y(r.y1)}; }
     RectI topRect(RectI r) const { return {x(r.x0), topY(r.y0), x(r.x1), topY(r.y1)}; }
 };
@@ -116,6 +129,7 @@ public:
         buttons.clear();
         nativeLabels.clear();
         layout.resize(w, h);
+        layout.ox = layout.oy = 0;
         if (prepareAtlas) {
             int side = std::max(1, layout.px(iconUnits));
             icons.prepare(art::masks, art::Count, 48, 48, side, side);
@@ -124,13 +138,25 @@ public:
         }
     }
 
-    void endFrame() {
-        for (auto& b : buttons) b.rect = layout.rect(b.rect);
-        for (auto& l : nativeLabels) l.rect = layout.rect(l.rect);
-    }
+    // Draw with another layout until the returned scope ends.
+    class LayoutScope {
+    public:
+        LayoutScope(UiLayout& target, const UiLayout& next) : target_(target), saved_(target) { target_ = next; }
+        ~LayoutScope() { target_ = saved_; }
+        LayoutScope(const LayoutScope&) = delete;
+        LayoutScope& operator=(const LayoutScope&) = delete;
 
-    void addHit(RectI virtualRect, int action) {
-        buttons.push_back({virtualRect, action});
+    private:
+        UiLayout& target_;
+        UiLayout saved_;
+    };
+    [[nodiscard]] LayoutScope withLayout(const UiLayout& next) { return LayoutScope(layout, next); }
+
+    // Hit targets and labels are stored in screen pixels, mapped by the layout in use.
+    void addHit(RectI virtualRect, int action) { buttons.push_back({layout.rect(virtualRect), action}); }
+    void addScreenHit(RectI screenRect, int action) { buttons.push_back({screenRect, action}); }
+    void addLabel(RectI virtualRect, std::string title, bool selected = false) {
+        nativeLabels.push_back({layout.rect(virtualRect), std::move(title), selected});
     }
 
     void stamp(Surface8& s, int x, int y, int i, bool inverse = false, bool dimmed = false) const {
@@ -208,7 +234,7 @@ public:
     }
 
     void button(Surface8& s, int x, int y, int w, int id, const std::string& txt, bool inverse = false) {
-        buttons.push_back({{x - w / 2, y - 40, x + w / 2, y + 40}, id});
+        addHit({x - w / 2, y - 40, x + w / 2, y + 40}, id);
         box(s, {x - w / 2 + 6, y - 32, x + w / 2 - 6, y + 32}, inverse, 14);
         label(s, x, y, txt, inverse);
     }
@@ -248,10 +274,7 @@ public:
             float r = std::max(1.2f, 2.2f * layout.scale);
             s.drawCapsule(float(cx - arm), float(cy - arm), r, float(cx + arm), float(cy + arm), r, 90);
             s.drawCapsule(float(cx + arm), float(cy - arm), r, float(cx - arm), float(cy + arm), r, 90);
-            // endFrame() expects hit targets measured from the bottom edge.
-            int vy0 = int(std::lround((screenR.y0 - layout.height) / layout.scale)) - 10;
-            int vy1 = int(std::lround((screenR.y1 - layout.height) / layout.scale)) + 10;
-            buttons.push_back({{center - half - 10, vy0, center + half + 10, vy1}, dismissAction});
+            addScreenHit(screenR.expanded(layout.px(10)), dismissAction);
         }
     }
 
