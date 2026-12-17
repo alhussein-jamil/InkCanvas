@@ -1,6 +1,6 @@
 {
   "goal_id": "complete-old-roadmap",
-  "status": "building",
+  "status": "completed",
   "iteration": 2,
   "builder_model": "mai-code-2-flash",
   "inspector_model": "mai-code-2-flash",
