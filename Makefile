@@ -7,8 +7,11 @@ CXXFLAGS_ARM    = $(CXXFLAGS_COMMON) -Wno-psabi -march=armv7-a -mtune=cortex-a55
                   -static-libstdc++ -static-libgcc -Wl,-z,noexecstack
 
 BUILD_DIR = build
+VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+DIST_DIR = $(BUILD_DIR)/dist
+DIST_NAME = InkCanvas-$(VERSION)-pb1030
 
-.PHONY: all test bench pb1030 qemu-test icons check-icons clean
+.PHONY: all test bench pb1030 qemu-test icons check-icons dist clean
 
 all: test pb1030 qemu-test check-icons
 
@@ -24,7 +27,7 @@ test: $(BUILD_DIR)
 	$(BUILD_DIR)/test_core
 
 pb1030: $(BUILD_DIR)
-	$(CXX_ARM) $(CXXFLAGS_ARM) src/platform/main_pocketbook.cpp src/notes/image.cpp -o $(BUILD_DIR)/InkCanvas.bin -ldl -lm
+	$(CXX_ARM) $(CXXFLAGS_ARM) -DINKCANVAS_VERSION='"$(VERSION)"' src/platform/main_pocketbook.cpp src/notes/image.cpp -o $(BUILD_DIR)/InkCanvas.bin -ldl -lm
 	arm-linux-gnueabihf-strip --strip-unneeded $(BUILD_DIR)/InkCanvas.bin
 	cp scripts/InkCanvas.app $(BUILD_DIR)/InkCanvas.app
 	chmod +x $(BUILD_DIR)/InkCanvas.app
@@ -51,6 +54,18 @@ icons:
 
 check-icons:
 	file assets/desktop_app_inkcanvas.bmp assets/desktop_app_inkcanvas_f.bmp
+
+# Device-root layout: extract onto the PocketBook USB storage root.
+dist: pb1030
+	rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)/root/applications/inkcanvas $(DIST_DIR)/root/applications/icons
+	cp $(BUILD_DIR)/InkCanvas.bin $(DIST_DIR)/root/applications/inkcanvas/
+	cp $(BUILD_DIR)/InkCanvas.app $(DIST_DIR)/root/applications/InkCanvas.app
+	cp assets/desktop_app_inkcanvas.bmp assets/desktop_app_inkcanvas_f.bmp $(DIST_DIR)/root/applications/icons/
+	cp README.md LICENSE assets/Lato-LICENSE.txt $(DIST_DIR)/root/applications/inkcanvas/
+	tar --sort=name --owner=0 --group=0 --numeric-owner --mtime=@$$(git log -1 --format=%ct 2>/dev/null || echo 0) \
+		-C $(DIST_DIR)/root -czf $(DIST_DIR)/$(DIST_NAME).tar.gz .
+	cd $(DIST_DIR) && sha256sum $(DIST_NAME).tar.gz > $(DIST_NAME).sha256
+	ls -lh $(DIST_DIR)/$(DIST_NAME).tar.gz
 
 clean:
 	rm -rf $(BUILD_DIR)

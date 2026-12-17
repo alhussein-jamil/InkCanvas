@@ -9,6 +9,10 @@
 #include <memory>
 #include <vector>
 
+#ifndef INKCANVAS_VERSION
+#define INKCANVAS_VERSION "dev"
+#endif
+
 namespace {
 
 using namespace inkcanvas;
@@ -301,7 +305,7 @@ int mainHandler(int type, int par1, int par2) {
                            : g_iv.UpdateEx               ? "UpdateEx(kUpdHandwrite)"
                            : g_iv.DynamicUpdateA2        ? "DynamicUpdateA2"
                                                          : "fallback";
-        std::fprintf(stderr, "InkCanvas: initial frame ready (%dx%d, hw=%s)\n", w, h, hwPath);
+        std::fprintf(stderr, "InkCanvas %s: initial frame ready (%dx%d, hw=%s)\n", INKCANVAS_VERSION, w, h, hwPath);
         std::fflush(stderr);
 
         if (g_iv.SetWeakTimer) {

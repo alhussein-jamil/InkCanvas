@@ -157,6 +157,25 @@ static void testLassoToolbar() {
         tap(Controls::LassoDone, 2200);
         assert(!app.canvas.hasSelection() && app.ui.panel == Controls::Panel::None);
         assert(app.canvas.strokeCount() == 2);
+
+        // Hardware undo while selected must drop the selection box.
+        select(2400);
+        app.onKey(24, 2600);
+        assert(!app.canvas.hasSelection() && app.ui.panel == Controls::Panel::None);
+        assert(app.canvas.redo());
+
+        // Dragging a selection refreshes only the moved area.
+        select(2800);
+        app.consumeRefresh();
+        float startX = app.canvas.selectionBounds().x0;
+        int64_t t = 3000;
+        for (float x = 300; x <= 360; x += 20, t += 20) {
+            app.onPointerFrame({{0, true, x, 400, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
+            auto r = app.consumeRefresh();
+            if (x > 300) assert(r.kind == RefreshKind::Fast && r.rect.width() < 500 && r.rect.height() < 200);
+        }
+        app.onPointerFrame({}, t);
+        assert(app.canvas.selectionBounds().x0 > startX + 50);
     }
     std::filesystem::remove_all(dir);
     std::puts("[PASS] Lasso toolbar duplicate, delete, done and undo/redo");
@@ -554,6 +573,16 @@ static void testNotesFlowAndCleanList() {
     assert(app.forceSave());
     assert(!std::filesystem::exists(dir + "/notebook_3.inkc"));
     assert(std::filesystem::exists(dir + "/notebook_4.inkc"));
+
+    // Opening an unreadable note reports the error instead of claiming it opened.
+    if (app.ui.panel != Controls::Panel::Menu)
+        assert(tapAction(art::Menu, 1640));
+    int corruptRow = -1;
+    for (int i = 0; i < int(app.ui.notes.size()); ++i)
+        if (app.ui.notes[i].id == "notebook_1") corruptRow = i;
+    assert(corruptRow >= 0 && tapAction(Controls::Note + corruptRow, 1660));
+    assert(app.ui.hint == "Could not read note.");
+    assert(tapAction(art::Menu, 1680));
 
     // Verify press-and-hold tooltip on dock icon (>= 450ms) + dismissable bubble
     assert(tapAction(art::Menu, 1700)); // close Notes panel -> dock visible

@@ -1,0 +1,38 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install ARMhf cross-toolchain & QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
+            qemu-user file python3
+
+      - name: Verify
+        run: ./scripts/build_pb1030.sh
+
+      - name: Package
+        run: make dist VERSION="${GITHUB_REF_NAME}"
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --verify-tag --generate-notes \
+            --title "InkCanvas ${GITHUB_REF_NAME}" \
+            build/dist/InkCanvas-${GITHUB_REF_NAME}-pb1030.tar.gz \
+            build/dist/InkCanvas-${GITHUB_REF_NAME}-pb1030.sha256

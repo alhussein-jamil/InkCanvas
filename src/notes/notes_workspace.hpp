@@ -580,18 +580,22 @@ private:
     void showBubble(std::string msg, int64_t now, int64_t durationMs = 2600) {
         ui.hint = std::move(msg);
         expire = (durationMs > 0) ? (now + durationMs) : 0;
-        RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
-        canvas.render(surface, topBand);
-        overlay();
-        pending.merge(RefreshKind::Fast, topBand);
+        refreshHintBand();
     }
 
     void clearBubble() {
         expire = 0;
         if (ui.hint.empty()) return;
         ui.hint.clear();
+        refreshHintBand();
+    }
+
+    void refreshHintBand() {
         RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
         canvas.render(surface, topBand);
+        // Shape previews restore from `background`; keep it free of stale bubbles.
+        if ((mode == Mode::Shape || awaitingEnd) && background.width == surface.width && background.height == surface.height)
+            canvas.render(background, topBand);
         overlay();
         pending.merge(RefreshKind::Fast, topBand);
     }
@@ -666,15 +670,15 @@ private:
         }
     }
 
-    void switchBoard(const std::string& name, bool create) {
-        if (!forceSave()) return;
+    bool switchBoard(const std::string& name, bool create) {
+        if (!forceSave()) return false;
         Canvas next;
         if (create) next.bg_template = canvas.bg_template;
         std::string target = data + "/" + name + ".inkc";
         bool ok = create ? Storage::saveNotebook(target, next) : Storage::loadNotebook(target, next);
         if (!ok) {
             ui.hint = create ? "Could not create note." : "Could not read note.";
-            return;
+            return false;
         }
         canvas = std::move(next);
         current = name;
@@ -687,6 +691,7 @@ private:
             ui.hint = "Created " + title(current);
             expire = lastInput + 1600;
         }
+        return true;
     }
 
     void openNextValidOrFallback() {
@@ -812,6 +817,12 @@ private:
 
         // Lasso selection toolbar actions
         if (old == Panel::Lasso) {
+            if (action != Controls::LassoDup && action != Controls::LassoDelete) {
+                // Any other action ends the selection so its box never lingers.
+                canvas.clearSelection();
+                rebuildFull();
+                if (action == Controls::LassoDone || action == Controls::Cancel || action < 0) return;
+            }
             if (action == Controls::LassoDup) {
                 canvas.duplicateSelection({36.0f / canvas.camera.zoom, 36.0f / canvas.camera.zoom});
                 ui.panel = Controls::Panel::Lasso;
@@ -825,12 +836,6 @@ private:
                 ui.panel = Controls::Panel::None;
                 ui.hint = "Deleted selection";
                 expire = lastInput + 1800;
-                rebuildFull();
-                return;
-            }
-            if (action == Controls::LassoDone || action == Controls::Cancel || action < 0) {
-                canvas.clearSelection();
-                ui.panel = Controls::Panel::None;
                 rebuildFull();
                 return;
             }
@@ -874,6 +879,7 @@ private:
                     ui.panel = Panel::Menu;
                     overlay();
                     pending.merge(RefreshKind::Fast, {0, ui.panelTop(Panel::Menu), surface.width, surface.height});
+                    if (hadHint) refreshHintBand();
                     return;
                 }
                 ui.confirmClear = false;
@@ -911,8 +917,8 @@ private:
 
         if (action >= Controls::Note) {
             int idx = action - Controls::Note;
-            if (idx >= 0 && idx < int(ui.notes.size()) && ui.notes[idx].id != current) {
-                switchBoard(ui.notes[idx].id, false);
+            if (idx >= 0 && idx < int(ui.notes.size()) && ui.notes[idx].id != current &&
+                switchBoard(ui.notes[idx].id, false)) {
                 ui.hint = "Opened " + title(current);
                 expire = lastInput + 2200;
             }
@@ -1047,6 +1053,7 @@ private:
                     ui.panel = Panel::Eraser;
                     overlay();
                     pending.merge(RefreshKind::Fast, {0, ui.panelTop(Panel::Eraser), surface.width, surface.height});
+                    if (hadHint) refreshHintBand();
                     return;
                 }
                 ui.confirmClear = false;
@@ -1117,6 +1124,11 @@ private:
                 switchBoard(unusedName(), true);
                 break;
             case Controls::Export: {
+                if (host_ && host_->presentImmediate) {
+                    ui.hint = "Exporting...";
+                    rebuildFull(RefreshKind::Fast);
+                    flushNow();
+                }
                 canvas.render(surface, {0, 0, surface.width, surface.height});
                 auto base = data + "/" + current;
                 bool ok = Storage::exportPDF(base + ".pdf", canvas) &&
@@ -1174,9 +1186,15 @@ private:
         if (mode == Mode::LassoDrag) {
             Vec2 dScreen = pos - last;
             if (dScreen.lengthSq() < 16.0f) return;
+            RectI dirty = screenBounds(canvas.selectionBounds()).expanded(8);
             canvas.translateSelection({dScreen.x / canvas.camera.zoom, dScreen.y / canvas.camera.zoom}, false);
             last = pos;
-            rebuildFull(RefreshKind::Fast);
+            // Redraw only the old and new selection areas, not the whole screen per move.
+            dirty.include(screenBounds(canvas.selectionBounds()).expanded(8));
+            dirty = dirty.clipped(surface.width, surface.height);
+            canvas.render(surface, dirty);
+            overlay();
+            pending.merge(RefreshKind::Fast, dirty);
             return;
         }
         if (mode == Mode::Button || mode == Mode::Ignore) return;

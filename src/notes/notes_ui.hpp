@@ -61,11 +61,11 @@ public:
         LassoDelete,
         LassoDone,
         ClearCanvas,
-        // Dynamic lists (non-overlapping ranges for up to 1000 notes)
+        // Dynamic lists (non-overlapping ranges, wide enough for any note count)
         File = 200,
         Note = 1000,
-        RenameRow = 2000,
-        DeleteRow = 3000
+        RenameRow = 1 << 24,
+        DeleteRow = 2 << 24
     };
 
     enum class Panel {

@@ -9,6 +9,10 @@ DATA_DIR="/mnt/ext1/InkCanvas"
 LOG_FILE="${DATA_DIR}/launch.log"
 
 mkdir -p "${DATA_DIR}" || exit 1
+# Keep the diagnostic log bounded on user storage.
+if [ -f "${LOG_FILE}" ] && [ "$(wc -c <"${LOG_FILE}")" -gt 262144 ]; then
+    tail -c 65536 "${LOG_FILE}" >"${LOG_FILE}.tmp" && mv -f "${LOG_FILE}.tmp" "${LOG_FILE}"
+fi
 exec >>"${LOG_FILE}" 2>&1
 echo "=== InkCanvas launch $(date) ==="
 
