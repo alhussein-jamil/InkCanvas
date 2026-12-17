@@ -14,7 +14,18 @@
 #include <sstream>
 #include <string>
 #include <thread>
+#include <string_view>
 #include <vector>
+#include <unordered_set>
+
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/resource.h>
+#include <sys/syscall.h>
+#endif
 
 namespace inkcanvas {
 
@@ -24,135 +35,259 @@ public:
     static constexpr uint32_t kMagic = 0x434B4E49u; // "INKC"
     static constexpr uint32_t kVersion = 1;
     static constexpr uint32_t kThumbMagic = 0x544B4E49u; // "INKT"
+    static constexpr uint32_t kMaxStrokePoints = 1000000;
+    static constexpr uint32_t kMaxStrokes = 2000000;
+    static constexpr float kMaxCoord = 1e8f;
     static constexpr int kThumbW = 180;
     static constexpr int kThumbH = 240;
 
-    // Atomic text write (temp + flush + rename) so power loss never truncates metadata on FAT32
+    static bool saneCoord(float v) { return std::isfinite(v) && std::abs(v) < kMaxCoord; }
+
+    // Temp file + fsync + rename, so a power cut leaves either the old or the new file.
+    class AtomicFile {
+    public:
+        explicit AtomicFile(const std::string& path) : path_(path), tmp_(path + ".tmp") {
+            std::error_code ec;
+            std::filesystem::path p(path);
+            if (p.has_parent_path()) std::filesystem::create_directories(p.parent_path(), ec);
+            ::unlink(tmp_.c_str());
+            fd_ = ::open(tmp_.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+#ifdef O_NOFOLLOW
+                                   | O_NOFOLLOW
+#endif
+                                   , 0644);
+        }
+        AtomicFile(const AtomicFile&) = delete;
+        AtomicFile& operator=(const AtomicFile&) = delete;
+        ~AtomicFile() {
+            if (fd_ >= 0) {
+                ::close(fd_);
+                ::unlink(tmp_.c_str());
+            }
+        }
+
+        bool write(const void* data, size_t n) {
+            auto* p = static_cast<const char*>(data);
+            while (fd_ >= 0 && n > 0) {
+                ssize_t w = ::write(fd_, p, n);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) return ok_ = false;
+                p += w;
+                n -= size_t(w);
+            }
+            return ok_ = ok_ && fd_ >= 0;
+        }
+        bool write(std::string_view s) { return write(s.data(), s.size()); }
+
+        bool commit() {
+            if (fd_ < 0) return false;
+            int sync = ::fsync(fd_);
+            bool fsyncSupported = sync == 0;
+            if (sync != 0) {
+                fsyncSupported = (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EROFS);
+            }
+            bool good = ok_ && fsyncSupported;
+            good = (::close(fd_) == 0) && good;
+            fd_ = -1;
+            if (!good || ::rename(tmp_.c_str(), path_.c_str()) != 0) {
+                ::unlink(tmp_.c_str());
+                return false;
+            }
+            // Persist the rename itself; best effort because some filesystems reject directory fsync.
+            std::string dir = std::filesystem::path(path_).parent_path().string();
+            int dfd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (dfd >= 0) {
+                ::fsync(dfd);
+                ::close(dfd);
+            }
+            return true;
+        }
+
+    private:
+        std::string path_, tmp_;
+        int fd_ = -1;
+        bool ok_ = true;
+    };
+
     static bool writeTextAtomic(const std::string& path, const std::string& content) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::path p(path);
-        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-        std::string tmp = path + ".tmp";
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        out.write(content.data(), static_cast<std::streamsize>(content.size()));
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            fs::remove(tmp, ec);
-            return false;
-        }
-        out.close();
-        fs::rename(tmp, path, ec);
-        if (ec) {
-            fs::remove(tmp, ec);
-            return false;
-        }
-        return true;
+        AtomicFile out(path);
+        return out.write(content) && out.commit();
     }
 
-    static bool saveNotebook(const std::string& path, const Canvas& canvas) {
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::path p(path);
-        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
+    // Everything up to and including the stroke table, plus shared immutable item payloads.
+    // Building it is a flat copy, cheap enough for the UI thread; the worker does the I/O.
+    struct NotebookSnapshot {
+        std::string head;
+        std::vector<BoardItem> items;
+        bool valid = true;
+    };
 
-        std::string tmp_path = path + ".tmp";
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-
-        auto writePod = [&](const auto& v) {
-            out.write(reinterpret_cast<const char*>(&v), sizeof(v));
-        };
-
-        writePod(kMagic);
-        writePod(canvas.items.empty() ? kVersion : 2u);
-        writePod(canvas.camera.x);
-        writePod(canvas.camera.y);
-        writePod(canvas.camera.zoom);
-        uint8_t tpl = static_cast<uint8_t>(canvas.bg_template);
-        writePod(tpl);
-
-        // Bookmarks
-        uint32_t bm_count = static_cast<uint32_t>(canvas.bookmarks.size());
-        writePod(bm_count);
+    static NotebookSnapshot snapshot(const Canvas& canvas) {
+        NotebookSnapshot snap;
+        snap.items = canvas.items;
+        if (canvas.bookmarks.size() > 1024 || canvas.strokeCount() > kMaxStrokes ||
+            !saneCoord(canvas.camera.x) || !saneCoord(canvas.camera.y) ||
+            !std::isfinite(canvas.camera.zoom) ||
+            canvas.camera.zoom < Camera::kMinZoom || canvas.camera.zoom > Camera::kMaxZoom ||
+            canvas.items.size() > Canvas::maxItems) {
+            snap.valid = false;
+            return snap;
+        }
         for (const auto& bm : canvas.bookmarks) {
-            uint32_t nlen = static_cast<uint32_t>(bm.name.size());
-            writePod(nlen);
-            if (nlen) out.write(bm.name.data(), nlen);
-            writePod(bm.cam_x);
-            writePod(bm.cam_y);
-            writePod(bm.zoom);
+            if (bm.name.size() > 512 || !saneCoord(bm.cam_x) || !saneCoord(bm.cam_y) ||
+                !std::isfinite(bm.zoom)) {
+                snap.valid = false;
+                return snap;
+            }
+        }
+        size_t itemPixels = 0;
+        for (const auto& item : canvas.items) {
+            if (!item.bitmap || item.text.size() > 512 ||
+                !saneCoord(item.origin.x) || !saneCoord(item.origin.y) ||
+                !std::isfinite(item.scale) || item.scale <= 0.0f || item.scale > 512.0f) {
+                snap.valid = false;
+                return snap;
+            }
+            itemPixels += item.bitmap->pixels.size();
+            if (itemPixels > Canvas::maxPixels) {
+                snap.valid = false;
+                return snap;
+            }
         }
 
-        // Strokes in stable ascending ID draw order
+        // Strokes in stable ascending ID draw order: validate and count points in a single pass.
         std::vector<uint32_t> ordered_ids = canvas.strokeOrder();
-        if (!std::is_sorted(ordered_ids.begin(), ordered_ids.end())) {
+        if (!std::is_sorted(ordered_ids.begin(), ordered_ids.end()))
             std::sort(ordered_ids.begin(), ordered_ids.end());
-        }
-        uint32_t scount = static_cast<uint32_t>(ordered_ids.size());
-        writePod(scount);
+
+        size_t points = 0;
+        uint32_t validStrokes = 0;
         for (uint32_t id : ordered_ids) {
             const Stroke* s = canvas.findStroke(id);
             if (!s) continue;
-            writePod(s->id);
-            uint8_t tool = static_cast<uint8_t>(s->tool);
-            writePod(tool);
-            writePod(s->gray);
-            writePod(s->base_width);
-            uint32_t pcount = static_cast<uint32_t>(s->points.size());
-            writePod(pcount);
-            if (pcount > 0) {
-                out.write(reinterpret_cast<const char*>(s->points.data()),
-                          static_cast<std::streamsize>(pcount * sizeof(StrokePoint)));
+            if (s->id == 0 || s->points.size() > kMaxStrokePoints ||
+                !std::isfinite(s->base_width) || s->base_width <= 0.0f || s->base_width > 128.0f) {
+                snap.valid = false;
+                return snap;
             }
-        }
-
-        // Preserve the original format for ink-only notes. Embedded pixels
-        // keep imported references portable when their source is removed.
-        if (!canvas.items.empty()) {
-            writePod(uint32_t(canvas.items.size()));
-            for (const auto& item : canvas.items) {
-                writePod(item.origin.x);
-                writePod(item.origin.y);
-                writePod(item.scale);
-                writePod(uint32_t(item.text.size()));
-                if (!item.text.empty()) out.write(item.text.data(), item.text.size());
-                else {
-                    writePod(uint32_t(item.bitmap->width));
-                    writePod(uint32_t(item.bitmap->height));
-                    out.write(reinterpret_cast<const char*>(item.bitmap->pixels.data()), item.bitmap->pixels.size());
+            for (const auto& pt : s->points) {
+                if (!saneCoord(pt.x) || !saneCoord(pt.y)) {
+                    snap.valid = false;
+                    return snap;
                 }
             }
+            points += s->points.size();
+            ++validStrokes;
         }
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            fs::remove(tmp_path, ec);
-            return false;
+
+        std::string& out = snap.head;
+        out.reserve(64 + size_t(validStrokes) * 14 + points * sizeof(StrokePoint));
+        auto put = [&](const auto& v) { out.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+
+        put(kMagic);
+        put(canvas.items.empty() ? kVersion : 2u);
+        put(canvas.camera.x);
+        put(canvas.camera.y);
+        put(canvas.camera.zoom);
+        put(static_cast<uint8_t>(canvas.bg_template));
+        put(static_cast<uint32_t>(canvas.bookmarks.size()));
+        for (const auto& bm : canvas.bookmarks) {
+            put(static_cast<uint32_t>(bm.name.size()));
+            out += bm.name;
+            put(bm.cam_x);
+            put(bm.cam_y);
+            put(bm.zoom);
         }
-        out.close();
-        if (!out) {
-            fs::remove(tmp_path, ec);
-            return false;
+
+        put(validStrokes);
+        for (uint32_t id : ordered_ids) {
+            const Stroke* s = canvas.findStroke(id);
+            if (!s) continue;
+            put(s->id);
+            put(static_cast<uint8_t>(s->tool));
+            put(s->gray);
+            put(s->base_width);
+            put(static_cast<uint32_t>(s->points.size()));
+            out.append(reinterpret_cast<const char*>(s->points.data()), s->points.size() * sizeof(StrokePoint));
         }
-        fs::rename(tmp_path, path, ec);
-        if (ec) {
-            fs::remove(tmp_path, ec);
-            return false;
+        return snap;
+    }
+
+    static bool writeSnapshot(const std::string& path, const NotebookSnapshot& snap) {
+        if (!snap.valid) return false;
+        AtomicFile out(path);
+        out.write(snap.head);
+        // Preserve the original format for ink-only notes. Embedded pixels
+        // keep imported references portable when their source is removed.
+        if (!snap.items.empty()) {
+            std::string meta;
+            auto put = [&](const auto& v) { meta.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+            put(uint32_t(snap.items.size()));
+            for (const auto& item : snap.items) {
+                put(item.origin.x);
+                put(item.origin.y);
+                put(item.scale);
+                put(uint32_t(item.text.size()));
+                if (!item.text.empty()) {
+                    meta += item.text;
+                    continue;
+                }
+                put(uint32_t(item.bitmap->width));
+                put(uint32_t(item.bitmap->height));
+                out.write(meta);
+                meta.clear();
+                out.write(item.bitmap->pixels.data(), item.bitmap->pixels.size());
+            }
+            out.write(meta);
         }
-        return true;
+        return out.commit();
+    }
+
+    static bool saveNotebook(const std::string& path, const Canvas& canvas) {
+        return writeSnapshot(path, snapshot(canvas));
+    }
+
+    static bool readFile(const std::string& path, std::string& out, size_t maxBytes) {
+        int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st {};
+        bool ok = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                  st.st_size >= 0 && uint64_t(st.st_size) <= maxBytes;
+        if (ok) {
+            out.resize(size_t(st.st_size));
+            size_t got = 0;
+            while (got < out.size()) {
+                ssize_t r = ::read(fd, out.data() + got, out.size() - got);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                got += size_t(r);
+            }
+            out.resize(got);
+        }
+        ::close(fd);
+        return ok;
     }
 
     static bool loadNotebook(const std::string& path, Canvas& canvas) {
-        std::ifstream in(path, std::ios::binary);
-        if (!in) return false;
+        std::string bytes;
+        // Bounded by the format limits below: 64 images of <= 12 MiB pixels plus ink.
+        if (!readFile(path, bytes, size_t(1) << 30)) return false;
+        return parseNotebook(bytes, canvas, true);
+    }
 
-        auto readPod = [&](auto& v) -> bool {
-            in.read(reinterpret_cast<char*>(&v), sizeof(v));
-            return in.good();
+    // Parses bytes written by snapshot()/writeSnapshot(). Every count is checked
+    // against the remaining input before allocating, so corrupt files fail cleanly.
+    static bool parseNotebook(std::string_view bytes, Canvas& canvas, bool withItems) {
+        size_t pos = 0;
+        auto read = [&](void* dst, size_t n) {
+            if (n > bytes.size() - pos) return false;
+            std::memcpy(dst, bytes.data() + pos, n);
+            pos += n;
+            return true;
         };
+        auto readPod = [&](auto& v) { return read(&v, sizeof(v)); };
+        auto left = [&] { return bytes.size() - pos; };
+        auto sane = [](float v) { return saneCoord(v); };
 
         uint32_t magic = 0, version = 0;
         if (!readPod(magic) || magic != kMagic) return false;
@@ -162,7 +297,7 @@ public:
         if (!readPod(canvas.camera.x) || !readPod(canvas.camera.y) || !readPod(canvas.camera.zoom)) {
             return false;
         }
-        if (!std::isfinite(canvas.camera.x) || !std::isfinite(canvas.camera.y) || !std::isfinite(canvas.camera.zoom)) {
+        if (!sane(canvas.camera.x) || !sane(canvas.camera.y) || !std::isfinite(canvas.camera.zoom)) {
             return false;
         }
         canvas.camera.zoom = std::clamp(canvas.camera.zoom, Camera::kMinZoom, Camera::kMaxZoom);
@@ -176,55 +311,53 @@ public:
         for (uint32_t i = 0; i < bm_count; ++i) {
             Bookmark bm;
             uint32_t nlen = 0;
-            if (!readPod(nlen) || nlen > 512) return false;
-            bm.name.resize(nlen);
-            if (nlen) in.read(bm.name.data(), nlen);
+            if (!readPod(nlen) || nlen > 512 || nlen > left()) return false;
+            bm.name.assign(bytes.data() + pos, nlen);
+            pos += nlen;
             if (!readPod(bm.cam_x) || !readPod(bm.cam_y) || !readPod(bm.zoom)) return false;
-            if (!std::isfinite(bm.cam_x) || !std::isfinite(bm.cam_y) || !std::isfinite(bm.zoom)) return false;
+            if (!sane(bm.cam_x) || !sane(bm.cam_y) || !std::isfinite(bm.zoom)) return false;
             bm.zoom = std::clamp(bm.zoom, Camera::kMinZoom, Camera::kMaxZoom);
             canvas.bookmarks.push_back(std::move(bm));
         }
 
         uint32_t scount = 0;
-        if (!readPod(scount) || scount > 2000000) return false;
+        if (!readPod(scount) || scount > kMaxStrokes) return false;
+        std::unordered_set<uint32_t> seen_ids;
+        seen_ids.reserve(scount);
         for (uint32_t i = 0; i < scount; ++i) {
             Stroke s;
             uint8_t tool = 0;
             uint32_t pcount = 0;
             if (!readPod(s.id) || !readPod(tool) || !readPod(s.gray) ||
-                !readPod(s.base_width) || !readPod(pcount) || pcount > 1000000 ||
+                !readPod(s.base_width) || !readPod(pcount) || pcount > kMaxStrokePoints ||
+                size_t(pcount) * sizeof(StrokePoint) > left() ||
                 tool > static_cast<uint8_t>(ToolType::Marker) ||
                 !std::isfinite(s.base_width) || s.base_width <= 0.0f) {
                 return false;
             }
             s.base_width = std::clamp(s.base_width, 0.2f, 128.0f);
             s.tool = static_cast<ToolType>(tool);
+            if (s.id == 0 || !seen_ids.insert(s.id).second) return false;
             s.points.resize(pcount);
-            if (pcount > 0) {
-                in.read(reinterpret_cast<char*>(s.points.data()),
-                        static_cast<std::streamsize>(pcount * sizeof(StrokePoint)));
-                if (!in.good()) return false;
-                for (const auto& pt : s.points) {
-                    if (!std::isfinite(pt.x) || !std::isfinite(pt.y)) return false;
-                }
-            }
+            read(s.points.data(), size_t(pcount) * sizeof(StrokePoint));
+            for (const auto& pt : s.points)
+                if (!sane(pt.x) || !sane(pt.y)) return false;
             canvas.addStroke(std::move(s), false);
         }
-        if (version == 2) {
+        if (version == 2 && withItems) {
             uint32_t count;
             if (!readPod(count) || count > Canvas::maxItems) return false;
             size_t pixels = 0;
             for (uint32_t i = 0; i < count; ++i) {
                 BoardItem item;
-                uint32_t bytes;
+                uint32_t nbytes;
                 if (!readPod(item.origin.x) || !readPod(item.origin.y) || !readPod(item.scale) ||
-                    !readPod(bytes) || bytes > 512 || !std::isfinite(item.origin.x) ||
-                    !std::isfinite(item.origin.y) || !std::isfinite(item.scale) ||
-                    !(std::abs(item.origin.x) < 1e8f) || !(std::abs(item.origin.y) < 1e8f) ||
-                    !(item.scale > 0 && item.scale <= 512)) return false;
-                if (bytes) {
-                    item.text.resize(bytes);
-                    if (!in.read(item.text.data(), bytes)) return false;
+                    !readPod(nbytes) || nbytes > 512 || !sane(item.origin.x) || !sane(item.origin.y) ||
+                    !std::isfinite(item.scale) || !(item.scale > 0 && item.scale <= 512)) return false;
+                if (nbytes) {
+                    if (nbytes > left()) return false;
+                    item.text.assign(bytes.data() + pos, nbytes);
+                    pos += nbytes;
                     if (item.text.rfind("[S]", 0) == 0) item.text = item.text.substr(3);
                     item.bitmap = labelBitmap(item.text);
                     if (!item.bitmap) return false;
@@ -232,14 +365,14 @@ public:
                 } else {
                     uint32_t w, h;
                     if (!readPod(w) || !readPod(h) || !w || !h || w > 1792 || h > 1792) return false;
-                    pixels += w*h;
-                    if (pixels > Canvas::maxPixels) return false;
+                    pixels += size_t(w) * h;
+                    if (pixels > Canvas::maxPixels || size_t(w) * h > left()) return false;
                     auto image = std::make_shared<Surface8>();
-                    image->resize(w, h);
-                    if (!in.read(reinterpret_cast<char*>(image->pixels.data()), w*h)) return false;
+                    image->resize(int(w), int(h));
+                    read(image->pixels.data(), size_t(w) * h);
                     item.bitmap = image;
                 }
-                if (pixels > Canvas::maxPixels) return false;
+                if (!item.text.empty() && pixels > Canvas::maxPixels) return false;
                 canvas.items.push_back(std::move(item));
             }
         }
@@ -256,12 +389,7 @@ public:
             bb.x0 -= 32.0f; bb.y0 -= 32.0f;
             bb.x1 += 32.0f; bb.y1 += 32.0f;
         }
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        std::string tmp_path = path + ".tmp";
-        std::ofstream out(tmp_path, std::ios::trunc);
-        if (!out) return false;
-
+        std::ostringstream out;
         out << std::fixed << std::setprecision(1);
         out << "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\""
             << bb.x0 << " " << bb.y0 << " " << bb.width() << " " << bb.height()
@@ -336,43 +464,18 @@ public:
         emitPass(true);
         emitPass(false);
         out << "</svg>\n";
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        out.close();
-        fs::rename(tmp_path, path, ec);
-        if (ec) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        return true;
+        if (!out.good()) return false;
+        AtomicFile file(path);
+        return file.write(out.view()) && file.commit();
     }
 
-    // Zero-dependency 8-bit grayscale PNG exporter (atomic write via .tmp + rename)
+    // Zero-dependency 8-bit grayscale PNG exporter (atomic fsync + rename)
     static bool exportPNG(const std::string& path, const Surface8& surf) {
         if (surf.width <= 0 || surf.height <= 0 || surf.pixels.empty()) return false;
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        std::string tmp_path = path + ".tmp";
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-        bool ok = writePNG(out, surf);
-        out.flush();
-        ok = ok && out.good();
-        out.close();
-        if (!ok) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        fs::rename(tmp_path, path, ec);
-        if (ec) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        return true;
+        std::ostringstream out;
+        if (!writePNG(out, surf)) return false;
+        AtomicFile file(path);
+        return file.write(out.view()) && file.commit();
     }
 
     static bool writePNG(std::ostream& out, const Surface8& surf) {
@@ -438,7 +541,7 @@ public:
         idat.push_back(0x78); // CMF
         idat.push_back(0x01); // FLG (no dict, fastest)
 
-        uint32_t adler_a = 1, adler_b = 0;
+        uint64_t adler_a = 1, adler_b = 0;
         // Reduce in blocks small enough to prevent 32-bit overflow.
         for (size_t i = 0; i < raw.size();) {
             size_t end = std::min(raw.size(), i + 5552);
@@ -465,7 +568,8 @@ public:
                         raw.begin() + static_cast<std::ptrdiff_t>(offset + chunk));
             offset += chunk;
         }
-        writeBE32(idat, (adler_b << 16) | adler_a);
+        writeBE32(idat, (static_cast<uint32_t>(adler_b & 65535u) << 16) |
+                       static_cast<uint32_t>(adler_a & 65535u));
         writeChunk("IDAT", idat);
         writeChunk("IEND", {});
         return out.good();
@@ -480,11 +584,12 @@ public:
         std::vector<Entry> entries;
         std::error_code ec;
         if (!fs::exists(dir, ec)) return {};
-        for (const auto& entry : fs::directory_iterator(dir, ec)) {
-            if (entry.is_regular_file() && entry.path().extension() == ".inkc") {
-                std::error_code tec;
-                auto mt = entry.last_write_time(tec);
-                entries.push_back({entry.path().stem().string(), tec ? fs::file_time_type::min() : mt});
+        // Non-throwing iteration: the build uses -fno-exceptions, where a throw aborts.
+        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+            std::error_code tec;
+            if (it->path().extension() == ".inkc" && it->is_regular_file(tec)) {
+                auto mt = it->last_write_time(tec);
+                entries.push_back({it->path().stem().string(), tec ? fs::file_time_type::min() : mt});
             }
         }
         std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
@@ -530,34 +635,11 @@ public:
         canvas.render(thumb, {0, 0, kThumbW, kThumbH});
         canvas.camera = savedCam;
 
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::path p(path);
-        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-
-        std::string tmp_path = path + ".tmp";
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
+        AtomicFile out(path);
         uint32_t hdr[3] = {kThumbMagic, static_cast<uint32_t>(kThumbW), static_cast<uint32_t>(kThumbH)};
-        out.write(reinterpret_cast<const char*>(hdr), sizeof(hdr));
-        out.write(reinterpret_cast<const char*>(thumb.pixels.data()), static_cast<std::streamsize>(thumb.pixels.size()));
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        out.close();
-        if (!out) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        fs::rename(tmp_path, path, ec);
-        if (ec) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        return true;
+        out.write(hdr, sizeof(hdr));
+        out.write(thumb.pixels.data(), thumb.pixels.size());
+        return out.commit();
     }
 
     static std::shared_ptr<Surface8> loadThumbnail(const std::string& path) {
@@ -668,14 +750,7 @@ public:
         emitPass(false);
         std::string contentStr = content.str();
 
-        namespace fs = std::filesystem;
-        std::error_code ec;
-        fs::path p(path);
-        if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-        std::string tmp_path = path + ".tmp";
-        std::ofstream out(tmp_path, std::ios::binary | std::ios::trunc);
-        if (!out) return false;
-
+        std::ostringstream out(std::ios::binary);
         out << "%PDF-1.4\n%\xE2\xE3\xCF\xD3\n";
 
         const int totalObjs = 4 + static_cast<int>(imgRefs.size());
@@ -739,29 +814,17 @@ public:
         out << "trailer\n<< /Size " << (totalObjs + 1) << " /Root 1 0 R >>\n"
             << "startxref\n" << xrefPos << "\n%%EOF\n";
 
-        out.flush();
-        if (!out.good()) {
-            out.close();
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        out.close();
-        if (!out) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        fs::rename(tmp_path, path, ec);
-        if (ec) {
-            fs::remove(tmp_path, ec);
-            return false;
-        }
-        return true;
+        if (!out.good()) return false;
+        AtomicFile file(path);
+        return file.write(out.view()) && file.commit();
     }
 };
 
 // Thread-safe coalescing background saver for non-blocking auto-save + thumbnail writes.
 class AsyncSaver {
 public:
+    using TextFiles = std::vector<std::pair<std::string, std::string>>;
+
     AsyncSaver() = default;
     AsyncSaver(const AsyncSaver&) = delete;
     AsyncSaver& operator=(const AsyncSaver&) = delete;
@@ -778,16 +841,29 @@ public:
         }
     }
 
-    void enqueue(std::string inkcPath, Canvas snapshot, std::string thumbPath = "") {
-        std::lock_guard<std::mutex> lk(mu_);
+    // `texts` are small metadata files written after the note; later values win per path.
+    void enqueue(std::string inkcPath, Storage::NotebookSnapshot snapshot, std::string thumbPath = "",
+                 TextFiles texts = {}) {
+        std::unique_lock<std::mutex> lk(mu_);
         if (!worker_.joinable()) {
             stop_ = false;
             worker_ = std::thread(&AsyncSaver::workerLoop, this);
         }
+        if (has_pending_) {
+            for (auto& t : pending_.texts) {
+                bool replaced = std::any_of(texts.begin(), texts.end(),
+                                            [&](const auto& n) { return n.first == t.first; });
+                if (!replaced) texts.push_back(std::move(t));
+            }
+        }
+        // Old payloads are freed after unlocking, off the critical section.
+        Job old = std::move(pending_);
         pending_.inkcPath = std::move(inkcPath);
         pending_.snapshot = std::move(snapshot);
         pending_.thumbPath = std::move(thumbPath);
+        pending_.texts = std::move(texts);
         has_pending_ = true;
+        lk.unlock();
         cv_.notify_one();
     }
 
@@ -806,11 +882,16 @@ public:
 private:
     struct Job {
         std::string inkcPath;
-        Canvas snapshot;
+        Storage::NotebookSnapshot snapshot;
         std::string thumbPath;
+        TextFiles texts;
     };
 
     void workerLoop() {
+#if defined(__linux__)
+        // Keep disk work and thumbnail rendering from preempting pen input on a shared core.
+        setpriority(PRIO_PROCESS, static_cast<id_t>(::syscall(SYS_gettid)), 10);
+#endif
         for (;;) {
             Job job;
             {
@@ -820,13 +901,27 @@ private:
                     return;
                 }
                 job = std::move(pending_);
+                pending_ = {};
                 has_pending_ = false;
                 in_flight_ = true;
             }
-            bool failed = !job.inkcPath.empty() && !Storage::saveNotebook(job.inkcPath, job.snapshot);
-            if (failed) std::fprintf(stderr, "InkCanvas: background note save failed: %s\n", job.inkcPath.c_str());
-            if (!job.thumbPath.empty() && !Storage::saveFittedThumbnail(job.thumbPath, job.snapshot))
-                std::fprintf(stderr, "InkCanvas: thumbnail save failed: %s\n", job.thumbPath.c_str());
+            bool failed = !job.snapshot.valid ||
+                          (!job.inkcPath.empty() && !Storage::writeSnapshot(job.inkcPath, job.snapshot));
+            if (failed) {
+                std::fprintf(stderr, "InkCanvas: background note save failed: %s\n", job.inkcPath.c_str());
+            } else {
+                if (!job.thumbPath.empty()) {
+                    Canvas view;
+                    bool ok = Storage::parseNotebook(job.snapshot.head, view, false);
+                    view.items = std::move(job.snapshot.items);
+                    if (!ok || !Storage::saveFittedThumbnail(job.thumbPath, view))
+                        std::fprintf(stderr, "InkCanvas: thumbnail save failed: %s\n", job.thumbPath.c_str());
+                }
+                for (const auto& [path, text] : job.texts)
+                    if (!Storage::writeTextAtomic(path, text))
+                        std::fprintf(stderr, "InkCanvas: metadata save failed: %s\n", path.c_str());
+            }
+            job = {};
             {
                 std::lock_guard<std::mutex> lk(mu_);
                 failed_ = failed_ || failed;

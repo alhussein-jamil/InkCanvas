@@ -73,6 +73,7 @@ public:
     }
 
     bool idle() const { return !workspace_ || workspace_->idle(); }
+    bool activeStylus() const { return workspace_ && workspace_->activeStylus(); }
 
     void rebuildFull(RefreshKind kind = RefreshKind::Partial) {
         if (workspace_) workspace_->rebuildFull(kind);

@@ -30,6 +30,7 @@ public:
     virtual void suspend() = 0;
 
     virtual bool idle() const = 0;
+    virtual bool activeStylus() const { return false; }
     virtual void rebuildFull(RefreshKind kind = RefreshKind::Partial) = 0;
     virtual RefreshRequest consumeRefresh() = 0;
 

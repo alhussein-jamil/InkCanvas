@@ -39,6 +39,24 @@ public:
         }
     }
 
+    void requestBlocked(bool block) {
+        wanted_ = block;
+        dirty_ = true;
+    }
+
+    void apply(const InkViewAPI& iv, bool isVisible) {
+        if (!dirty_ || !isVisible) return;
+        dirty_ = false;
+        setBlocked(iv, wanted_);
+    }
+
+    void reapply(const InkViewAPI& iv) {
+        capture(iv);
+        dirty_ = false;
+        applied_ = false;
+        setBlocked(iv, wanted_);
+    }
+
     void setBlocked(const InkViewAPI& iv, bool block) {
         if (!iv.SetGestureState) {
             blocked_ = block;
@@ -64,6 +82,7 @@ public:
         }
         blocked_ = false;
         applied_ = false;
+        dirty_ = false;
     }
 
     bool isBlocked() const { return blocked_; }
@@ -73,6 +92,8 @@ private:
     int savedFlags_[2] = {-1, -1};
     bool blocked_ = false;
     bool applied_ = false;
+    bool wanted_ = false;
+    bool dirty_ = false;
 };
 
 EdgeGestureGuard g_edges;
@@ -87,6 +108,7 @@ void flushToScreen();
 void onKeyboardDone(char* text) {
     g_shell.onTextInput(pendingPrompt.prompt_id, text ? std::string(text) : std::string{}, text != nullptr);
     flushToScreen();
+    g_edges.apply(g_iv, visible);
 }
 
 IvCanvas* acquireFramebuffer() {
@@ -169,6 +191,7 @@ void onTimerTick() {
     if (visible) {
         g_shell.onTick(nowMs());
         flushToScreen();
+        g_edges.apply(g_iv, visible);
     }
     if (g_iv.SetWeakTimer) {
         g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
@@ -215,7 +238,7 @@ int mainHandler(int type, int par1, int par2) {
                 g_iv.CloseApp();
         };
         g_shell.host.setSystemEdgesBlocked = [](bool blocked) {
-            if (visible) g_edges.setBlocked(g_iv, blocked);
+            g_edges.requestBlocked(blocked);
         };
         if (g_iv.OpenKeyboard) {
             g_shell.host.requestTextInput = [](const TextPromptRequest& req) {
@@ -245,12 +268,17 @@ int mainHandler(int type, int par1, int par2) {
         g_shell.init(w, h, data_dir);
         g_initialized = true;
         flushToScreen();
+        g_edges.apply(g_iv, visible);
 
         for (int area = 0; area < 2; ++area)
             std::fprintf(stderr, "InkCanvas: %s gesture flags %d -> %d (-1 if unavailable)\n",
                          area ? "bottom" : "top", g_edges.savedFlag(area),
                          g_edges.savedFlag(area) < 0 ? -1 : g_iv.GetGestureFlags(area, EdgeGestureGuard::kEnabledVisible));
-        std::fprintf(stderr, "InkCanvas: initial frame ready (%dx%d)\n", w, h);
+        const char* hwPath = g_iv.PartialUpdateHandwrite ? "PartialUpdateHandwrite"
+                           : g_iv.UpdateEx               ? "UpdateEx(kUpdHandwrite)"
+                           : g_iv.DynamicUpdateA2        ? "DynamicUpdateA2"
+                                                         : "fallback";
+        std::fprintf(stderr, "InkCanvas: initial frame ready (%dx%d, hw=%s)\n", w, h, hwPath);
         std::fflush(stderr);
 
         if (g_iv.SetWeakTimer) {
@@ -265,8 +293,7 @@ int mainHandler(int type, int par1, int par2) {
         if (!g_initialized || (!visible && type != kEvtShow))
             break;
         visible = true;
-        g_edges.capture(g_iv);
-        g_edges.setBlocked(g_iv, g_edges.isBlocked());
+        g_edges.reapply(g_iv);
         releaseFramebuffer();
         syncScreenSize();
         g_shell.rebuildFull(RefreshKind::Full);
@@ -275,7 +302,7 @@ int mainHandler(int type, int par1, int par2) {
     }
 
     case kEvtControlPanelAboutToOpen:
-        return (g_initialized && visible && g_edges.isBlocked()) ? 1 : 0;
+        return (g_initialized && visible && (g_edges.isBlocked() || g_shell.activeStylus())) ? 1 : 0;
 
     case kEvtMtSync: {
         if (!g_initialized || !visible)
@@ -350,10 +377,11 @@ int mainHandler(int type, int par1, int par2) {
     default:
         break;
     }
+    g_edges.apply(g_iv, visible);
 
-    // Only consume pointer events while edges are blocked (pen/finger-draw active);
+    // Consume pointer events while stylus is active or finger-draw/place mode blocks edges;
     // otherwise return 0 so InkView's system top/bottom edge swipe recognizers work natively.
-    if (visible && g_edges.isBlocked() &&
+    if (visible && (g_edges.isBlocked() || g_shell.activeStylus()) &&
         (type == kEvtMtSync || type == kEvtPointerDown || type == kEvtPointerUp ||
          type == kEvtPointerMove || type == kEvtPointerDrag || type == kEvtPointerCancel))
         return 1;

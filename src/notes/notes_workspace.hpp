@@ -84,6 +84,13 @@ public:
     void setTitle(std::string value) {
         for (char& c : value)
             if (static_cast<unsigned char>(c) < 32) c = ' ';
+        if (value.size() > 48) {
+            // Trim on a UTF-8 codepoint boundary so multi-byte characters are never split.
+            size_t len = 48;
+            while (len > 0 && (static_cast<unsigned char>(value[len]) & 0xC0u) == 0x80u)
+                --len;
+            value.resize(len);
+        }
         auto start = value.find_first_not_of(' ');
         if (start == std::string::npos) return;
         value = value.substr(start, value.find_last_not_of(' ') - start + 1);
@@ -149,6 +156,7 @@ public:
     }
 
     bool idle() const override { return mode == Mode::Idle; }
+    bool activeStylus() const override { return penDown; }
 
     RefreshRequest consumeRefresh() override {
         if (placing() && draft.dirty && lastInput >= draft.nextPaintMs)
@@ -160,6 +168,12 @@ public:
             presentNavigation();
         auto result = pending;
         pending.clear();
+        // Deferred UI refreshes (badge/dock hide) wait until the stroke finishes (Idle)
+        // so stationary pen-down samples never fire an A2 update mid-stroke.
+        if (!lowPending.rect.empty() && result.rect.empty() && mode == Mode::Idle) {
+            result.merge(lowPending.kind, lowPending.rect);
+            lowPending.clear();
+        }
         return result;
     }
 
@@ -203,11 +217,7 @@ public:
                 snapped = true;
                 stroke.recomputeBounds();
                 RectI oldDirty = screenBounds(stroke.bounds).expanded(6).clipped(surface.width, surface.height);
-                if (staticValid) {
-                    staticLayer.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height, surface.width, 8, oldDirty);
-                } else {
-                    canvas.render(surface, oldDirty);
-                }
+                canvas.render(surface, oldDirty);
                 stroke.points = std::move(res.points);
                 RectI newDirty = rasterizeStroke(surface, stroke, canvas.camera).expanded(4).clipped(surface.width, surface.height);
                 oldDirty.include(newDirty);
@@ -240,14 +250,18 @@ public:
         }
         if (canvas.dirty_flag && now - lastInput >= 2000) {
             lastInput = now;
+            AsyncSaver::TextFiles texts{{data + "/last-board", current}};
             if (rememberPen) {
-                Storage::writeTextAtomic(data + "/digitizer", "1");
+                texts.push_back({data + "/digitizer", "1"});
                 rememberPen = false;
             }
-            saver.enqueue(path(), canvas, thumbPath());
+            saver.enqueue(path(), Storage::snapshot(canvas), thumbPath(), std::move(texts));
             saved = true;
             canvas.dirty_flag = false;
-            Storage::writeTextAtomic(data + "/last-board", current);
+        }
+        if (badgeShowAt && now >= badgeShowAt) {
+            badgeShowAt = 0;
+            setBadgeHidden(false);
         }
         if (expire && now >= expire) {
             clearBubble();
@@ -259,15 +273,10 @@ public:
         awaitingEnd = false;
         navigationPending = false;
         miniMapVisible = false;
+        lowPending.clear();
         RectI full{0, 0, surface.width, surface.height};
         canvas.render(surface, full, (mode == Mode::Ink || mode == Mode::Shape) ? &stroke : nullptr,
                       placing() ? int(draft.index) : -1);
-        if (!placing() && mode == Mode::Idle) {
-            staticLayer = surface;
-            staticValid = true;
-        } else {
-            staticValid = false;
-        }
         if (placing()) {
             background = surface;
             draft.lastPainted = {};
@@ -450,7 +459,7 @@ public:
         finish();
         clearAnchor();
         penDown = waitForClear = false;
-        syncSystemEdgePolicy(lastInput + 1000);
+        syncSystemEdgePolicy(lastInput, true);
         forceSave();
     }
 
@@ -479,7 +488,7 @@ private:
     bool navigationPending = false, saved = false, penDown = false, seenPen = false;
     bool fingerPrefSet = false, waitForClear = false, rememberPen = false;
     bool moved = false, awaitingEnd = false, shapePending = false, tooltipShown = false;
-    bool staticValid = false, snapped = false, systemEdgesBlocked_ = false;
+    bool snapped = false, systemEdgesBlocked_ = false;
     bool anyFingerMoved = false, zoomUnlocked = false, miniMapVisible = false;
     int touchAction = -1, maxTouchCount = 0;
     Vec2 touchStartPos[10]{};
@@ -494,13 +503,11 @@ private:
         for (int i = 0; i < 10; ++i) touchSeen[i] = false;
     }
 
-    // Dynamically block PocketBook top/bottom system swipes ONLY while stylus is touching
-    // or Finger draw mode is explicitly ON — otherwise keep system top/bottom swipes enabled.
+    // Block PocketBook global top/bottom edge swipes ONLY in persistent finger-drawing or
+    // item-placement modes — never toggle InkView gesture IPC on stylus pen-down/lift
+    // (stylus events are consumed directly in mainHandler with zero IPC latency).
     void syncSystemEdgePolicy(int64_t /*now*/, bool force = false) {
-        bool shouldBlock = penDown || ui.fingerDraws || placing() ||
-                           (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase ||
-                            mode == Mode::DragItem || mode == Mode::ResizeItem ||
-                            mode == Mode::LassoDraw || mode == Mode::LassoDrag || mode == Mode::Sliding);
+        bool shouldBlock = ui.fingerDraws || placing();
         if (force || shouldBlock != systemEdgesBlocked_) {
             systemEdgesBlocked_ = shouldBlock;
             if (host_ && host_->setSystemEdgesBlocked) host_->setSystemEdgesBlocked(shouldBlock);
@@ -508,14 +515,14 @@ private:
     }
 
     int64_t lastInput = 0, rejectUntil = 0, expire = 0, downTime = 0, holdStart = 0;
-    int64_t nextPan = 0, nextErase = 0, nextPreview = 0;
+    int64_t nextPan = 0, nextErase = 0, nextPreview = 0, badgeShowAt = 0;
+    static constexpr int64_t kBadgeDelayMs = 900;
 
     Stroke stroke;
     Canvas::Erasure erasure;
     Surface8 background;
-    Surface8 staticLayer;
     AsyncSaver saver;
-    RefreshRequest pending;
+    RefreshRequest pending, lowPending;
     DraftController draft;
     Camera renderedCamera;
 
@@ -555,13 +562,16 @@ private:
         }
     }
 
-    void setBadgeHidden(bool hide) {
+    void setBadgeHidden(bool hide, bool deferRefresh = false) {
+        if (!hide) badgeShowAt = 0;
         if (!ui.hidden || ui.badgeHidden == hide) return;
         RectI br = ui.cornerBadgeRect().expanded(14).clipped(surface.width, surface.height);
         ui.badgeHidden = hide;
         canvas.render(surface, br);
         if (!hide) overlay();
-        pending.merge(RefreshKind::Fast, br);
+        if (!hide) lowPending.clear();
+        // Use Handwrite (DU) waveform for the tiny 1-bit badge so EPDC never switches into A2 mode.
+        (deferRefresh ? lowPending : pending).merge(RefreshKind::Handwrite, br);
     }
 
     void showBubble(std::string msg, int64_t now, int64_t durationMs = 2600) {
@@ -578,8 +588,7 @@ private:
         if (ui.hint.empty()) return;
         ui.hint.clear();
         RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
-        if (staticValid) staticLayer.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height, surface.width, 8, topBand);
-        else canvas.render(surface, topBand);
+        canvas.render(surface, topBand);
         overlay();
         pending.merge(RefreshKind::Fast, topBand);
     }
@@ -616,7 +625,12 @@ private:
 
     std::string title(const std::string& id) const {
         std::string text;
-        std::getline(std::ifstream(data + "/" + id + ".title"), text);
+        std::ifstream in(data + "/" + id + ".title", std::ios::binary);
+        if (in) {
+            text.resize(256);
+            in.read(text.data(), static_cast<std::streamsize>(text.size()));
+            text.resize(static_cast<size_t>(in.gcount()));
+        }
         if (!text.empty()) return text;
         return id.starts_with("notebook_") ? "Note " + id.substr(9) : id;
     }
@@ -670,6 +684,33 @@ private:
             ui.hint = "Created " + title(current);
             expire = lastInput + 1600;
         }
+    }
+
+    void openNextValidOrFallback() {
+        auto remaining = Storage::listNotebooks(data);
+        for (const auto& name : remaining) {
+            Canvas candidate;
+            if (Storage::loadNotebook(data + "/" + name + ".inkc", candidate)) {
+                canvas = std::move(candidate);
+                current = name;
+                saved = true;
+                canvas.dirty_flag = false;
+                Storage::writeTextAtomic(data + "/last-board", current);
+                return;
+            }
+        }
+        // Never keep a deleted filename as the active save target.
+        Canvas fresh;
+        current = unusedName();
+        if (Storage::saveNotebook(data + "/" + current + ".inkc", fresh)) {
+            saved = true;
+            Storage::writeTextAtomic(data + "/last-board", current);
+        } else {
+            saved = false;
+            ui.hint = "Could not open another note.";
+            expire = lastInput + 2200;
+        }
+        canvas = std::move(fresh);
     }
 
     void listImages() {
@@ -832,25 +873,12 @@ private:
                     pending.merge(RefreshKind::Fast, {0, ui.panelTop(Panel::Menu), surface.width, surface.height});
                     return;
                 }
-                // Clear 2-tap confirm states if another action was tapped
-        if (action != Controls::ClearCanvas) ui.confirmClear = false;
-        ui.confirmDeleteId.clear();
+                ui.confirmClear = false;
+                ui.confirmDeleteId.clear();
                 bool deletingCurrent = (targetId == current);
+                saver.flush(); // A queued autosave must not resurrect the deleted note.
                 Storage::deleteNotebook(data, targetId);
-                if (deletingCurrent) {
-                    auto remaining = Storage::listNotebooks(data);
-                    if (!remaining.empty()) {
-                        saved = false;
-                        canvas.dirty_flag = false;
-                        Canvas next;
-                        if (Storage::loadNotebook(data + "/" + remaining.front() + ".inkc", next)) {
-                            canvas = std::move(next);
-                            current = remaining.front();
-                            saved = true;
-                            Storage::writeTextAtomic(data + "/last-board", current);
-                        }
-                    }
-                }
+                if (deletingCurrent) openNextValidOrFallback();
                 listNotes();
                 ui.panel = Panel::Menu;
             }
@@ -1020,7 +1048,6 @@ private:
                 }
                 ui.confirmClear = false;
                 canvas.clearAll(true);
-                staticValid = false;
                 ui.panel = Panel::None;
                 ui.hint = "Canvas cleared (2-finger tap to undo)";
                 expire = lastInput + 2600;
@@ -1031,7 +1058,6 @@ private:
                 bool redo = (action == art::Redo);
                 auto bounds = canvas.historyBounds(redo);
                 bool changed = redo ? canvas.redo() : canvas.undo();
-                if (changed) staticValid = false;
                 if (old != Panel::None || hadHint || (changed && bounds.empty())) {
                     if (changed) {
                         ui.hint = redo ? "Redone" : "Undone";
@@ -1160,6 +1186,10 @@ private:
         if (mode == Mode::Idle) {
             downTime = lastInput;
             int action = ui.hit(pos);
+            // The badge reappears shortly after a stroke; keep its target live meanwhile.
+            if (action < 0 && badgeShowAt && ui.hidden && ui.badgeHidden && ui.panel == Controls::Panel::None &&
+                ui.cornerBadgeRect().expanded(12).contains(int(pos.x), int(pos.y)))
+                action = Controls::CornerToggle;
 
             // Lasso selection drag inside bounding box
             if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && pos.y < surface.height - ui.dockHeight()) {
@@ -1234,6 +1264,8 @@ private:
 
             // Touching canvas while a tool popover or dock is open:
             // auto-hide the menu immediately and fall straight through into drawing!
+            // Defer the bottom-strip EPD refresh until lift so the first ink dot flushes
+            // via a tiny PartialUpdateHandwrite instead of a huge DynamicUpdateA2.
             if (ui.panel != Controls::Panel::None || !ui.hidden) {
                 int clearTop = (ui.panel != Controls::Panel::None)
                                    ? ui.panelTop(ui.panel)
@@ -1244,7 +1276,7 @@ private:
                 ui.badgeHidden = true;
                 RectI strip{0, clearTop, surface.width, surface.height};
                 canvas.render(surface, strip);
-                pending.merge(RefreshKind::Fast, strip);
+                lowPending.merge(RefreshKind::Fast, strip);
             }
 
             // 1-finger on canvas when Finger draw is OFF -> IGNORE (prevents resting palm from panning!)
@@ -1255,7 +1287,8 @@ private:
             }
 
             // Canvas contact! Auto-hide corner badge while actively drawing/panning
-            setBadgeHidden(true);
+            badgeShowAt = 0;
+            setBadgeHidden(true, true);
 
             // Two-tap shape endpoint completion
             if (awaitingEnd && !(p.tools & (kToolRubber | kBtnStylus))) {
@@ -1297,10 +1330,6 @@ private:
                 holdAnchor = pos;
                 holdStart = lastInput;
                 snapped = false;
-                if (!staticValid) {
-                    staticLayer = surface;
-                    staticValid = true;
-                }
             }
         }
 
@@ -1401,7 +1430,6 @@ private:
         if (!eraseCenters.empty()) {
             dirty.include(screenBounds(canvas.eraseBatch(erasure, eraseCenters, 16.0f / canvas.camera.zoom, ui.brushErase)));
             eraseCenters.clear();
-            staticValid = false;
         }
         if (!dirty.empty()) canvas.render(surface, dirty);
 
@@ -1430,7 +1458,6 @@ private:
         int w = surface.width, h = surface.height - (ui.hidden ? 0 : ui.dockHeight());
         // Match E-Ink A2 waveform cadence (~75ms) so EPD never queues stale lag frames!
         nextPan = lastInput + 75;
-        staticValid = false;
         int dx = int(std::lround((renderedCamera.x - cam.x) * cam.zoom));
         int dy = int(std::lround((renderedCamera.y - cam.y) * cam.zoom));
         if (ui.panel != Controls::Panel::None || !ui.hint.empty() || renderedCamera.zoom != cam.zoom ||
@@ -1595,10 +1622,7 @@ private:
             canvas.finishErasure(erasure);
         }
         if (done == Mode::Ink || done == Mode::Shape) {
-            if (!stroke.points.empty()) {
-                canvas.addStroke(std::move(stroke));
-                staticValid = false;
-            }
+            if (!stroke.points.empty()) canvas.addStroke(std::move(stroke));
             snapped = false;
             if (done == Mode::Shape) ui.tool = art::Pen;
         }
@@ -1613,7 +1637,8 @@ private:
             overlay();
             pending.merge(RefreshKind::Fast, {0, surface.height - ui.dockHeight(), surface.width, surface.height});
         }
-        setBadgeHidden(false);
+        // Showing the badge between strokes would add an A2 refresh to every pen lift.
+        if (ui.hidden && ui.badgeHidden) badgeShowAt = lastInput + kBadgeDelayMs;
     }
 };
 

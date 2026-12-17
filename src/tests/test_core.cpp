@@ -183,12 +183,19 @@ static void testAllFiveBrushesAndSixShapes() {
         t += 50;
     };
 
-    // Verify auto-hiding corner badge: visible when idle, hidden during draw, restored on lift!
+    // Verify auto-hiding corner badge: visible when idle, hidden during draw, restored after a pause.
     assert(app.ui.hidden && !app.ui.badgeHidden);
+    app.consumeRefresh();
     app.onPointerFrame({{0, true, 200, 200, 2048, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
     assert(app.ui.badgeHidden);
+    // The first ink update stays local instead of stretching to the bottom-right badge.
+    auto firstInk = app.consumeRefresh();
+    assert(firstInk.kind == RefreshKind::Handwrite && firstInk.rect.x1 < 300 && firstInk.rect.y1 < 300);
+    assert(app.consumeRefresh().kind == RefreshKind::Fast); // badge erase follows on an idle flush
     app.onPointerFrame({}, t + 20);
-    t += 40;
+    assert(app.ui.badgeHidden); // no badge flash between consecutive strokes
+    app.onTick(t + 20 + 1000);
+    t += 1100;
     assert(!app.ui.badgeHidden);
 
     // Test all 5 brushes
@@ -406,12 +413,24 @@ static void testAppShellAndStylusClassifier() {
     assert(!StylusClassifier::explicitStylus(palm));
     assert(!StylusClassifier::isHardwareStylus(palm));
 
-    // Stylus down -> system edges blocked (pen cannot open notification bar / quit)
+    // Stylus detected -> switches fingerDraws off once (unblocks global edges for finger swipes),
+    // while activeStylus() consumes stylus pointer events directly with ZERO edge-IPC on pen-down/lift.
+    int edgeChanges = 0;
+    shell.host.setSystemEdgesBlocked = [&](bool b) { edgesBlocked = b; ++edgeChanges; };
     shell.onPointerFrame({pen, palm}, 1000);
-    assert(edgesBlocked);
-    // Stylus lifted -> immediately unblocked so finger can swipe top/bottom system edges!
-    shell.onPointerFrame({}, 1040);
+    assert(shell.activeStylus());
     assert(!edgesBlocked);
+    assert(edgeChanges == 1);
+    shell.onPointerFrame({}, 1040);
+    assert(!shell.activeStylus());
+    // Subsequent stylus strokes trigger ZERO system-edge IPC calls!
+    int before = edgeChanges;
+    PointerSample pen2{0, true, 520, 520, 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 2000};
+    shell.onPointerFrame({pen2}, 2000);
+    assert(shell.activeStylus());
+    shell.onPointerFrame({}, 2040);
+    assert(!shell.activeStylus());
+    assert(edgeChanges == before);
 
     assert(shell.consumeRefresh().kind != RefreshKind::None);
     shell.suspend();
@@ -491,6 +510,26 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(Controls::DeleteRow + 2, 1500));
     assert(app.ui.notes.size() == 2); // Second tap deletes cleanly!
 
+    // Corrupt all remaining files before deleting the current note.
+    // The app must switch to a fresh valid fallback instead of resurrecting the deleted note.
+    std::ofstream(dir + "/notebook_1.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
+    std::ofstream(dir + "/notebook_2.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
+    if (app.ui.panel != Controls::Panel::Menu)
+        assert(tapAction(art::Menu, 1550));
+    int currentRow = -1;
+    for (int i = 0; i < int(app.ui.notes.size()); ++i) {
+        if (app.ui.notes[i].id == "notebook_3") {
+            currentRow = i;
+            break;
+        }
+    }
+    assert(currentRow >= 0);
+    assert(tapAction(Controls::DeleteRow + currentRow, 1600));
+    assert(tapAction(Controls::DeleteRow + currentRow, 1620));
+    assert(app.forceSave());
+    assert(!std::filesystem::exists(dir + "/notebook_3.inkc"));
+    assert(std::filesystem::exists(dir + "/notebook_4.inkc"));
+
     // Verify press-and-hold tooltip on dock icon (>= 450ms) + dismissable bubble
     assert(tapAction(art::Menu, 1700)); // close Notes panel -> dock visible
     assert(app.ui.panel == Controls::Panel::None);
@@ -561,6 +600,18 @@ static void testRobustnessAndStress() {
     }
     assert(!Storage::loadNotebook(dir + "/corrupt.inkc", loaded));
 
+    // Oversized strokes are rejected rather than written in a format the loader cannot read.
+    {
+        Canvas oversized;
+        Stroke stroke;
+        stroke.points.resize(Storage::kMaxStrokePoints + 1);
+        oversized.addStroke(std::move(stroke), false);
+        auto snap = Storage::snapshot(oversized);
+        assert(!snap.valid);
+        assert(!Storage::saveNotebook(dir + "/oversized.inkc", oversized));
+        assert(!std::filesystem::exists(dir + "/oversized.inkc"));
+    }
+
     // 3. O(1) eraseBatch stress test on 3000 strokes + undo/redo
     Canvas stress;
     for (int i = 0; i < 3000; ++i) {
@@ -595,7 +646,6 @@ static void testRobustnessAndStress() {
         assert(a.ui.hint.find("Snapped") != std::string::npos);
         a.onPointerFrame({}, t + 430);
         assert(a.canvas.strokeCount() == 1);
-        assert(!a.ui.showWhisper);
 
         // Export PDF + verify header/EOF
         std::string pdfPath = dir + "/e2e/out.pdf";
@@ -607,6 +657,7 @@ static void testRobustnessAndStress() {
 
         // Async auto-save on 2s idle tick + flush on forceSave
         a.onTick(t + 3000);
+        assert(!a.ui.showWhisper);
         a.forceSave();
         assert(fs::exists(dir + "/e2e/notebook_1.inkc"));
         assert(fs::exists(dir + "/e2e/notebook_1.thumb"));
@@ -700,6 +751,82 @@ static void testFailedAsyncSaveRetry() {
     std::puts("[PASS] Failed background save remains dirty and can be retried");
 }
 
+static void testAuditInvariants() {
+    TestDirectory temp;
+
+    // 1. UTF-8-safe title truncation (never splits a multi-byte character at byte 48)
+    {
+        InkCanvasApp app;
+        app.init(1404, 1872, temp.path);
+        std::string title(47, 'a');
+        title += "\xE2\x82\xAC"; // 3-byte UTF-8 '€' spanning bytes 47..49
+        app.setTitle(title);
+        std::string savedTitle;
+        assert(Storage::readFile(std::string(temp.path) + "/notebook_1.title", savedTitle, 256));
+        assert(savedTitle.size() == 47);
+        assert(savedTitle == std::string(47, 'a'));
+    }
+
+    // 2. snapshot() rejects NaN stroke points and oversized bookmark names, matching parseNotebook()
+    {
+        Canvas c;
+        Stroke bad;
+        bad.points = {{10.0f, 10.0f}, {std::numeric_limits<float>::quiet_NaN(), 20.0f}};
+        c.addStroke(std::move(bad));
+        assert(!Storage::snapshot(c).valid);
+
+        Canvas c2;
+        c2.bookmarks.push_back({std::string(600, 'x'), 0.0f, 0.0f, 1.0f});
+        assert(!Storage::snapshot(c2).valid);
+    }
+
+    // 3. AsyncSaver does not write metadata texts when snapshot save fails
+    {
+        AsyncSaver saver;
+        Storage::NotebookSnapshot invalid;
+        invalid.valid = false;
+        std::string marker = std::string(temp.path) + "/should_not_exist";
+        saver.enqueue(std::string(temp.path) + "/bad.inkc", invalid, "", {{marker, "1"}});
+        saver.flush();
+        assert(saver.takeFailure());
+        assert(!std::filesystem::exists(marker));
+    }
+
+    // 4. Pen-down with dock open & stationary sample: first refresh is tiny Handwrite only;
+    //    deferred dock/badge refresh never fires mid-stroke, only after lift (Idle).
+    {
+        InkCanvasApp app;
+        app.init(1404, 1872, temp.path);
+        app.ui.hidden = false; // dock visible
+        app.consumeRefresh();
+        PointerSample pen{0, true, 300, 300, 1200, 0, 0, InputDevKind::Digitizer, kToolPen, 100};
+        app.onPointerFrame({pen}, 100);
+        auto rDown = app.consumeRefresh();
+        assert(rDown.kind == RefreshKind::Handwrite);
+        assert(rDown.rect.width() < 64 && rDown.rect.height() < 64);
+        // Stationary pen sample (<1.2px move) while Mode::Ink must NOT flush lowPending mid-stroke!
+        PointerSample penHold{0, true, 300.2f, 300.2f, 1200, 0, 0, InputDevKind::Digitizer, kToolPen, 108};
+        app.onPointerFrame({penHold}, 108);
+        auto rHold = app.consumeRefresh();
+        assert(rHold.rect.empty());
+        // Lift pen -> Idle -> deferred dock-hide strip flushes cleanly
+        app.onPointerFrame({}, 120);
+        auto rLift = app.consumeRefresh();
+        assert(!rLift.rect.empty());
+        // rebuildFull clears any pending lowPending
+        app.ui.hidden = true;
+        app.ui.badgeHidden = false;
+        app.onPointerFrame({pen}, 200);
+        app.rebuildFull();
+        auto r1 = app.consumeRefresh();
+        assert(!r1.rect.empty());
+        auto r2 = app.consumeRefresh();
+        assert(r2.rect.empty());
+    }
+
+    std::puts("[PASS] Audit invariants: UTF-8 title trim, snapshot validation, AsyncSaver atomicity, rebuildFull");
+}
+
 int main() {
     testSpatialIndexAndPerf();
     testNotesPaginationRedraw();
@@ -711,6 +838,7 @@ int main() {
     testNotesFlowAndCleanList();
     testRobustnessAndStress();
     testFailedAsyncSaveRetry();
+    testAuditInvariants();
     std::puts("ALL V2 INKCANVAS TESTS PASSED!");
     return 0;
 }
