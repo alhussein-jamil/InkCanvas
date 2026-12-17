@@ -299,7 +299,9 @@ public:
         if (key == 27) execute(ui.panel == Controls::Panel::None ? int(Controls::Leave) : -1);
     }
 
-    // +--- Pen first, fingers second ---+
+    // ############################################
+    // ##  Pen first, fingers second             ##
+    // ############################################
     void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) override {
         int touches = 0;
         const PointerSample* pen = nullptr;
@@ -786,6 +788,9 @@ private:
         rebuildFull();
     }
 
+    // ############################################
+    // ##  Toolbar taps and note actions         ##
+    // ############################################
     void execute(int action) {
         if (action == Controls::DismissHint) {
             clearBubble();
@@ -1094,7 +1099,7 @@ private:
                 rebuildFull(RefreshKind::Full);
                 return;
             case Controls::Guide:
-                ui.hint = "Two fingers: drag, pinch or tap to undo. Three to redo. Corner: tools.";
+                ui.hint = "Pan or pinch with two fingers. Tap with two to undo, three to redo. Corner opens tools.";
                 expire = lastInput + 4000;
                 break;
             case Controls::Hide:
@@ -1454,6 +1459,9 @@ private:
         pending.merge(RefreshKind::Handwrite, dirty);
     }
 
+    // ############################################
+    // ##  Pan, pinch, repaint                   ##
+    // ############################################
     void presentNavigation() {
         auto& cam = canvas.camera;
         int w = surface.width, h = surface.height - (ui.hidden ? 0 : ui.dockHeight());

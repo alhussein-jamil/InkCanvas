@@ -166,7 +166,7 @@ Before a release, check stylus feel, display waveforms, battery use and firmware
 
 ## Roadmap and collaboration
 
-InkCanvas is ready for everyday notes. Here's what I'd like to work on next:
+InkCanvas is ready for everyday notes. A few things are still worth trying:
 
 - Measure the time from stylus contact to visible ink with a high-speed camera. Waveform selection and the handwriting update path are where help would make the biggest difference.
 - Try hardware timestamps, stylus tilt and pen samples outside the multi-touch container to improve stroke accuracy and pressure response.

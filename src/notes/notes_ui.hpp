@@ -328,7 +328,7 @@ private:
 
         if (hidden) {
             if (showWhisper && hint.empty()) {
-                std::string msg = "Two fingers to pan, pinch or tap to undo. Tap the corner for tools.";
+                std::string msg = "Pan or pinch with two fingers; tap with two to undo. Tap the corner for tools.";
                 int cx = w / 2 - measure(msg) / 2;
                 for (auto ch : msg) {
                     int i = glyph(ch);
@@ -463,7 +463,9 @@ private:
             x += unit;
         }
 
-        // +--- What's in the toolbar? ---+
+        // ############################################
+        // ##  What's in the toolbar?                ##
+        // ############################################
         if (panel == Panel::Brushes) {
             int c = w / 2;
             int y0 = cardBottom - 410;
@@ -743,7 +745,9 @@ private:
         drawTopBubble(s, hint, DismissHint);
     }
 
-    // +--- Tiny ink drawings ---+
+    // ############################################
+    // ##  Tiny ink drawings                     ##
+    // ############################################
     void seg(Surface8& s, int x0, int y0, int x1, int y1, float rUnits, uint8_t g, bool textured = false) const {
         float r = std::max(1.0f, rUnits * layout.scale);
         s.drawCapsule(float(layout.x(x0)), float(layout.y(y0)), r,

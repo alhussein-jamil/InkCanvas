@@ -7,14 +7,14 @@
     <rect x="64" y="74" width="136" height="84" rx="6" fill="#ffffff" stroke="#141414" stroke-width="2"/>
     <rect x="170" y="130" width="22" height="22" rx="6" fill="#141414"/>
     <text x="132" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Show the toolbar</text>
-    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap the corner badge</text>
+    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap the badge. Drawing hides it.</text>
 
     <rect x="256" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <circle cx="340" cy="116" r="14" fill="#141414"/>
     <circle cx="388" cy="116" r="14" fill="#141414"/>
     <line x1="306" y1="116" x2="322" y2="116" stroke="#141414" stroke-width="2.5"/>
     <line x1="406" y1="116" x2="422" y2="116" stroke="#141414" stroke-width="2.5"/>
-    <text x="364" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Pan or zoom (15–600%)</text>
+    <text x="364" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Pan or zoom 15–600%</text>
     <text x="364" y="206" text-anchor="middle" font-size="12" fill="#444444">Drag or pinch with two fingers</text>
 
     <rect x="488" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
@@ -24,7 +24,7 @@
     <circle cx="648" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
     <circle cx="672" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
     <text x="596" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Undo or redo</text>
-    <text x="596" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap with two or three fingers</text>
+    <text x="596" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap with two to undo, three to redo</text>
 
     <rect x="720" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <rect x="772" y="76" width="112" height="76" fill="#ffffff" stroke="#141414" stroke-width="2" stroke-dasharray="5,4"/>

@@ -362,7 +362,7 @@ static void testUnifiedGesturesAndPalmRejection() {
                         {1, true, 740, 720, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
     t += 40;
     app.onPointerFrame({}, t);
-    assert(app.canvas.camera.x != oldX); // 2-finger drag panned cleanly!
+    assert(app.canvas.camera.x != oldX);
 
     // A finger can still open the toolbar from the corner.
     RectI badge = app.ui.cornerBadgeRect();
@@ -687,7 +687,7 @@ static void testRobustnessAndStress() {
             a.onPointerFrame({p}, t);
             t += 15;
         }
-        a.onTick(t + 400); // 400ms hold -> snaps to crisp Line!
+        a.onTick(t + 400);
         assert(a.ui.hint.find("Snapped") != std::string::npos);
         a.onPointerFrame({}, t + 430);
         assert(a.canvas.strokeCount() == 1);

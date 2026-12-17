@@ -816,7 +816,9 @@ public:
     }
 };
 
-// +--- Save it off the pen path ---+
+// ############################################
+// ##  Save it off the pen path              ##
+// ############################################
 class AsyncSaver {
 public:
     using TextFiles = std::vector<std::pair<std::string, std::string>>;
