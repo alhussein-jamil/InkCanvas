@@ -11,7 +11,7 @@
 
   **InkCanvas is a C++20 handwriting and annotation app for PocketBook InkPad One (PB1030).**
 
-  **[Highlights](#highlights)** · **[Install](#install)** · **[Using InkCanvas](#using-inkcanvas)** · **[Performance](#performance)** · **[Reliability](#reliability-and-data-safety)** · **[Architecture](#architecture)** · **[Development](#development)** · **[Roadmap](#roadmap-completion)**
+  **[Highlights](#highlights)** · **[Install](#install)** · **[Using InkCanvas](#using-inkcanvas)** · **[Performance](#performance)** · **[Reliability](#reliability-and-data-safety)** · **[Architecture](#architecture)** · **[Development](#development)**
 
   <p>
     <img src="docs/images/brushes.png" width="32%" alt="Brush palette, sample strokes and shapes">
@@ -168,17 +168,7 @@ Every push runs the same checks in [CI](.github/workflows/ci.yml). Push a `v*` t
 
 Before a release, run the [pen-down camera procedure](docs/pen-down-verification.md) and the [real-device matrix](docs/real-device-verification.md). The emulator cannot verify panel-visible latency, stylus feel or firmware behavior.
 
-## Roadmap completion
-
-The five items from the former roadmap are implemented as bounded, testable work:
-
-1. **Pen-down measurement.** App-side submission latency and hardware timestamps are instrumented; the external camera procedure is documented at [pen-down verification](docs/pen-down-verification.md).
-2. **Digitizer data.** Timestamp normalization, tilt fields, tool classification and extra-digitizer partitioning are in `src/input/pointer.hpp` and `src/platform/main_pocketbook.cpp`, with host and QEMU coverage.
-3. **Brush performance.** Fountain, pencil and highlighter rasterization uses bounded point and segment budgets in `src/notes/rasterizer.hpp`; dense/highlighter cases are in `make bench`.
-4. **Notebook MVP.** Pages, notebooks, layers, `.inkc`/`.indb` storage, undo/redo and PDF-page export are in `src/notes/document.hpp` and `src/notes/storage.hpp`. Supported imports are PNG/JPG/BMP, `.inkc`, `.indb`, and PDF annotation attachment without arbitrary PDF layout parsing.
-5. **Cross-model compatibility.** InkView capability probing is in `src/platform/inkview_bridge.hpp`; unverified devices are tracked in the [real-device matrix and runbook](docs/real-device-verification.md).
-
-The implementation evidence and acceptance checklist are collected in [roadmap evidence](docs/roadmap-evidence.md). Issues and pull requests are welcome; run `./scripts/build_pb1030.sh` before submitting.
+Issues and pull requests are welcome. Run `./scripts/build_pb1030.sh` before submitting.
 
 ## License
 
