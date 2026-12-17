@@ -11,15 +11,14 @@
 
 namespace inkcanvas {
 
-// Platform-rendered UTF-8 text label (fallback when text has non-ASCII glyphs)
+// Ask the platform to draw labels with glyphs outside the ASCII atlas.
 struct NativeLabel {
     RectI rect;
     std::string title;
     bool selected = false;
 };
 
-// DPI-aware virtual coordinate layout anchored to the bottom of the screen.
-// Shared across all workspaces (Notes and future Reader/Library views).
+// Scale the shared UI from the bottom edge of the screen.
 struct UiLayout {
     int width = 0;
     int height = 0;
@@ -43,7 +42,7 @@ struct UiLayout {
     RectI topRect(RectI r) const { return {x(r.x0), topY(r.y0), x(r.x1), topY(r.y1)}; }
 };
 
-// Scaled bilinear alpha-mask atlas for crisp E-Ink icons and ASCII typography
+// Bilinear scaling for the icon and ASCII glyph masks.
 struct MaskAtlas {
     int w = 0;
     int h = 0;
@@ -78,7 +77,7 @@ struct MaskAtlas {
             for (int i = std::max(0, -x); i < std::min(w, s.width - x); ++i) {
                 int a = src[j * w + i];
                 if (a) {
-                    if (dimmed) a = (a * 72) >> 8; // Subtle 28% contrast for disabled icons
+                    if (dimmed) a = (a * 72) >> 8; // Disabled icons use 28% opacity.
                     s.pixels[(y + j) * s.width + x + i] = inverse ? a : 255 - a;
                 }
             }
@@ -86,7 +85,6 @@ struct MaskAtlas {
     }
 };
 
-// Reusable E-Ink chrome painter: floating cards, rounded boxes, pills, icons, text, and hit targets.
 class UiChrome {
 public:
     UiLayout layout;
@@ -139,7 +137,7 @@ public:
         icons.draw(s, layout.x(x) - icons.w / 2, layout.y(y) - icons.h / 2, i, inverse, dimmed);
     }
 
-    // Fast nearest-neighbor blit of a grayscale thumbnail into a screen rect
+    // Scale thumbnails with nearest-neighbor sampling.
     void blitThumb(Surface8& dst, const Surface8& thumb, RectI virtualRect) const {
         RectI r = layout.rect(virtualRect).clipped(dst.width, dst.height);
         if (r.empty() || thumb.width <= 0 || thumb.height <= 0 || thumb.pixels.empty()) return;
@@ -217,8 +215,7 @@ public:
 
     int hintBandHeight() const { return layout.px(128); }
 
-    // Top-center floating notification / tooltip bubble with crisp 'x' dismiss button.
-    // Anchored to top edge so it never overlaps bottom dock or open popovers.
+    // Keep tips at the top, clear of the toolbar and its panels.
     void drawTopBubble(Surface8& s, const std::string& text, int dismissAction) {
         if (text.empty()) return;
         int w = layout.span, center = w / 2;
@@ -234,7 +231,6 @@ public:
         int border = std::max(1, layout.px(2));
         fillRoundedRect(s, screenR.expanded(-border), std::max(0, rad - border), 255);
 
-        // Text centered in the content portion of the pill
         int textX = center - (tw + closeSpace) / 2;
         int cy = (screenR.y0 + screenR.y1) / 2;
         int lx = layout.x(textX);
@@ -245,14 +241,14 @@ public:
             lx += layout.px(art::advance[i]);
         }
 
-        // Crisp 'x' dismiss glyph on the right; tapping anywhere on the bubble hides it
+        // The entire bubble dismisses the tip, not only the X.
         if (dismissAction >= 0) {
             int cx = screenR.x1 - layout.px(38);
             int arm = layout.px(10);
             float r = std::max(1.2f, 2.2f * layout.scale);
             s.drawCapsule(float(cx - arm), float(cy - arm), r, float(cx + arm), float(cy + arm), r, 90);
             s.drawCapsule(float(cx + arm), float(cy - arm), r, float(cx - arm), float(cy + arm), r, 90);
-            // Store in virtual bottom-anchored coords so endFrame() transforms it back accurately
+            // endFrame() expects hit targets measured from the bottom edge.
             int vy0 = int(std::lround((screenR.y0 - layout.height) / layout.scale)) - 10;
             int vy1 = int(std::lround((screenR.y1 - layout.height) / layout.scale)) + 10;
             buttons.push_back({{center - half - 10, vy0, center + half + 10, vy1}, dismissAction});

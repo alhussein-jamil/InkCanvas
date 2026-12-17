@@ -202,7 +202,7 @@ static void testAllFiveBrushesAndSixShapes() {
         t += 50;
     };
 
-    // Verify auto-hiding corner badge: visible when idle, hidden during draw, restored after a pause.
+    // The badge hides during drawing and returns after a pause.
     assert(app.ui.hidden && !app.ui.badgeHidden);
     app.consumeRefresh();
     app.onPointerFrame({{0, true, 200, 200, 2048, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
@@ -225,7 +225,7 @@ static void testAllFiveBrushesAndSixShapes() {
     assert(app.surface.pixels[240 * app.surface.width + 240] == 0);
     app.onPointerFrame({}, t + 70);
     app.consumeRefresh();
-    // A resting palm, inside and after the post-lift debounce, must not drag the badge into the next ink update.
+    // A palm must not widen the next ink update, even after the post-lift cooldown.
     for (int64_t palmAt : {t + 100, t + 400}) {
         PointerSample palm{1, true, 900, 1500, 0, 0, 0, InputDevKind::Capacitive, 0, palmAt};
         app.onPointerFrame({palm}, palmAt);
@@ -242,7 +242,6 @@ static void testAllFiveBrushesAndSixShapes() {
     t += 1450;
     assert(!app.ui.badgeHidden);
 
-    // Test all 5 brushes
     ToolType brushes[] = {ToolType::Fineliner, ToolType::Fountain, ToolType::Pencil, ToolType::Marker, ToolType::Highlighter};
     for (int i = 0; i < 5; ++i) {
         app.ui.activeBrush = brushes[i];
@@ -251,7 +250,6 @@ static void testAllFiveBrushesAndSixShapes() {
     }
     assert(app.canvas.strokeCount() >= 5);
 
-    // Test all 6 shapes (Line, Arrow, Rect, Circle, Triangle, Axes)
     ShapeKind shapes[] = {ShapeKind::Line, ShapeKind::Arrow, ShapeKind::Rect, ShapeKind::Circle, ShapeKind::Triangle, ShapeKind::Axes};
     for (int i = 0; i < 6; ++i) {
         app.ui.activeShape = shapes[i];
@@ -260,7 +258,7 @@ static void testAllFiveBrushesAndSixShapes() {
     }
     assert(app.canvas.strokeCount() >= 11);
 
-    // Render visual preview screenshots if INK_PREVIEWS is set
+    // Set INK_PREVIEWS to render the README screenshots.
     if (std::getenv("INK_PREVIEWS")) {
         auto snap = [&](const char* name) {
             app.rebuildFull();
@@ -280,7 +278,7 @@ static void testAllFiveBrushesAndSixShapes() {
         snap("v2-settings");
     }
 
-    std::puts("[PASS] Auto-hiding corner badge, all 5 brushes (incl. Pencil/Marker/Highlighter), and all 6 shapes");
+    std::puts("[PASS] Corner badge, five brushes and six shapes");
 }
 
 static void testUnifiedGesturesAndPalmRejection() {
@@ -291,7 +289,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.init(1404, 1872, dir);
     int64_t t = 1000;
 
-    // 1. Stylus draws + simultaneous resting palm is silently rejected
+    // The stylus draws while the palm is ignored.
     for (int i = 0; i < 8; ++i) {
         app.onPointerFrame({
             {0, true, 300.0f + i * 20, 400.0f, 2200, 0, 0, InputDevKind::Digitizer, kToolPen, t},
@@ -299,18 +297,18 @@ static void testUnifiedGesturesAndPalmRejection() {
         }, t);
         t += 16;
     }
-    // Lift stylus while palm stays resting -> must remain ignored!
+    // Pen lift doesn't turn a resting palm into input.
     app.onPointerFrame({{1, true, 905.0f, 1105.0f, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
     t += 50;
     app.onPointerFrame({{1, true, 940.0f, 1130.0f, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
     assert(app.canvas.strokeCount() == 1);
     assert(app.canvas.camera.x == 0.0f && app.canvas.camera.y == 0.0f);
 
-    // Lift palm completely + wait past 220ms debounce
+    // Lift the palm and wait out the 220 ms cooldown.
     app.onPointerFrame({}, t);
     t += 300;
 
-    // 2. 2-finger quick tap -> Undo!
+    // Tap with two fingers to undo.
     app.onPointerFrame({
         {0, true, 400, 600, 0, 0, 0, InputDevKind::Capacitive, 0, t},
         {1, true, 600, 600, 0, 0, 0, InputDevKind::Capacitive, 0, t},
@@ -319,7 +317,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.onPointerFrame({}, t);
     assert(app.canvas.strokeCount() == 0);
 
-    // 3. 3-finger quick tap -> Redo!
+    // Tap with three fingers to redo.
     t += 100;
     app.onPointerFrame({
         {0, true, 400, 600, 0, 0, 0, InputDevKind::Capacitive, 0, t},
@@ -330,7 +328,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.onPointerFrame({}, t);
     assert(app.canvas.strokeCount() == 1);
 
-    // 4. 2-finger pinch -> Zoom!
+    // Pinch with two fingers to zoom.
     t += 100;
     app.onPointerFrame({
         {0, true, 400, 700, 0, 0, 0, InputDevKind::Capacitive, 0, t},
@@ -345,8 +343,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.onPointerFrame({}, t);
     assert(app.canvas.camera.zoom > 1.5f);
 
-    // 5. After stylus detected, 1-finger resting hand is IGNORED (no stray ink, no accidental pan),
-    //    while 2-finger drag pans smoothly!
+    // Once a stylus is seen, ignore a resting hand but allow a two-finger pan.
     float oldX = app.canvas.camera.x;
     t += 100;
     app.onPointerFrame({{0, true, 500, 800, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
@@ -355,7 +352,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     t += 40;
     app.onPointerFrame({}, t);
     assert(app.canvas.strokeCount() == 1);
-    assert(app.canvas.camera.x == oldX); // Resting hand ignored!
+    assert(app.canvas.camera.x == oldX);
 
     t += 100;
     app.onPointerFrame({{0, true, 400, 700, 0, 0, 0, InputDevKind::Capacitive, 0, t},
@@ -367,7 +364,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.onPointerFrame({}, t);
     assert(app.canvas.camera.x != oldX); // 2-finger drag panned cleanly!
 
-    // 6. Tap corner badge with finger -> opens floating dock!
+    // A finger can still open the toolbar from the corner.
     RectI badge = app.ui.cornerBadgeRect();
     float bx = float(badge.x0 + badge.x1) * 0.5f;
     float by = float(badge.y0 + badge.y1) * 0.5f;
@@ -377,7 +374,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     app.onPointerFrame({}, t);
     assert(!app.ui.hidden);
 
-    std::puts("[PASS] Unified gestures (2-finger tap Undo, 3-finger tap Redo, pinch, 1-finger pan, palm rejection, corner badge)");
+    std::puts("[PASS] Undo and redo gestures, pinch, two-finger pan, palm rejection and corner badge");
 }
 
 static void testPhotoCornerResizeStickyAndPersistence() {
@@ -386,11 +383,10 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     std::string dir = temp.path;
     fs::create_directories(dir + "/Images");
 
-    // Text label bitmap
     auto lbl = labelBitmap("Proof: x^2 + y^2 <= 1");
     assert(lbl && lbl->width >= 60 && lbl->height >= 20);
 
-    // Photo 4-corner resize & wireframe drag
+    // Check proportional corner resize and wireframe drag.
     Surface8 photo;
     photo.resize(600, 400);
     photo.fillRect(0, 0, 600, 400, 220);
@@ -403,7 +399,7 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     DraftController dc;
     dc.begin({{}, 1.0f, {}, img}, 0, 0, 1404, 1756, cam);
     RectI b0 = dc.item.screen(cam);
-    assert(!dc.startInteraction({10, 10}, cam, false)); // finger stray tap ignored
+    assert(!dc.startInteraction({10, 10}, cam, false)); // Ignore finger taps outside the item.
     assert(dc.startInteraction({float(b0.x1), float(b0.y1)}, cam, true));
     assert(dc.activeCorner == DraftController::Corner::BottomRight);
     dc.updateResize({float(b0.x1 + 150), float(b0.y1 + 100)}, 1404, 1756, cam);
@@ -411,7 +407,6 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     assert(std::abs(b1.x0 - b0.x0) <= 1 && b1.width() > b0.width() + 120);
     dc.endInteraction();
 
-    // Persistence + SVG + PNG export
     InkCanvasApp app;
     app.init(1404, 1872, dir);
     app.canvas.changeItem(0, &dc.item);
@@ -422,7 +417,7 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     assert(Storage::exportSVG(dir + "/out.svg", loaded));
     assert(Storage::exportPNG(dir + "/out.png", app.surface));
 
-    std::puts("[PASS] Sticky notes, 4-corner photo resize, wireframe drag, and atomic persistence/export");
+    std::puts("[PASS] Text labels, photo resize, wireframe drag, saves and exports");
 }
 
 static void testAppShellAndStylusClassifier() {
@@ -447,7 +442,7 @@ static void testAppShellAndStylusClassifier() {
     assert(std::string(shell.activeWorkspace()->id()) == "notes");
     assert(shell.surface() != nullptr && shell.surface()->width == 1404 && shell.surface()->height == 1872);
     assert(shell.idle());
-    // Before stylus ever seen, fingerDraws defaults true -> system edges blocked
+    // Finger drawing starts on, so system swipes start paused.
     assert(edgesBlocked);
 
     PointerSample pen{0, true, 500, 500, 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 1000};
@@ -457,8 +452,7 @@ static void testAppShellAndStylusClassifier() {
     assert(!StylusClassifier::explicitStylus(palm));
     assert(!StylusClassifier::isHardwareStylus(palm));
 
-    // Stylus detected -> switches fingerDraws off once (unblocks global edges for finger swipes),
-    // while activeStylus() consumes stylus pointer events directly with ZERO edge-IPC on pen-down/lift.
+    // First stylus contact restores finger swipes. Pen events need no gesture IPC.
     int edgeChanges = 0;
     shell.host.setSystemEdgesBlocked = [&](bool b) { edgesBlocked = b; ++edgeChanges; };
     shell.onPointerFrame({pen, palm}, 1000);
@@ -467,7 +461,7 @@ static void testAppShellAndStylusClassifier() {
     assert(edgeChanges == 1);
     shell.onPointerFrame({}, 1040);
     assert(!shell.activeStylus());
-    // Subsequent stylus strokes trigger ZERO system-edge IPC calls!
+    // Later strokes don't touch the system gesture flags.
     int before = edgeChanges;
     PointerSample pen2{0, true, 520, 520, 1800, 0, 0, InputDevKind::Digitizer, kToolPen, 2000};
     shell.onPointerFrame({pen2}, 2000);
@@ -512,15 +506,15 @@ static void testNotesFlowAndCleanList() {
         return false;
     };
 
-    // Open dock via corner badge & open Notes list
+    // Open Notes from the corner toolbar.
     assert(tapAction(Controls::CornerToggle, 100));
     assert(!app.ui.hidden);
     assert(tapAction(art::Menu, 200));
     assert(app.ui.panel == Controls::Panel::Menu);
 
-    // Create 2 new notes: MUST NOT pop up keyboard!
+    // New notes shouldn't open the keyboard.
     assert(tapAction(Controls::New, 300));
-    assert(titlePrompts == 0); // Instant create, NO keyboard popup!
+    assert(titlePrompts == 0);
     assert(app.ui.panel == Controls::Panel::None);
 
     assert(tapAction(art::Menu, 500));
@@ -528,7 +522,7 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(Controls::New, 600));
     assert(titlePrompts == 0);
 
-    // Re-open Notes list, rename row 1 ("Note 2" -> "Linear Algebra")
+    // Reopen Notes and rename "Note 2" to "Linear Algebra".
     assert(tapAction(art::Menu, 800));
     assert(app.ui.panel == Controls::Panel::Menu);
     assert(app.ui.notes.size() == 3);
@@ -537,25 +531,23 @@ static void testNotesFlowAndCleanList() {
     app.setTitle("Linear Algebra");
     assert(app.ui.notes[1].title == "Linear Algebra");
 
-    // Rename row 0 ("Note 3" -> "Quantum Mechanics Notes")
+    // Rename "Note 3" to "Quantum Mechanics Notes".
     assert(tapAction(Controls::RenameRow + 0, 1100));
     assert(titlePrompts == 2);
     app.setTitle("Quantum Mechanics Notes");
 
-    // Export preview PNG of the clean Notes list UI!
     if (std::getenv("INK_PREVIEWS")) {
         Storage::exportPNG("build/v2-notes.png", app.surface);
     }
 
-    // Safe 2-tap Delete on row 2
+    // The first tap asks; the second deletes.
     assert(tapAction(Controls::DeleteRow + 2, 1300));
-    assert(app.ui.notes.size() == 3); // First tap asks "Delete?"
+    assert(app.ui.notes.size() == 3);
     assert(!app.ui.confirmDeleteId.empty());
     assert(tapAction(Controls::DeleteRow + 2, 1500));
-    assert(app.ui.notes.size() == 2); // Second tap deletes cleanly!
+    assert(app.ui.notes.size() == 2);
 
-    // Corrupt all remaining files before deleting the current note.
-    // The app must switch to a fresh valid fallback instead of resurrecting the deleted note.
+    // With no readable note left, delete must start fresh without recreating the old file.
     std::ofstream(dir + "/notebook_1.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
     std::ofstream(dir + "/notebook_2.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
     if (app.ui.panel != Controls::Panel::Menu)
@@ -584,8 +576,8 @@ static void testNotesFlowAndCleanList() {
     assert(app.ui.hint == "Could not read note.");
     assert(tapAction(art::Menu, 1680));
 
-    // Verify press-and-hold tooltip on dock icon (>= 450ms) + dismissable bubble
-    assert(tapAction(art::Menu, 1700)); // close Notes panel -> dock visible
+    // Hold a toolbar icon for 450 ms to get a tip without opening its panel.
+    assert(tapAction(art::Menu, 1700)); // Close Notes to reveal the toolbar.
     assert(app.ui.panel == Controls::Panel::None);
     int gearX = -1, gearY = -1;
     for (int y = 1750; y < 1870 && gearX < 0; y += 8)
@@ -596,16 +588,15 @@ static void testNotesFlowAndCleanList() {
     app.onPointerFrame({hold}, 2000);
     app.onTick(2500); // 500ms hold -> tooltip appears!
     assert(app.ui.hint == "Paper & settings");
-    app.onPointerFrame({}, 2550); // Lift -> MUST NOT open Settings panel!
+    app.onPointerFrame({}, 2550); // Lifting after a hold shouldn't open Settings.
     assert(app.ui.panel == Controls::Panel::None);
     if (std::getenv("INK_PREVIEWS")) {
         Storage::exportPNG("build/v2-bubble.png", app.surface);
     }
-    // Tap bubble to dismiss immediately
     assert(tapAction(Controls::DismissHint, 2600));
     assert(app.ui.hint.empty());
 
-    // Open Brush Studio, pick Pencil, then IMMEDIATELY draw on canvas (no extra dismiss tap!)
+    // Draw after picking Pencil without another tap to dismiss the panel.
     assert(tapAction(art::Pen, 2700));
     assert(app.ui.panel == Controls::Panel::Brushes);
     assert(tapAction(Controls::BrushPencil, 2800));
@@ -620,7 +611,7 @@ static void testNotesFlowAndCleanList() {
     assert(app.ui.hidden);
     assert(app.canvas.strokeCount() == beforeStrokes + 1);
 
-    std::puts("[PASS] Instant new note, inline Rename, safe 2-tap Delete, hold tooltips & instant draw-from-menu");
+    std::puts("[PASS] Create, rename and delete notes; hold for tips; draw straight from the brush panel");
 }
 
 static void testRobustnessAndStress() {
@@ -629,7 +620,7 @@ static void testRobustnessAndStress() {
     std::string dir = temp.path;
     fs::create_directories(dir);
 
-    // 1. Text label save/load round-trip preserves label bitmap
+    // Save and reload a text label without changing its bitmap.
     Canvas c;
     auto lb = labelBitmap("Proof idea");
     assert(lb != nullptr);
@@ -641,7 +632,7 @@ static void testRobustnessAndStress() {
     assert(loaded.items.size() == 1);
     assert(loaded.items[0].bitmap->width == lb->width && loaded.items[0].bitmap->height == lb->height);
 
-    // 2. Corrupt / truncated / NaN-poisoned files MUST return false without crashing
+    // Reject corrupt, truncated or NaN-filled files without crashing.
     {
         std::ofstream bad(dir + "/corrupt.inkc", std::ios::binary);
         uint32_t magic = Storage::kMagic, ver = 1;
@@ -666,7 +657,7 @@ static void testRobustnessAndStress() {
         assert(!std::filesystem::exists(dir + "/oversized.inkc"));
     }
 
-    // 3. O(1) eraseBatch stress test on 3000 strokes + undo/redo
+    // Brush erase on 3,000 strokes, then undo and redo.
     Canvas stress;
     for (int i = 0; i < 3000; ++i) {
         Stroke s;
@@ -682,14 +673,14 @@ static void testRobustnessAndStress() {
     assert(stress.undo());
     assert(stress.redo());
 
-    // 4. End-to-end Hold-to-Snap, Lasso Select + Duplicate + Delete, Jump Pins, PDF Export, Async Save
+    // Exercise drawing and editing through the workspace.
     {
         InkCanvasApp a;
         a.init(1404, 1872, dir + "/e2e");
-        // Empty canvas shows onboarding whisper
+        // An empty canvas shows the gesture tip.
         assert(a.ui.showWhisper);
 
-        // Draw a freehand straight line and hold stylus still 400ms -> Hold-to-Snap!
+        // Hold the stylus still for 400 ms to snap a freehand line.
         int64_t t = 1000;
         for (int i = 0; i <= 12; ++i) {
             PointerSample p{0, true, 200.0f + i * 35.0f, 400.0f + (i % 2) * 2.0f, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t};
@@ -701,7 +692,6 @@ static void testRobustnessAndStress() {
         a.onPointerFrame({}, t + 430);
         assert(a.canvas.strokeCount() == 1);
 
-        // Export PDF + verify header/EOF
         std::string pdfPath = dir + "/e2e/out.pdf";
         assert(Storage::exportPDF(pdfPath, a.canvas));
         std::ifstream pdfIn(pdfPath, std::ios::binary);
@@ -709,14 +699,14 @@ static void testRobustnessAndStress() {
         assert(pdfData.rfind("%PDF-1.4", 0) == 0);
         assert(pdfData.find("%%EOF") != std::string::npos);
 
-        // Async auto-save on 2s idle tick + flush on forceSave
+        // Start autosave after 2 seconds idle, then flush it with forceSave().
         a.onTick(t + 3000);
         assert(!a.ui.showWhisper);
         a.forceSave();
         assert(fs::exists(dir + "/e2e/notebook_1.inkc"));
         assert(fs::exists(dir + "/e2e/notebook_1.thumb"));
 
-        // Lasso select around the snapped line (x: 200..620, y: 400)
+        // Loop around the snapped line at y = 400.
         a.ui.panel = Controls::Panel::Pick;
         a.ui.hidden = false;
         a.rebuildFull();
@@ -731,14 +721,13 @@ static void testRobustnessAndStress() {
         assert(a.ui.panel == Controls::Panel::Lasso);
         assert(a.canvas.hasSelection());
 
-        // Verify staggered 2-finger tap = Undo, staggered 3-finger tap = Redo, and 1-finger palm rest is ignored!
         a.ui.panel = Controls::Panel::None;
         a.ui.hidden = true;
         a.ui.badgeHidden = false;
         a.rebuildFull();
         assert(a.canvas.strokeCount() == 1);
         float camXBeforePalm = a.canvas.camera.x;
-        // 1-finger resting/drifting palm with fingerDraws OFF must NOT pan canvas
+        // A drifting palm shouldn't pan while finger drawing is off.
         PointerSample palm1{0, true, 500, 900, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 300};
         PointerSample palm2{0, true, 540, 920, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 360};
         a.onPointerFrame({palm1}, lt + 300);
@@ -746,7 +735,7 @@ static void testRobustnessAndStress() {
         a.onPointerFrame({}, lt + 400);
         assert(std::abs(a.canvas.camera.x - camXBeforePalm) < 0.01f);
 
-        // Staggered 2-finger tap (finger 0 lands, then finger 1 lands, then finger 0 lifts, then finger 1 lifts) -> Undo!
+        // Undo still works when two fingers land and lift at different times.
         PointerSample f0{0, true, 400, 700, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 500};
         PointerSample f1{1, true, 580, 710, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 520};
         a.onPointerFrame({f0}, lt + 500);
@@ -755,7 +744,7 @@ static void testRobustnessAndStress() {
         a.onPointerFrame({}, lt + 610);
         assert(a.canvas.strokeCount() == 0);
 
-        // Staggered 3-finger tap (slots 0, 1, 2 land & lift staggered) -> Redo!
+        // The same stagger with three fingers should redo.
         PointerSample t0{0, true, 360, 700, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 700};
         PointerSample t1{1, true, 500, 705, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 720};
         PointerSample t2{2, true, 640, 710, 0, 0, 0, InputDevKind::Capacitive, 0, lt + 740};
@@ -767,14 +756,14 @@ static void testRobustnessAndStress() {
         a.onPointerFrame({}, lt + 840);
         assert(a.canvas.strokeCount() == 1);
 
-        // Jump Pin: pin view, pan away, jump back
+        // Pan away and jump back to the pinned view.
         a.canvas.bookmarks.push_back({"Pin 1", a.canvas.camera.x, a.canvas.camera.y, a.canvas.camera.zoom});
         float origX = a.canvas.camera.x;
         a.canvas.camera.x += 500.0f;
         assert(a.canvas.camera.x > origX + 400.0f);
     }
 
-    std::puts("[PASS] Sticky round-trip, corrupt/NaN rejection, 3000-stroke erase, Hold-to-Snap, Lasso, PDF & AsyncSaver");
+    std::puts("[PASS] Storage round-trip, corrupt files, 3,000-stroke erase, shape snap, lasso, PDF and autosave");
 }
 
 static void testFailedAsyncSaveRetry() {
@@ -808,7 +797,7 @@ static void testFailedAsyncSaveRetry() {
 static void testAuditInvariants() {
     TestDirectory temp;
 
-    // 1. UTF-8-safe title truncation (never splits a multi-byte character at byte 48)
+    // The 48-byte title limit must not split a UTF-8 character.
     {
         InkCanvasApp app;
         app.init(1404, 1872, temp.path);
@@ -821,7 +810,7 @@ static void testAuditInvariants() {
         assert(savedTitle == std::string(47, 'a'));
     }
 
-    // 2. snapshot() rejects NaN stroke points and oversized bookmark names, matching parseNotebook()
+    // The writer rejects the same invalid points and bookmark names as the reader.
     {
         Canvas c;
         Stroke bad;
@@ -834,7 +823,7 @@ static void testAuditInvariants() {
         assert(!Storage::snapshot(c2).valid);
     }
 
-    // 3. AsyncSaver does not write metadata texts when snapshot save fails
+    // Don't write new metadata if the note couldn't be saved.
     {
         AsyncSaver saver;
         Storage::NotebookSnapshot invalid;
@@ -846,28 +835,27 @@ static void testAuditInvariants() {
         assert(!std::filesystem::exists(marker));
     }
 
-    // 4. Pen-down with dock open & stationary sample: first refresh is tiny Handwrite only;
-    //    deferred dock/badge refresh never fires mid-stroke, only after lift (Idle).
+    // Even with the toolbar open, pen-down sends only a small Handwrite update.
     {
         InkCanvasApp app;
         app.init(1404, 1872, temp.path);
-        app.ui.hidden = false; // dock visible
+        app.ui.hidden = false;
         app.consumeRefresh();
         PointerSample pen{0, true, 300, 300, 1200, 0, 0, InputDevKind::Digitizer, kToolPen, 100};
         app.onPointerFrame({pen}, 100);
         auto rDown = app.consumeRefresh();
         assert(rDown.kind == RefreshKind::Handwrite);
         assert(rDown.rect.width() < 64 && rDown.rect.height() < 64);
-        // Stationary pen sample (<1.2px move) while Mode::Ink must NOT flush lowPending mid-stroke!
+        // A sample moving less than 1.2 px shouldn't flush the toolbar update.
         PointerSample penHold{0, true, 300.2f, 300.2f, 1200, 0, 0, InputDevKind::Digitizer, kToolPen, 108};
         app.onPointerFrame({penHold}, 108);
         auto rHold = app.consumeRefresh();
         assert(rHold.rect.empty());
-        // Lift pen -> Idle -> deferred dock-hide strip flushes cleanly
+        // Pen lift lets the deferred toolbar update go through.
         app.onPointerFrame({}, 120);
         auto rLift = app.consumeRefresh();
         assert(!rLift.rect.empty());
-        // rebuildFull clears any pending lowPending
+        // A full redraw supersedes queued UI updates.
         app.ui.hidden = true;
         app.ui.badgeHidden = false;
         app.onPointerFrame({pen}, 200);
@@ -878,7 +866,7 @@ static void testAuditInvariants() {
         assert(r2.rect.empty());
     }
 
-    std::puts("[PASS] Audit invariants: UTF-8 title trim, snapshot validation, AsyncSaver atomicity, rebuildFull");
+    std::puts("[PASS] UTF-8 titles, snapshot validation, atomic saves and deferred redraws");
 }
 
 int main() {
@@ -893,6 +881,6 @@ int main() {
     testRobustnessAndStress();
     testFailedAsyncSaveRetry();
     testAuditInvariants();
-    std::puts("ALL V2 INKCANVAS TESTS PASSED!");
+    std::puts("All InkCanvas tests passed.");
     return 0;
 }

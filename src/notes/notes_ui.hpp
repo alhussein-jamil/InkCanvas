@@ -11,7 +11,7 @@ namespace inkcanvas {
 class Controls : public UiChrome {
 public:
     enum Action {
-        // Dock & core actions
+        // Toolbar actions
         Smaller = art::Count,
         Actual,
         Larger,
@@ -25,29 +25,29 @@ public:
         Hide,
         CornerToggle,
         DismissHint,
-        // Brush Studio actions (100..115)
+        // Brushes and shades
         BrushFineliner = 100,
         BrushFountain,
         BrushPencil,
         BrushMarker,
         BrushHighlighter,
-        Shade0 = 110, // 6 visual grayscale swatches (110..115)
+        Shade0 = 110,
         Shade5 = 115,
-        // Paper templates (120..124)
+        // Paper templates
         Paper = 120,
-        // Slider & settings (130..133)
+        // Width and settings
         Slider = 130,
         FingerDrawsToggle,
         WholeErase,
         BrushErase,
-        // Shapes (140..145)
+        // Shapes
         ShapeLine = 140,
         ShapeArrow,
         ShapeRect,
         ShapeCircle,
         ShapeTriangle,
         ShapeAxes,
-        // Insert & Place (150..159)
+        // Insert and place items
         AddText = 150,
         AddImage,
         SelectItem,
@@ -61,7 +61,7 @@ public:
         LassoDelete,
         LassoDone,
         ClearCanvas,
-        // Dynamic lists (non-overlapping ranges, wide enough for any note count)
+        // Leave room between action ranges for rows from long lists.
         File = 200,
         Note = 1000,
         RenameRow = 1 << 24,
@@ -109,21 +109,21 @@ public:
     static constexpr uint8_t kShades[6] = {0, 42, 85, 128, 170, 210};
     static constexpr int sliderRadius = 320, minWidth = 2, maxWidth = 24;
     int halfPixels = 6;
-    uint8_t inkShade = 0; // Active grayscale shade from kShades
+    uint8_t inkShade = 0;
 
     ToolType activeBrush = ToolType::Fineliner;
     ShapeKind activeShape = ShapeKind::Line;
     bool brushErase = false;
-    bool fingerDraws = false; // Simplified: 2-finger pan/pinch/undo ALWAYS work; optional 1-finger ink
+    bool fingerDraws = false; // Two-finger gestures work either way.
 
-    int tool = art::Pen; // art::Pen (writing), art::Erase, art::Line (shapes), art::Move
+    int tool = art::Pen;
     bool hidden = true;
-    bool badgeHidden = false; // Auto-hides corner badge while actively drawing!
+    bool badgeHidden = false;
     std::string hint;
 
     static constexpr int pageSize = 5;
-    static constexpr int notesPageSize = 6; // 3x2 visual thumbnail grid
-    static constexpr int bar = 116; // Slightly taller for BIGGER, ultra-legible 54px icons!
+    static constexpr int notesPageSize = 6; // 3 by 2 thumbnail grid
+    static constexpr int bar = 116;
 
     int widthAt(float x) const {
         float fraction = std::clamp(0.5f + (x - layout.width * 0.5f) / (2.0f * sliderRadius * layout.scale), 0.0f, 1.0f);
@@ -131,7 +131,6 @@ public:
     }
     float inkWidth() const { return halfPixels * 0.5f; }
 
-    // Concise tooltip descriptions shown when pressing and holding any icon
     static const char* actionTooltip(int action) {
         if (action >= Shade0 && action <= Shade5) return "Ink shade";
         if (action >= Paper && action < Paper + 5) {
@@ -144,12 +143,12 @@ public:
         if (action >= RenameRow) return "Rename note";
         if (action >= Note)      return "Open note";
         switch (action) {
-            case art::Pen:          return "Brushes, shades & size";
-            case art::Erase:        return "Eraser modes";
+            case art::Pen:          return "Brushes, shades and width";
+            case art::Erase:        return "Choose an eraser";
             case art::Circle:       return "Shapes";
-            case art::Plus:         return "Insert text, image or sticky";
-            case art::Undo:         return "Undo (or 2-finger tap)";
-            case art::Redo:         return "Redo (or 3-finger tap)";
+            case art::Plus:         return "Add text or an image";
+            case art::Undo:         return "Undo (tap with two fingers)";
+            case art::Redo:         return "Redo (tap with three fingers)";
             case art::Zoom:         return "Zoom & pan";
             case art::Gear:         return "Paper & settings";
             case art::Menu:         return "Notes";
@@ -160,8 +159,8 @@ public:
             case BrushPencil:       return "Graphite pencil";
             case BrushMarker:       return "Chisel marker";
             case BrushHighlighter:  return "Highlighter";
-            case WholeErase:        return "Erase whole stroke";
-            case BrushErase:        return "Erase by brush";
+            case WholeErase:        return "Erase whole strokes";
+            case BrushErase:        return "Erase with a brush";
             case ShapeLine:         return "Line";
             case ShapeArrow:        return "Arrow";
             case ShapeRect:         return "Rectangle";
@@ -170,7 +169,7 @@ public:
             case ShapeAxes:         return "Coordinate axes";
             case AddText:           return "Insert text";
             case AddImage:          return "Insert image";
-            case SelectItem:        return "Select & move item";
+            case SelectItem:        return "Select and move items";
             case Smaller:           return "Zoom out";
             case Actual:            return "Reset zoom to 100%";
             case Larger:            return "Zoom in";
@@ -178,9 +177,9 @@ public:
             case art::Move:         return "Pan canvas";
             case FingerDrawsToggle: return "Toggle finger drawing";
             case Guide:             return "Gesture guide";
-            case Refresh:           return "Full E-Ink refresh";
-            case Export:            return "Export SVG & PNG";
-            case Leave:             return "Save & exit";
+            case Refresh:           return "Refresh the screen";
+            case Export:            return "Export PDF, SVG and PNG";
+            case Leave:             return "Save and exit";
             case New:               return "New note";
             case Cancel:            return "Cancel";
             case Remove:            return "Delete item";
@@ -196,7 +195,6 @@ public:
 
     int dockHeight() const { return layout.px(bar); }
 
-    // Fixed-position bottom-right active-tool badge (fullscreen)
     RectI cornerBadgeRect() const {
         int pad = 22, sz = 82;
         return layout.rect({layout.span - pad - sz, -pad - sz, layout.span - pad, -pad});
@@ -241,7 +239,6 @@ public:
         endFrame();
     }
 
-    // Transient top-right mini-map shown ONLY during active pan/zoom
     RectI miniMapRect() const {
         return layout.topRect({layout.span - 168, 28, layout.span - 24, 212}).expanded(8);
     }
@@ -249,7 +246,6 @@ public:
     void drawMiniMap(Surface8& s, const RectF& content, const RectF& view) const {
         RectI mr = layout.topRect({layout.span - 164, 32, layout.span - 28, 208});
         if (mr.empty()) return;
-        // White card with subtle border
         s.fillRect(mr.x0, mr.y0, mr.x1, mr.y1, 255);
         s.strokeRect(mr.x0, mr.y0, mr.x1, mr.y1, std::max(1, layout.px(2)), 60);
 
@@ -286,14 +282,13 @@ public:
         }
     }
 
-    // Purely visual live S-curve stroke preview + dot-to-dot width slider (zero words)
     void drawWidthPreview(Surface8& s) const {
         int c = layout.span / 2;
         int cardBottom = -bar - 16;
         auto area = widthArea();
         s.fillRect(area.x0, area.y0, area.x1, area.y1, 255);
 
-        // 1. Live S-curve rendered with the ACTUAL selected brush, width, and shade
+        // Use the canvas brush so the preview matches the next stroke.
         int py = cardBottom - 148;
         Stroke preview;
         preview.tool = activeBrush;
@@ -315,7 +310,6 @@ public:
         Camera idCam;
         rasterizeStroke(s, preview, idCam, &area);
 
-        // 2. Width slider with visual thin-dot (left) -> thick-dot (right) endpoints
         int sy = cardBottom - 56;
         s.fillCircle(float(layout.x(c - sliderRadius - 44)), float(layout.y(sy)), float(layout.px(6)), 80);
         s.fillCircle(float(layout.x(c + sliderRadius + 44)), float(layout.y(sy)), float(layout.px(16)), 0);
@@ -332,10 +326,9 @@ private:
         const int dock = -bar;
         const int cardBottom = dock - 16;
 
-        // Fullscreen mode: live active-tool corner badge + subtle empty-canvas whisper!
         if (hidden) {
             if (showWhisper && hint.empty()) {
-                std::string msg = "2-finger pan & pinch  |  2-finger tap undo  |  Tap corner for tools";
+                std::string msg = "Two fingers to pan, pinch or tap to undo. Tap the corner for tools.";
                 int cx = w / 2 - measure(msg) / 2;
                 for (auto ch : msg) {
                     int i = glyph(ch);
@@ -344,7 +337,6 @@ private:
                 }
             }
             if (!badgeHidden) {
-                // Only the sleek bottom-right active-tool badge in fullscreen (full canvas drawable!)
                 int pad = 22, sz = 82;
                 RectI br{w - pad - sz, -pad - sz, w - pad, -pad};
                 floatingCard(s, br);
@@ -359,7 +351,7 @@ private:
             return;
         }
 
-        // Lasso Selection floating bar (Duplicate | Delete | Done)
+        // Keep lasso actions close while the selection is active.
         if (panel == Panel::Lasso) {
             int c = w / 2;
             floatingCard(s, {c - 228, dock + 10, c + 228, -10});
@@ -370,7 +362,6 @@ private:
                 buttons.push_back({{cx - 56, dock + 6, cx + 56, -6}, action});
             };
             lBtn(c - 144, LassoDup, false, [&](int cx, int cy, bool inv) {
-                // Crisp overlapping-squares duplicate glyph
                 uint8_t fg = inv ? 255 : 0;
                 seg(s, cx - 18, cy - 16, cx + 8,  cy - 16, 2.2f, fg);
                 seg(s, cx - 18, cy - 16, cx - 18, cy + 10, 2.2f, fg);
@@ -387,7 +378,6 @@ private:
             return;
         }
 
-        // Object Placement floating dock (compact, purely visual icons)
         if (panel == Panel::Place || panel == Panel::Pick) {
             int c = w / 2;
             auto iconBtn = [&](int cx, int icon, int action, bool dark = false) {
@@ -415,19 +405,18 @@ private:
             return;
         }
 
-        // Sleek 11-icon Floating Bottom Dock (BIG 54u icons, generous breathing room!)
         constexpr int dockIcons[] = {
-            art::Pen,    // Brushes group
-            art::Erase,  // Eraser & Clear Canvas
-            art::Circle, // Shapes group
-            art::Select, // Select item (move/resize/delete) or Lasso strokes
-            art::Plus,   // Insert (Text / Image)
+            art::Pen,
+            art::Erase,
+            art::Circle, // Shape picker
+            art::Select,
+            art::Plus,
             art::Undo,
             art::Redo,
-            art::Zoom,   // Zoom & Pan
-            art::Gear,   // Paper & Settings
-            art::Menu,   // Notes
-            art::Down    // Hide to corner badge
+            art::Zoom,
+            art::Gear,
+            art::Menu, // Notes
+            art::Down  // Collapse to the corner badge
         };
         constexpr int kCount = int(std::size(dockIcons));
         int unit = std::min(116, (w - 110) / kCount);
@@ -474,13 +463,12 @@ private:
             x += unit;
         }
 
-        // === Purely Visual Floating Popover Panels ===
+        // +--- What's in the toolbar? ---+
         if (panel == Panel::Brushes) {
             int c = w / 2;
             int y0 = cardBottom - 410;
             floatingCard(s, {c - 460, y0, c + 460, cardBottom});
 
-            // Row 1: 5 Crisp Visual Brush Icons (Fineliner, Fountain, Pencil, Marker, Highlighter)
             const ToolType bTypes[5] = {
                 ToolType::Fineliner, ToolType::Fountain, ToolType::Pencil,
                 ToolType::Marker, ToolType::Highlighter
@@ -498,7 +486,6 @@ private:
                 buttons.push_back({tile.expanded(8), bActs[i]});
             }
 
-            // Row 2: 6 Visual Grayscale Shade Swatches — ZERO text
             fill(s, {c - 410, y0 + 114, c + 410, y0 + 116}, 215);
             int shadeY = y0 + 162;
             for (int i = 0; i < 6; ++i) {
@@ -517,12 +504,10 @@ private:
             }
             fill(s, {c - 410, y0 + 206, c + 410, y0 + 208}, 215);
 
-            // Row 3 + 4: Live S-Curve Stroke Preview + Visual Width Slider
             drawWidthPreview(s);
             buttons.push_back({{c - 400, cardBottom - 102, c + 400, cardBottom - 12}, Slider});
 
         } else if (panel == Panel::Eraser) {
-            // Eraser modes (Stroke | Brush) + divider + Clear Canvas stop-sign (⊘)
             int c = w / 2 - 180;
             floatingCard(s, {c - 266, cardBottom - 148, c + 266, cardBottom});
             auto tile = [&](int cx, int act, bool sel, bool brushMode, const char* lbl) {
@@ -549,7 +534,6 @@ private:
             }
 
         } else if (panel == Panel::Shapes) {
-            // Single-row 6-icon purely visual Shape Bar — ZERO words
             int c = w / 2;
             floatingCard(s, {c - 432, cardBottom - 124, c + 432, cardBottom});
             int cy = cardBottom - 62;
@@ -567,7 +551,6 @@ private:
             }
 
         } else if (panel == Panel::Insert) {
-            // Compact 2-icon purely visual Insert Pill (Text | Image) — Select is now on the main dock!
             int c = w / 2;
             floatingCard(s, {c - 154, cardBottom - 124, c + 154, cardBottom});
             int cy = cardBottom - 62;
@@ -580,7 +563,7 @@ private:
             int c = w / 2, y = cardBottom - imagesDepth();
             floatingCard(s, {c - 500, y, c + 500, cardBottom});
             label(s, c, y + 52, "Images");
-            label(s, c, y + 104, "Copy PNG, JPG or BMP to InkCanvas/Images");
+            label(s, c, y + 104, "Put PNG, JPG or BMP files in InkCanvas/Images");
             if (files.empty()) label(s, c, y + 196, "No images found");
             for (int i = 0; i < pageSize; ++i) {
                 int index = page * pageSize + i;
@@ -621,14 +604,12 @@ private:
             }
 
         } else if (panel == Panel::Menu) {
-            // Visual 3x2 Thumbnail Notes Grid (modern reMarkable / Supernote style)
             int c = w / 2;
             const int halfW = 486;
             const int left = c - halfW, right = c + halfW;
             const int y0 = cardBottom - notesDepth();
             floatingCard(s, {left, y0, right, cardBottom});
 
-            // Header: left-aligned "Notes (N)" + right-aligned dark "+ New" pill
             std::string heading = "Notes (" + std::to_string(notes.size()) + ")";
             labelLeft(s, left + 40, y0 + 58, heading);
             {
@@ -653,13 +634,12 @@ private:
                 int yCard = gridTop + rIdx * (cardH + gapY);
                 RectI card{x0, yCard, x0 + cardW, yCard + cardH};
 
-                // Card frame (active note gets bold double frame!)
+                // The double border marks the open note.
                 box(s, card, false, 14);
                 if (isActive) {
                     box(s, card.expanded(-3), false, 12);
                 }
 
-                // Visual page thumbnail preview
                 RectI thumbBox{x0 + 14, yCard + 14, x0 + cardW - 14, yCard + 216};
                 if (row.thumb && !row.thumb->pixels.empty()) {
                     blitThumb(s, *row.thumb, thumbBox);
@@ -670,10 +650,8 @@ private:
                 }
                 fill(s, {x0 + 14, yCard + 216, x0 + cardW - 14, yCard + 218}, 220);
 
-                // Tapping thumbnail opens the note immediately
                 buttons.push_back({{x0, yCard, x0 + cardW, yCard + 220}, Note + index});
 
-                // Card footer: title + inline Rename / Delete (or "Delete?" confirm)
                 int fy = yCard + 256;
                 if (confirming) {
                     RectI cf{x0 + 24, fy - 28, x0 + cardW - 24, fy + 28};
@@ -714,12 +692,10 @@ private:
             }
 
         } else if (panel == Panel::Settings) {
-            // Purely visual Settings card: 5 paper swatches + finger-ink switch + 4 icon actions
             int c = w / 2;
             int y0 = cardBottom - 394;
             floatingCard(s, {c - 500, y0, c + 500, cardBottom});
 
-            // Row 1: 5 Paper pattern tiles (zero "Paper" label)
             for (int i = 0; i < 5; ++i) {
                 int cx = c + (i - 2) * 184;
                 RectI tile{cx - 76, y0 + 28, cx + 76, y0 + 150};
@@ -732,10 +708,9 @@ private:
                 buttons.push_back({tile, Paper + i});
             }
 
-            // Row 2: Crisp "Finger draw" label + capsule toggle switch
             fill(s, {c - 445, y0 + 194, c + 445, y0 + 196}, 215);
             int ty = y0 + 244;
-            labelLeft(s, c - 420, ty, "Finger draw");
+            labelLeft(s, c - 420, ty, "Finger drawing");
             {
                 RectI sw{c + 308, ty - 26, c + 420, ty + 26};
                 box(s, sw, fingerDraws, 26);
@@ -744,7 +719,6 @@ private:
                 buttons.push_back({{c - 430, ty - 42, c + 430, ty + 42}, FingerDrawsToggle});
             }
 
-            // Row 3: 4 Icon-only actions (Help, Refresh, Export, Exit)
             fill(s, {c - 445, y0 + 292, c + 445, y0 + 294}, 215);
             int actions[] = {Guide, Refresh, Export, Leave};
             int symbols[] = {art::Help, art::Refresh, art::Save, art::Exit};
@@ -759,10 +733,9 @@ private:
             floatingCard(s, {c - 320, cardBottom - 204, c + 320, cardBottom});
             label(s, c, cardBottom - 146, "Save and exit?");
             button(s, c - 148, cardBottom - 62, 264, -1, "Cancel");
-            button(s, c + 148, cardBottom - 62, 264, Leave, "Save & exit", true);
+            button(s, c + 148, cardBottom - 62, 264, Leave, "Save and exit", true);
         }
 
-        // Always render top-center notification / tooltip bubble if active (never overlaps bottom menus)
         if (!hint.empty()) drawHint(s);
     }
 
@@ -770,7 +743,7 @@ private:
         drawTopBubble(s, hint, DismissHint);
     }
 
-    // === Crisp Vector UI Glyphs (purely visual, scale cleanly with layout) ===
+    // +--- Tiny ink drawings ---+
     void seg(Surface8& s, int x0, int y0, int x1, int y1, float rUnits, uint8_t g, bool textured = false) const {
         float r = std::max(1.0f, rUnits * layout.scale);
         s.drawCapsule(float(layout.x(x0)), float(layout.y(y0)), r,
@@ -787,54 +760,41 @@ private:
         } else if (t == ToolType::Fountain) {
             stamp(s, cx, cy, art::Brush, inv);
         } else if (t == ToolType::Pencil) {
-            // Crisp outlined wooden pencil: hollow angled hexagonal body, ferrule + eraser cap, triangular cone + sharp graphite tip
-            // Outer body parallel walls (45 deg)
-            seg(s, cx - 14, cy + 2,  cx + 10, cy - 22, lw, fg); // top-left edge
-            seg(s, cx - 2,  cy + 14, cx + 22, cy - 10, lw, fg); // bottom-right edge
-            // Eraser cap & metal ferrule bands at top-right
-            seg(s, cx + 10, cy - 22, cx + 22, cy - 10, lw, fg); // eraser end
-            seg(s, cx + 4,  cy - 16, cx + 16, cy - 4,  lw, fg); // ferrule seam 1
-            seg(s, cx + 1,  cy - 13, cx + 13, cy - 1,  1.6f, fg); // ferrule seam 2
-            // Center wood flute line along barrel
+            // Eraser and ferrule at one end, sharpened wood and graphite at the other.
+            seg(s, cx - 14, cy + 2,  cx + 10, cy - 22, lw, fg);
+            seg(s, cx - 2,  cy + 14, cx + 22, cy - 10, lw, fg);
+            seg(s, cx + 10, cy - 22, cx + 22, cy - 10, lw, fg);
+            seg(s, cx + 4,  cy - 16, cx + 16, cy - 4,  lw, fg);
+            seg(s, cx + 1,  cy - 13, cx + 13, cy - 1,  1.6f, fg);
             seg(s, cx - 8,  cy + 8,  cx + 7,  cy - 7,  1.5f, fg);
-            // Sharpened wooden cone meeting at sharp tip (-22, +22)
             seg(s, cx - 14, cy + 2,  cx - 22, cy + 22, lw, fg);
             seg(s, cx - 2,  cy + 14, cx - 22, cy + 22, lw, fg);
-            seg(s, cx - 14, cy + 2,  cx - 2,  cy + 14, 1.6f, fg); // wood collar zig-line
-            // Solid dark graphite tip
+            seg(s, cx - 14, cy + 2,  cx - 2,  cy + 14, 1.6f, fg);
             seg(s, cx - 18, cy + 16, cx - 22, cy + 22, 3.0f, fg);
             seg(s, cx - 16, cy + 18, cx - 22, cy + 22, 3.0f, fg);
         } else if (t == ToolType::Marker) {
-            // Unmistakable fat vertical-ish felt-tip marker: wide barrel, collar step, bold chisel nib + crisp stroke
-            // Wide rounded barrel outline (upright, slightly bold)
-            seg(s, cx - 12, cy - 24, cx + 12, cy - 24, lw, fg); // top
-            seg(s, cx - 12, cy - 24, cx - 12, cy + 4,  lw, fg); // left wall
-            seg(s, cx + 12, cy - 24, cx + 12, cy + 4,  lw, fg); // right wall
-            seg(s, cx - 12, cy + 4,  cx + 12, cy + 4,  lw, fg); // shoulder
-            seg(s, cx - 11, cy - 14, cx + 11, cy - 14, 1.8f, fg); // cap band
-            // Tapered collar
+            // The broad nib and ink dash set the marker apart from the pen.
+            seg(s, cx - 12, cy - 24, cx + 12, cy - 24, lw, fg);
+            seg(s, cx - 12, cy - 24, cx - 12, cy + 4,  lw, fg);
+            seg(s, cx + 12, cy - 24, cx + 12, cy + 4,  lw, fg);
+            seg(s, cx - 12, cy + 4,  cx + 12, cy + 4,  lw, fg);
+            seg(s, cx - 11, cy - 14, cx + 11, cy - 14, 1.8f, fg);
             seg(s, cx - 8,  cy + 4,  cx - 6,  cy + 13, lw, fg);
             seg(s, cx + 8,  cy + 4,  cx + 6,  cy + 13, lw, fg);
-            // Bold solid felt nib at bottom
             seg(s, cx - 6,  cy + 13, cx + 6,  cy + 13, lw, fg);
             seg(s, cx - 5,  cy + 15, cx + 5,  cy + 21, 3.8f, fg);
             seg(s, cx - 5,  cy + 21, cx + 5,  cy + 15, 3.8f, fg);
-            // Crisp thick horizontal marker dash underneath
             seg(s, cx - 22, cy + 26, cx + 22, cy + 26, 3.4f, fg);
         } else if (t == ToolType::Highlighter) {
-            // Unmistakable angled chisel highlighter + wide soft highlight ribbon behind tip
-            // Wide soft highlight ribbon on bottom
+            // Draw the pale highlight behind the chisel tip.
             seg(s, cx - 26, cy + 21, cx + 26, cy + 21, 6.5f, mid);
-            // Wide angled highlighter body (hollow outline, distinct asymmetric wedge tip)
-            seg(s, cx - 10, cy - 4,  cx + 12, cy - 24, lw, fg); // upper barrel edge
-            seg(s, cx + 4,  cy + 10, cx + 24, cy - 10, lw, fg); // lower barrel edge
-            seg(s, cx + 12, cy - 24, cx + 24, cy - 10, lw, fg); // back end
-            seg(s, cx - 10, cy - 4,  cx + 4,  cy + 10, lw, fg); // neck collar
-            // Asymmetric flat chisel nib touching the highlight ribbon
+            seg(s, cx - 10, cy - 4,  cx + 12, cy - 24, lw, fg);
+            seg(s, cx + 4,  cy + 10, cx + 24, cy - 10, lw, fg);
+            seg(s, cx + 12, cy - 24, cx + 24, cy - 10, lw, fg);
+            seg(s, cx - 10, cy - 4,  cx + 4,  cy + 10, lw, fg);
             seg(s, cx - 10, cy - 4,  cx - 21, cy + 12, lw, fg);
             seg(s, cx + 4,  cy + 10, cx - 11, cy + 20, lw, fg);
-            seg(s, cx - 21, cy + 12, cx - 11, cy + 20, 3.2f, fg); // bold flat chisel edge
-            // Clean hollow interior highlight reflection
+            seg(s, cx - 21, cy + 12, cx - 11, cy + 20, 3.2f, fg);
             (void)bg;
         }
     }
@@ -886,12 +846,12 @@ private:
     void drawEraserGlyph(Surface8& s, int cx, int cy, bool brushMode, bool inv) const {
         uint8_t fg = inv ? 255 : 0;
         if (!brushMode) {
-            // Whole-stroke eraser: stroke line crossed out by crisp X
+            // Cross out a stroke for whole-stroke erase.
             seg(s, cx - 26, cy + 16, cx + 26, cy - 16, 2.4f, inv ? 180 : 140);
             seg(s, cx - 13, cy - 13, cx + 13, cy + 13, 3.0f, fg);
             seg(s, cx + 13, cy - 13, cx - 13, cy + 13, 3.0f, fg);
         } else {
-            // Brush/pixel eraser: circular eraser nib ring + dot
+            // Show the nib's footprint for brush erase.
             constexpr int kN = 24;
             for (int i = 0; i < kN; ++i) {
                 float a0 = i * 6.2831853f / kN;
@@ -903,7 +863,6 @@ private:
         }
     }
 
-    // Crisp prohibition / clear stop-sign (circle with 45-degree diagonal slash)
     void drawStopClearGlyph(Surface8& s, int cx, int cy) const {
         constexpr int kN = 28;
         const float r = 2.8f;

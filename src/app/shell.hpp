@@ -10,9 +10,7 @@
 
 namespace inkcanvas {
 
-// Top-level application shell owning the active WorkspaceView and PlatformHost.
-// Designed to host multiple switchable workspaces (e.g., Notes + future Reader)
-// without coupling platform code to any single workspace implementation.
+// Keep workspace changes out of the platform event loop.
 class AppShell {
 public:
     PlatformHost host;

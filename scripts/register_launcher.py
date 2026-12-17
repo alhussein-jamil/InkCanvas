@@ -1,4 +1,4 @@
-"""Register InkCanvas using absolute PocketBook paths, preserving other entries."""
+"""Add InkCanvas to the PocketBook home screen without touching other entries."""
 import json
 import os
 from pathlib import Path
@@ -15,8 +15,7 @@ def register(root: Path):
     key = "U_InkCanvas"
     mount = Path("/mnt/ext1")
     launcher = "applications/InkCanvas.app"
-    # The relative path from the generic template failed to start our shell
-    # launcher. Use the same on-device path as the standard Applications entry.
+    # Relative paths didn't start the shell launcher. Use its absolute path on the reader.
     entry = {
         "path": str(mount / launcher),
         "title": "InkCanvas",
@@ -28,7 +27,7 @@ def register(root: Path):
         if not (root / item).is_file():
             raise FileNotFoundError(item)
     if key in apps and apps[key].get("path") not in (launcher, entry["path"]):
-        raise ValueError(f"{key} already names a different application")
+        raise ValueError(f"{key} already points to another app")
     apps.setdefault(key, {}).update(entry)
     if not any(key in group.get("apps", []) for group in groups):
         general = next(group for group in groups if group["title"] == "@General")
@@ -40,11 +39,11 @@ def register(root: Path):
         staged = view.with_suffix(".inkcanvas.tmp")
         staged.write_text(json.dumps(config, ensure_ascii=False, indent=4) + "\n", encoding="utf-8")
         if view.read_bytes() != original:
-            raise RuntimeError("PocketBook desktop configuration changed during installation")
+            raise RuntimeError("The home-screen configuration changed during install; it was not overwritten")
         os.replace(staged, view)
     if json.loads(view.read_bytes()) != config:
-        raise IOError("Launcher registration verification failed")
-    print(f"Verified {key} in PocketBook launcher configuration")
+        raise IOError("Could not verify the InkCanvas home-screen entry")
+    print(f"Verified the PocketBook home-screen entry ({key})")
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-// Deterministic InkPad One replay. Timings include the final lift, not display hardware.
+// Replay fixed input through pen lift. These timings don't include the display.
 #include "notes/notes_workspace.hpp"
 #include <chrono>
 #include <cstdio>
@@ -58,7 +58,7 @@ int main() {
                tool == art::Move ? "pan" : tool == art::Line ? "line" : "circle",
                us(start,rendered),us(rendered,lift),us(lift,done),us(done,saved),updates,area);
     }
-    // Benchmark photo drag + corner-resize wireframe vs final settle
+    // Time the photo outline separately from the redraw on lift.
     {
         Surface8 surf, bg;
         surf.resize(1404, 1872);

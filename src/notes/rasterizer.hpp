@@ -96,9 +96,8 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
         return dirty;
     }
 
-    // Zero-allocation midpoint quadratic Bezier smoothing for multi-point strokes.
-    // Sharp corners (dot <= 0) stay crisp; nearly straight bends (<= 0.6 px) emit 1 segment;
-    // smooth curves emit 3 quadratic Bezier sub-segments (t = 1/3, 2/3, 1.0).
+    // Keep sharp corners (dot <= 0) and draw near-straight bends (<= 0.6 px) as one segment.
+    // Sample other midpoint Bezier curves at 1/3, 2/3 and 1 without allocating.
     float m0x = 0.5f * (p0x + p1x);
     float m0y = 0.5f * (p0y + p1y);
     float rm0 = 0.5f * (r0 + r1);

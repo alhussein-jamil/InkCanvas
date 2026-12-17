@@ -33,13 +33,13 @@ struct StrokePoint {
     float x = 0.0f;
     float y = 0.0f;
     uint16_t pressure = 2048; // 0..4095
-    uint16_t dt_ms = 0;       // delta ms from previous point
+    uint16_t dt_ms = 0;       // milliseconds since the previous point
 };
 
 struct Stroke {
     uint32_t id = 0;
     ToolType tool = ToolType::Fineliner;
-    uint8_t gray = 0;         // 0 = pure black, 255 = white
+    uint8_t gray = 0;         // 0 is black, 255 is white
     float base_width = 2.6f;  // world units
     RectF bounds;
     std::vector<StrokePoint> points;

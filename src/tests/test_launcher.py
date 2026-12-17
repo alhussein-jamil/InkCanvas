@@ -1,4 +1,4 @@
-"""Regression tests for the PocketBook desktop entry and independent rescue launcher."""
+"""Check that reinstalling InkCanvas keeps the desktop entries and rescue launcher intact."""
 import json
 from pathlib import Path
 import subprocess

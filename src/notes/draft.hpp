@@ -9,9 +9,7 @@
 
 namespace inkcanvas {
 
-// Interactive placement, drag-move, and 4-corner proportional resize controller
-// for photos and text labels. Uses lightweight 1-bit wireframe previews during
-// active drags/resizes to eliminate E-Ink grayscale lag, then settles crisply on lift.
+// Move and resize items with a 1-bit outline while dragging to avoid grayscale lag.
 class DraftController {
 public:
     enum class Corner : int8_t {
@@ -22,8 +20,8 @@ public:
         BottomRight = 3,
     };
 
-    static constexpr int kHandleHalf = 11;    // Visual 22x22 px corner handle
-    static constexpr int kHandleHitPad = 34;  // Generous 68x68 px touch/pen target
+    static constexpr int kHandleHalf = 11;    // Draw the handle at 22 by 22 px.
+    static constexpr int kHandleHitPad = 34;  // Give it a larger, 68 by 68 px target.
     static constexpr int kBorderPad = 6;
     static constexpr int kWireRefreshPad = kHandleHalf + 6;
     static constexpr int kMinScreenDim = 36;
@@ -32,14 +30,14 @@ public:
     size_t index = 0;
     bool active = false;
     bool existing = false;
-    bool interacting = false; // true while actively dragging or resizing
+    bool interacting = false; // A drag or resize is in progress.
     bool dirty = false;
     int64_t nextPaintMs = 0;
 
     Corner activeCorner = Corner::None;
     Vec2 dragOffset{};
-    Vec2 anchorWorld{};       // Opposite corner pinned during corner-drag resize
-    RectI lastPainted{};      // Last bounding rect painted onto surface
+    Vec2 anchorWorld{};       // The corner opposite the one being dragged stays put.
+    RectI lastPainted{};
 
     void reset() {
         item = {};
@@ -74,7 +72,7 @@ public:
         item.origin = worldCenter - Vec2{b.width(), b.height()} * 0.5f;
     }
 
-    // Hit-test the 4 corner handles in screen coordinates (returns nearest corner within hit radius)
+    // Use the nearest handle if the enlarged targets overlap.
     Corner hitCorner(Vec2 pos, const Camera& cam) const {
         if (!active || !item.bitmap) return Corner::None;
         RectI box = item.screen(cam);
@@ -96,9 +94,7 @@ public:
         return best;
     }
 
-    // Start dragging body or resizing via a corner handle.
-    // When `allowTapMove` is true (stylus), tapping outside centers the object there;
-    // when false (finger), stray outside taps are ignored so palms never teleport items.
+    // A stylus tap can move the item to a new spot. Ignore stray finger taps outside it.
     bool startInteraction(Vec2 pos, const Camera& cam, bool allowTapMove = false) {
         if (!active || !item.bitmap) return false;
         Corner c = hitCorner(pos, cam);
@@ -163,7 +159,7 @@ public:
             default: return;
         }
 
-        // Project onto aspect-ratio diagonal for smooth proportional scaling
+        // Project the drag onto the diagonal to keep the aspect ratio.
         float maxDim = std::max(bw, bh);
         float minScale = float(kMinScreenDim) / (maxDim * cam.zoom);
         float maxWorldSpan = 3.0f * float(std::max(screenW, canvasH)) / cam.zoom;
@@ -192,7 +188,6 @@ public:
         activeCorner = Corner::None;
     }
 
-    // Draw selection frame + 4 crisp corner handles onto `surface`
     static void drawHandles(Surface8& surface, const RectI& box, int maxY, bool wireframeOnly) {
         RectI border = box.expanded(kBorderPad);
         int clipH = std::min(surface.height, maxY);
@@ -201,12 +196,12 @@ public:
             if (!r.empty()) surface.strokeRect(r.x0, r.y0, r.x1, r.y1, thick, color);
         };
 
-        // White halo + crisp black frame so outline pops over both dark photos & white paper
+        // A white halo keeps the black outline visible over dark photos.
         drawClippedBox(border.x0 - 1, border.y0 - 1, border.x1 + 1, border.y1 + 1, 5, 255);
         drawClippedBox(border.x0, border.y0, border.x1, border.y1, wireframeOnly ? 3 : 2, 0);
 
         if (wireframeOnly) {
-            // Subtle center crosshair for accurate alignment during fast wireframe drag
+            // Mark the center so the outline is easier to line up.
             int cx = (box.x0 + box.x1) / 2;
             int cy = (box.y0 + box.y1) / 2;
             if (cy >= 12 && cy < clipH - 12 && cx >= 12 && cx < surface.width - 12) {
@@ -215,7 +210,6 @@ public:
             }
         }
 
-        // 4 corner resize handles (white core + bold black outline)
         int cx[4] = {box.x0, box.x1, box.x0, box.x1};
         int cy[4] = {box.y0, box.y0, box.y1, box.y1};
         for (int i = 0; i < 4; ++i) {
@@ -228,9 +222,7 @@ public:
         }
     }
 
-    // Paint either fast 1-bit wireframe (while actively dragging/resizing large images)
-    // or crisp full-resolution bitmap + handles (on lift / static / small labels).
-    // Returns dirty screen rect to refresh.
+    // Use a wireframe while dragging large images. Small labels and resting items stay solid.
     RectI paint(Surface8& surface, const Surface8& background, const Camera& cam,
                 int canvasH, bool wireframeMode, int64_t nowMs) {
         if (!active || !item.bitmap) return {};
@@ -238,7 +230,7 @@ public:
         RectI clip{0, 0, surface.width, canvasH};
         RectI curDirty = box.expanded(kWireRefreshPad).clipped(surface.width, canvasH);
 
-        // Restore previous draft area from clean background snapshot
+        // Restore the old area so the draft doesn't leave a trail.
         if (!lastPainted.empty()) {
             background.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height,
                                          surface.width, 8, lastPainted);

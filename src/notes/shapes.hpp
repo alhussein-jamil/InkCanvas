@@ -8,7 +8,6 @@
 
 namespace inkcanvas {
 
-// Geometric shape generator for all 6 InkCanvas shapes (Line, Arrow, Rect, Circle, Triangle, Axes).
 class ShapeBuilder {
 public:
     static void build(ShapeKind kind, Vec2 originScreen, Vec2 endScreen,
@@ -32,7 +31,7 @@ public:
             case ShapeKind::Arrow: {
                 append(originScreen);
                 append(endScreen);
-                // Crisp vector arrowhead (proportional to length, clamped 16..42 px)
+                // Scale the arrowhead with the line, within 16 to 42 px.
                 float headLen = std::clamp(dist * 0.22f, 16.0f, 42.0f);
                 Vec2 dir = delta / dist;
                 Vec2 perp{-dir.y, dir.x};
@@ -81,7 +80,7 @@ public:
                 break;
             }
             case ShapeKind::Axes: {
-                // Cartesian X/Y axes from origin (bottom-left of drag) or centered if dragged down-right
+                // Put the origin at the lower-left of the drag rectangle.
                 float x0 = std::min(originScreen.x, endScreen.x);
                 float y0 = std::min(originScreen.y, endScreen.y);
                 float x1 = std::max(originScreen.x, endScreen.x);
@@ -90,13 +89,13 @@ public:
                 float h = y1 - y0;
                 if (w < 12.0f || h < 12.0f) return;
                 float head = std::clamp(std::min(w, h) * 0.12f, 12.0f, 26.0f);
-                // Y-axis (top arrow down to origin)
+                // Y-axis, from the top arrow down to the origin
                 append({x0 - head * 0.45f, y0 + head});
                 append({x0, y0});
                 append({x0 + head * 0.45f, y0 + head});
                 append({x0, y0});
                 append({x0, y1});
-                // X-axis (origin right to X arrow)
+                // X-axis, from the origin to the right arrow
                 append({x1, y1});
                 append({x1 - head, y1 - head * 0.45f});
                 append({x1, y1});
@@ -110,13 +109,12 @@ public:
 struct SnapResult {
     bool matched = false;
     ShapeKind kind = ShapeKind::Line;
-    const char* label = ""; // e.g. "Line", "Arrow", "Circle", "Rectangle", "Triangle"
+    const char* label = "";
     std::vector<StrokePoint> points;
 };
 
-// Hold-to-Snap freehand shape recognizer (Line, Circle, Triangle, Rectangle).
-// Zero-dependency, -fno-exceptions / -fno-math-errno safe, uses double trig
-// (never float atan2f) to avoid GLIBC_2.43 symbol pulls on GCC 15 ARMhf.
+// Match held strokes to a line, circle, triangle or rectangle.
+// Use double trig: atan2f pulls in GLIBC_2.43 with GCC 15 on ARMhf.
 class ShapeSnapper {
 public:
     static SnapResult trySnap(const std::vector<StrokePoint>& raw, float zoom = 1.0f) {
@@ -126,7 +124,6 @@ public:
         const double z = (std::isfinite(zoom) && zoom > 0.2f) ? double(zoom) : 0.2;
         const double invZ = 1.0 / z;
 
-        // Validate inputs and compute path length, bounds, and average pressure.
         double minX = double(raw[0].x), maxX = minX;
         double minY = double(raw[0].y), maxY = minY;
         if (!std::isfinite(minX) || !std::isfinite(minY)) return none;
@@ -155,7 +152,7 @@ public:
         const double minDim = std::min(w, h);
         const uint16_t avgPressure = uint16_t(std::clamp<uint64_t>(pressureSum / raw.size(), 1, 4095));
 
-        // 1. Straight Line check
+        // Check for a straight line before looking for a loop.
         const double startX = double(raw.front().x);
         const double startY = double(raw.front().y);
         const double endX = double(raw.back().x);
@@ -178,7 +175,7 @@ public:
                 p0.dt_ms = 0;
                 p1.dt_ms = 0;
 
-                // Gently snap within +/-5 deg of horizontal or vertical to exact 0 / 90 deg.
+                // Snap near-horizontal and near-vertical lines within 5 degrees.
                 constexpr double kTan5Deg = 0.08748866352592401; // tan(5 deg)
                 if (std::abs(chordDy) <= std::abs(chordDx) * kTan5Deg) {
                     p1.y = p0.y;
@@ -195,13 +192,12 @@ public:
             }
         }
 
-        // 2. Closed Shapes check
         const double closeThresh = std::max(36.0 * invZ, 0.22 * maxDim);
         if (chordLen >= closeThresh || pathLen < 140.0 * invZ || minDim < 24.0 * invZ) {
             return none;
         }
 
-        // Arc-length weighted centroid (robust against pause-hold point clusters at stroke end).
+        // Weight the center by arc length so samples from the final pause don't pull it off-center.
         double cx = 0.0, cy = 0.0, weightSum = 0.0;
         for (size_t i = 1; i < raw.size(); ++i) {
             const double x0 = double(raw[i - 1].x), y0 = double(raw[i - 1].y);
@@ -217,7 +213,6 @@ public:
         cx /= weightSum;
         cy /= weightSum;
 
-        // Evaluate Circle candidate.
         bool isCircle = false;
         double circleR = 0.0;
         double circleCv = 1.0;
@@ -251,7 +246,6 @@ public:
                 const double stdR = std::sqrt(std::max(0.0, varR / weightSum));
                 circleCv = stdR / meanR;
 
-                // Angular sweep around centroid using double atan2.
                 constexpr double kPi = 3.14159265358979323846;
                 constexpr double kTwoPi = 6.28318530717958647692;
                 constexpr double kMinSweep = 300.0 * (kPi / 180.0);
@@ -279,13 +273,13 @@ public:
             }
         }
 
-        // Evaluate closed Polygon candidate (Triangle / Rectangle) via closed-loop RDP.
+        // Simplify the loop with RDP before fitting a triangle or rectangle.
         SnapResult polyRes;
         double polyRmsNorm = 1e9;
         {
             struct Pt2 { double x, y; };
 
-            // Start loop at the point farthest from centroid (reliably lands on a corner).
+            // Start farthest from the center, where a corner is likely.
             size_t startIdx = 0;
             double bestDist2 = -1.0;
             for (size_t i = 0; i < raw.size(); ++i) {
@@ -313,7 +307,7 @@ public:
                 pushDedup(double(raw[idx].x), double(raw[idx].y));
             }
             if (loop.size() >= 3) {
-                // Split closed loop at the vertex farthest from loop[0] and run RDP on both halves.
+                // Split at the farthest vertex so RDP has distinct endpoints on both halves.
                 size_t farIdx = 1;
                 double maxD2 = -1.0;
                 for (size_t i = 1; i < loop.size(); ++i) {
@@ -340,7 +334,6 @@ public:
                 for (const auto& p : simpA) verts.push_back(p);
                 for (size_t i = 1; i + 1 < simpB.size(); ++i) verts.push_back(simpB[i]);
 
-                // Merge short edges and near-collinear vertices iteratively.
                 constexpr double kPi = 3.14159265358979323846;
                 constexpr double kCollinearThresh = 158.0 * (kPi / 180.0);
                 const double minEdgeLen = 0.12 * maxDim;
@@ -348,7 +341,7 @@ public:
                 bool changed = true;
                 while (changed && verts.size() > 3) {
                     changed = false;
-                    // Remove near-collinear vertex with largest interior angle first.
+                    // Drop the flattest near-collinear corner first.
                     size_t bestIdx = verts.size();
                     double bestAngle = kCollinearThresh;
                     for (size_t i = 0; i < verts.size(); ++i) {
@@ -367,7 +360,6 @@ public:
                         continue;
                     }
 
-                    // Merge tiny edges.
                     for (size_t i = 0; i < verts.size(); ++i) {
                         const size_t j = (i + 1) % verts.size();
                         const double dx = verts[j].x - verts[i].x;
@@ -445,7 +437,7 @@ public:
                         }
                     }
                     if (anglesOk) {
-                        // Compute modulo-90deg orientation via 4-fold angle averaging (double atan2).
+                        // Average angles fourfold so perpendicular edges agree on orientation.
                         double sumCos4 = 0.0, sumSin4 = 0.0;
                         for (size_t i = 0; i < 4; ++i) {
                             const Pt2& a = verts[i];
@@ -506,8 +498,7 @@ public:
             }
         }
 
-        // Disambiguate when both Circle and Polygon (e.g. a square) pass thresholds:
-        // a perfect square has circleCv ~ 0.11 but polyRmsNorm ~ 0.00.
+        // A square can pass the circle cutoff (circleCv ~ 0.11), but its polygon error is near zero.
         if (polyRes.matched && (!isCircle || polyRmsNorm < circleCv)) {
             return polyRes;
         }

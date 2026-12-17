@@ -11,8 +11,7 @@
 
 namespace inkcanvas {
 
-// Abstract interface for a full-screen interactive workspace (e.g., Notes today, Reader later).
-// Platform hosts and AppShell interact only with this contract.
+// The shell and platform use this interface to run a full-screen workspace.
 class WorkspaceView {
 public:
     virtual ~WorkspaceView() = default;

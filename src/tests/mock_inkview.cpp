@@ -1,4 +1,4 @@
-// Mock ARMhf libinkview.so for end-to-end qemu-arm verification of V2 InkCanvas.bin
+// Stand-in for the reader's libinkview.so in the ARM QEMU test.
 #include "../platform/inkview_bridge.hpp"
 
 #include <cassert>
@@ -85,7 +85,7 @@ void InkViewMain(IvHandler handler) {
     assert(g_full_calls >= 1);
     assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
 
-    // 1. Hardware stylus stroke + simultaneous resting palm
+    // Draw with the stylus while a palm rests on the screen.
     for (int i = 0; i < 12; ++i) {
         std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
         g_mt_frame[0].active = true;
@@ -119,7 +119,7 @@ void InkViewMain(IvHandler handler) {
             if (g_fb_mem[y * stride + x] < 50) ++palm_ink;
     assert(ink_pixels > 50 && palm_ink == 0);
 
-    // 2. Tap the corner with the stylus before the post-lift finger debounce ends.
+    // Tap the corner before the reader starts accepting fingers again.
     int fastBeforeTap = g_fast_calls;
     std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
     g_mt_frame[0].active = true;
@@ -133,11 +133,11 @@ void InkViewMain(IvHandler handler) {
     handler(kEvtMtSync, 0, 0);
     assert(g_fast_calls > fastBeforeTap);
 
-    // 3. Hardware keys Undo/Redo
+    // Undo and redo with the hardware keys.
     handler(kEvtKeyPress, 24, 0);
     handler(kEvtKeyPress, 25, 0);
 
-    // 4. Clean hide & exit (auto-saves notebook_1.inkc + restores system edge gestures)
+    // Hide and exit to save notebook_1.inkc and restore system swipes.
     handler(kEvtHide, 0, 0);
     handler(kEvtExit, 0, 0);
     assert(attachments == 0 && edgeFlags[0] == 3 && edgeFlags[1] == 1);

@@ -38,7 +38,7 @@ struct BoardItem {
         const int boxH = box.height();
         const bool opaque = text.empty();
 
-        // Fast 1:1 path: direct row memcpy when unscaled
+        // Copy whole rows when the image doesn't need scaling.
         if (opaque && boxW == bw && boxH == bh) {
             const int dx = x0 - box.x0;
             const size_t span = static_cast<size_t>(x1 - x0);
@@ -50,7 +50,7 @@ struct BoardItem {
             return;
         }
 
-        // Pure 32-bit 16.16 fixed-point sampling: zero divisions in both Y and X loops on ARMv7
+        // Use 32-bit 16.16 steps to keep division out of both ARMv7 pixel loops.
         const uint32_t stepX = (static_cast<uint32_t>(bw) << 16) / static_cast<uint32_t>(boxW);
         const uint32_t stepY = (static_cast<uint32_t>(bh) << 16) / static_cast<uint32_t>(boxH);
         uint32_t v = static_cast<uint32_t>(y0 - box.y0) * stepY;

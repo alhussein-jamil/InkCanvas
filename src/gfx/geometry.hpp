@@ -110,7 +110,7 @@ struct RectF {
     }
 };
 
-// Shared 2D viewport pan/zoom transform (used by infinite canvas & future zoomable views)
+// Convert between canvas and screen coordinates.
 struct Camera {
     float x = 0.0f;    // world coordinate at top-left of screen
     float y = 0.0f;

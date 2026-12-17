@@ -41,7 +41,7 @@ public:
     static constexpr size_t maxItems = 64, maxPixels = 12 * 1024 * 1024;
     std::vector<BoardItem> items;
 
-    // index == size appends. A null replacement deletes the selected item.
+    // At the end of the list, append. A null replacement removes the item.
     bool changeItem(size_t index, const BoardItem* replacement) {
         if (index > items.size() || (index == items.size() && (!replacement || index >= maxItems)))
             return false;
@@ -59,7 +59,7 @@ public:
             if (index < items.size()) items[index] = *replacement;
             else if (!replacement->text.empty()) items.push_back(*replacement);
             else {
-                // A reference added later must never hide an existing label.
+                // Keep labels above images, even when the image was added later.
                 auto firstLabel = std::find_if(items.begin(), items.end(),
                     [](const BoardItem& item) { return !item.text.empty(); });
                 items.insert(firstLabel, *replacement);
@@ -145,8 +145,7 @@ public:
         return id;
     }
 
-    // Keep only the originals and the final pieces, even when the same
-    // stroke is cut hundreds of times during a single drag.
+    // Undo keeps the original and final pieces, not each cut along the drag.
     struct Erasure {
         std::vector<Stroke> originals;
         std::unordered_set<uint32_t> pieces;
@@ -212,7 +211,7 @@ public:
         pushUndo(std::move(action));
     }
 
-    // Lasso select strokes whose points fall inside polygon `poly_world`
+    // Test stroke points in world coordinates, not screen coordinates.
     size_t selectByLasso(const std::vector<Vec2>& poly_world) {
         selected_ids_.clear();
         if (poly_world.size() < 3) return 0;
@@ -374,7 +373,6 @@ public:
         camera.y = cy - static_cast<float>(screen_h) * 0.5f / camera.zoom;
     }
 
-    // Render full or clipped viewport into `surf` using SpatialIndex O(k) query
     void render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr,
                 int skipItem = -1, bool fastDraft = false) const {
         RectI r = clip.clipped(surf.width, surf.height);
@@ -393,12 +391,12 @@ public:
 
         index_.query(world_clip, visible_ids_scratch_);
 
-        // Preserve draw order (ascending id approximates creation order nicely & fast)
+        // Sort by ID to approximate creation order.
         if (!std::is_sorted(visible_ids_scratch_.begin(), visible_ids_scratch_.end()))
             std::sort(visible_ids_scratch_.begin(), visible_ids_scratch_.end());
 
         const RectI* clipPixels = r.width() == surf.width && r.height() == surf.height ? nullptr : &r;
-        // Single hash-lookup pass split into highlighters (underneath) and ink (on top)
+        // Split highlighter from ink in one pass so highlighter goes underneath.
         hl_scratch_.clear();
         ink_scratch_.clear();
         for (uint32_t id : visible_ids_scratch_) {
@@ -416,7 +414,6 @@ public:
             rasterizeStroke(surf, *active_stroke, camera, clipPixels, fastDraft);
         }
 
-        // Draw dashed selection box if lasso selection active
         if (!selected_ids_.empty()) {
             RectF sb = selectionBounds();
             if (!sb.empty()) {
@@ -429,8 +426,7 @@ public:
     }
 
 private:
-    // Union the erased intervals along each original segment. A single
-    // batch can cross a long line several times in either direction.
+    // Merge erased intervals: one batch can cross the same segment several times.
     void cutStroke(const Stroke& s, const std::vector<Vec2>& centers, float radius, Erasure& drag) {
         if (s.points.size() == 1) return;
         RectF area;
@@ -576,7 +572,7 @@ private:
         }
         undo_stack_.push_back(std::move(act));
         redo_stack_.clear();
-        // Keep deleted photos from pinning unbounded memory in history.
+        // Cap history so deleted photos can't pile up in memory.
         if (!undo_stack_.back().itemBounds.empty()) {
             std::unordered_set<const Surface8*> seen;
             size_t bytes = 0;

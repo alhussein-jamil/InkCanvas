@@ -61,7 +61,7 @@ public:
             rebuildFull();
             return;
         }
-        // Math shortcuts for PocketBook on-screen keyboard
+        // Type math symbols with the PocketBook keyboard.
         for (auto [input, symbol] : std::initializer_list<std::pair<std::string_view, std::string_view>>{
                  {"^2", "²"}, {"^3", "³"}, {"+/-", "±"}, {"<=", "≤"}, {">=", "≥"}, {"!=", "≠"},
                  {"->", "→"}, {"\\pi", "π"}, {"\\sqrt", "√"}, {"\\theta", "θ"}, {"\\sum", "∑"}}) {
@@ -70,7 +70,7 @@ public:
         }
         auto img = labelBitmap(value);
         if (!img) {
-            ui.hint = "Unsupported symbol or text too long.";
+            ui.hint = "Text is too long or contains an unsupported symbol.";
         } else if (placing()) {
             draft.item.text = value;
             draft.item.bitmap = img;
@@ -85,7 +85,7 @@ public:
         for (char& c : value)
             if (static_cast<unsigned char>(c) < 32) c = ' ';
         if (value.size() > 48) {
-            // Trim on a UTF-8 codepoint boundary so multi-byte characters are never split.
+            // Trim without splitting a UTF-8 character.
             size_t len = 48;
             while (len > 0 && (static_cast<unsigned char>(value[len]) & 0xC0u) == 0x80u)
                 --len;
@@ -119,7 +119,7 @@ public:
             ui.halfPixels = savedWidth;
         }
         seenPen = std::filesystem::exists(data + "/digitizer", ec);
-        // Default: finger draws when no stylus detected yet; once stylus seen, 1-finger pans cleanly!
+        // Let fingers draw by default until the reader sees a stylus.
         ui.fingerDraws = !seenPen;
         int fChoice = 0;
         if (std::ifstream(data + "/finger-draws") >> fChoice) {
@@ -139,7 +139,7 @@ public:
             if (!saved) {
                 canvas = Canvas{};
                 current = unusedName();
-                ui.hint = "Could not read board. Opened a new board.";
+                ui.hint = "Could not open the last note. Started a new one.";
             }
         }
         rebuildFull(RefreshKind::Full);
@@ -168,8 +168,7 @@ public:
             presentNavigation();
         auto result = pending;
         pending.clear();
-        // Deferred UI refreshes (badge/dock hide) wait until the stroke finishes (Idle)
-        // so stationary pen-down samples never fire an A2 update mid-stroke.
+        // Wait for pen lift before repainting the UI, even if the nib is still.
         if (!lowPending.rect.empty() && result.rect.empty() && mode == Mode::Idle) {
             result.merge(lowPending.kind, lowPending.rect);
             lowPending.clear();
@@ -188,7 +187,7 @@ public:
             if (!Storage::saveNotebook(path(), canvas)) {
                 ui.panel = Controls::Panel::None;
                 ui.hidden = false;
-                ui.hint = "Save failed. Check free space and try again.";
+                ui.hint = "Save failed. Check the reader's free space and try again.";
                 expire = 0;
                 rebuildFull();
                 return false;
@@ -210,7 +209,7 @@ public:
         if (navigationPending && now >= nextPan)
             presentNavigation();
 
-        // Hold-to-Snap freehand shapes: pause stylus >= 350ms at end of a stroke
+        // Snap a freehand stroke after a 350 ms pause.
         if (mode == Mode::Ink && !snapped && stroke.points.size() >= 8 && (now - holdStart) >= 350) {
             auto res = ShapeSnapper::trySnap(stroke.points, canvas.camera.zoom);
             if (res.matched) {
@@ -224,11 +223,11 @@ public:
                 pending.merge(RefreshKind::Partial, oldDirty);
                 showBubble(std::string("Snapped to ") + res.label, now, 2000);
             } else {
-                holdStart = now + 60000; // Don't re-run on same stationary stroke
+                holdStart = now + 60000; // Don't snap the same held stroke again.
             }
         }
 
-        // Press-and-hold on any UI icon (>= 450ms) shows its tooltip description without triggering click
+        // A 450 ms hold shows the tooltip without pressing the button.
         if (mode == Mode::TouchButton && !tooltipShown && touchAction >= 0 &&
             touchAction != Controls::DismissHint && (now - downTime) >= 450) {
             if (const char* tip = Controls::actionTooltip(touchAction)) {
@@ -244,7 +243,7 @@ public:
             lastInput = now;
             ui.panel = Controls::Panel::None;
             ui.hidden = false;
-            ui.hint = "Save failed. Check free space and try again.";
+            ui.hint = "Save failed. Check the reader's free space and try again.";
             expire = 0;
             rebuildFull();
         }
@@ -300,7 +299,7 @@ public:
         if (key == 27) execute(ui.panel == Controls::Panel::None ? int(Controls::Leave) : -1);
     }
 
-    // === Unified, Zero-Confusion Gesture & Palm Rejection Engine ===
+    // +--- Pen first, fingers second ---+
     void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) override {
         int touches = 0;
         const PointerSample* pen = nullptr;
@@ -322,7 +321,6 @@ public:
             else if (!second) second = &p;
         }
 
-        // 1. Hardware Stylus ALWAYS owns the interaction immediately
         if (pen) {
             lastInput = now;
             if (!penDown) {
@@ -338,7 +336,7 @@ public:
                     rememberPen = seenPen = true;
                     if (!fingerPrefSet) ui.fingerDraws = false;
                 }
-                // Palm/badge cleanup must not widen the first ink update; show it after lift.
+                // Save palm and badge cleanup for pen lift to keep the first update small.
                 lowPending.merge(pending.kind, pending.rect);
                 pending.clear();
             }
@@ -347,7 +345,6 @@ public:
             return;
         }
 
-        // Stylus just lifted -> enforce 220ms capacitive debounce + wait for resting palm to lift
         if (penDown) {
             lastInput = now;
             penDown = false;
@@ -361,11 +358,10 @@ public:
             return;
         }
 
-        // Wait until lingering palm fully lifts before accepting new finger gestures
+        // A palm that was down at pen lift has to come all the way off.
         if (!first) waitForClear = false;
         if (waitForClear) return;
 
-        // All fingers lifted
         if (!first) {
             bool tapCandidate = !anyFingerMoved && (now - tapStartTime) <= 450;
             int tapFingers = maxTouchCount;
@@ -386,7 +382,7 @@ public:
 
         if (mode == Mode::Ignore || mode == Mode::Button) return;
 
-        // Reject capacitive touches inside post-stylus debounce window
+        // Ignore new touches during the 220 ms cooldown after pen lift.
         if (now < rejectUntil) {
             if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase) cancelPreview();
             else finish();
@@ -395,7 +391,7 @@ public:
             return;
         }
 
-        // Track per-slot initial positions across entire capacitive gesture (100% reliable 2 & 3-finger taps!)
+        // Keep each finger's start position, even when fingers land at different times.
         if (maxTouchCount == 0) tapStartTime = now;
         maxTouchCount = std::max(maxTouchCount, touches);
         for (const auto& p : frame) {
@@ -404,12 +400,11 @@ public:
             if (!touchSeen[sl]) {
                 touchSeen[sl] = true;
                 touchStartPos[sl] = {p.x, p.y};
-            } else if ((Vec2{p.x, p.y} - touchStartPos[sl]).lengthSq() > 900.0f) { // 30px per-finger tap tolerance
+            } else if ((Vec2{p.x, p.y} - touchStartPos[sl]).lengthSq() > 900.0f) { // 30 px tap tolerance per finger
                 anyFingerMoved = true;
             }
         }
 
-        // 2. Multi-finger gestures: 2-finger Pan/Pinch, 2-finger Tap = Undo, 3-finger Tap = Redo
         if (touches >= 2) {
             if (mode == Mode::Sliding || ui.panel != Controls::Panel::None) {
                 finish();
@@ -425,7 +420,7 @@ public:
                 mode = Mode::Ignore;
                 return;
             }
-            // 3 fingers -> strictly reserved for 3-finger tap Redo (never pan/pinch on 3 fingers!)
+            // Three fingers can redo, but never pan or zoom.
             if (touches == 3 || maxTouchCount >= 3) {
                 if (mode != Mode::TouchHold) {
                     mode = Mode::TouchHold;
@@ -433,7 +428,7 @@ public:
                 }
                 return;
             }
-            // 2 fingers -> hold until fingers actually drag (> 30px), so 2-finger taps never jitter or pan!
+            // Don't move the canvas until a two-finger tap turns into a drag.
             if (!anyFingerMoved) {
                 if (mode != Mode::TouchHold) mode = Mode::TouchHold;
                 return;
@@ -449,10 +444,9 @@ public:
             return;
         }
 
-        // If dropping from 2/3 fingers to 1 finger mid-gesture, wait for clean lift
+        // Don't start a new gesture with the last finger still down.
         if (mode == Mode::Pinch || mode == Mode::TouchHold) return;
 
-        // 3. Single finger
         lastInput = now;
         contact(*first, false);
         syncSystemEdgePolicy(now);
@@ -506,9 +500,8 @@ private:
         for (int i = 0; i < 10; ++i) touchSeen[i] = false;
     }
 
-    // Block PocketBook global top/bottom edge swipes ONLY in persistent finger-drawing or
-    // item-placement modes — never toggle InkView gesture IPC on stylus pen-down/lift
-    // (stylus events are consumed directly in mainHandler with zero IPC latency).
+    // Pause system edge swipes for finger drawing or item placement only.
+    // mainHandler consumes stylus events without a gesture IPC round trip.
     void syncSystemEdgePolicy(int64_t /*now*/, bool force = false) {
         bool shouldBlock = ui.fingerDraws || placing();
         if (force || shouldBlock != systemEdgesBlocked_) {
@@ -573,7 +566,7 @@ private:
         canvas.render(surface, br);
         if (!hide) overlay();
         if (!hide) lowPending.clear();
-        // Use Handwrite (DU) waveform for the tiny 1-bit badge so EPDC never switches into A2 mode.
+        // Use Handwrite (DU) for the 1-bit badge to stay out of A2.
         (deferRefresh ? lowPending : pending).merge(RefreshKind::Handwrite, br);
     }
 
@@ -593,7 +586,7 @@ private:
     void refreshHintBand() {
         RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
         canvas.render(surface, topBand);
-        // Shape previews restore from `background`; keep it free of stale bubbles.
+        // Clear the bubble from the buffer used to restore shape previews.
         if ((mode == Mode::Shape || awaitingEnd) && background.width == surface.width && background.height == surface.height)
             canvas.render(background, topBand);
         overlay();
@@ -604,7 +597,7 @@ private:
         mode = Mode::Idle;
         if (tooltipShown) {
             tooltipShown = false;
-            expire = now + 2200; // Keep tooltip readable briefly after lift; tap 'x' to hide sooner
+            expire = now + 2200; // Give the tooltip time to be read after lift.
             return;
         }
         if (now - downTime < 650) execute(touchAction);
@@ -707,7 +700,7 @@ private:
                 return;
             }
         }
-        // Never keep a deleted filename as the active save target.
+        // Don't let the next autosave recreate the deleted note.
         Canvas fresh;
         current = unusedName();
         if (Storage::saveNotebook(data + "/" + current + ".inkc", fresh)) {
@@ -774,12 +767,12 @@ private:
     void itemAction(int action) {
         using C = Controls;
         if (action == C::EditText) {
-            askText(PromptCanvasLabel, "Canvas text", draft.item.text, 120);
+            askText(PromptCanvasLabel, "Edit text", draft.item.text, 120);
             return;
         }
         if (action == C::Accept || (action == C::Remove && ui.existing)) {
             if (!canvas.changeItem(draft.index, action == C::Accept ? &draft.item : nullptr)) {
-                ui.hint = "Note limit reached. Try a smaller picture or a new note.";
+                ui.hint = "This note is full. Try a smaller image or a new note.";
                 rebuildFull();
                 return;
             }
@@ -794,7 +787,6 @@ private:
     }
 
     void execute(int action) {
-        // Dismiss notification / tooltip bubble immediately (works in any panel/mode)
         if (action == Controls::DismissHint) {
             clearBubble();
             return;
@@ -815,10 +807,9 @@ private:
         ui.hint.clear();
         expire = 0;
 
-        // Lasso selection toolbar actions
         if (old == Panel::Lasso) {
             if (action != Controls::LassoDup && action != Controls::LassoDelete) {
-                // Any other action ends the selection so its box never lingers.
+                // Clear the selection box before switching tools.
                 canvas.clearSelection();
                 rebuildFull();
                 if (action == Controls::LassoDone || action == Controls::Cancel || action < 0) return;
@@ -826,7 +817,7 @@ private:
             if (action == Controls::LassoDup) {
                 canvas.duplicateSelection({36.0f / canvas.camera.zoom, 36.0f / canvas.camera.zoom});
                 ui.panel = Controls::Panel::Lasso;
-                ui.hint = "Duplicated selection";
+                ui.hint = "Selection duplicated";
                 expire = lastInput + 1800;
                 rebuildFull();
                 return;
@@ -834,14 +825,13 @@ private:
             if (action == Controls::LassoDelete) {
                 canvas.deleteSelection();
                 ui.panel = Controls::Panel::None;
-                ui.hint = "Deleted selection";
+                ui.hint = "Selection deleted";
                 expire = lastInput + 1800;
                 rebuildFull();
                 return;
             }
         }
 
-        // Open dock from floating corner badge
         if (ui.hidden && (action == Controls::CornerToggle || action == art::Menu)) {
             ui.hidden = false;
             ui.badgeHidden = false;
@@ -852,7 +842,6 @@ private:
             return;
         }
 
-        // Image picker file selection
         if (action >= Controls::File && action < Controls::File + Controls::pageSize) {
             size_t idx = size_t(ui.page * Controls::pageSize + action - Controls::File);
             if (idx < ui.files.size()) {
@@ -863,13 +852,12 @@ private:
                 }
                 auto img = importImage(ui.files[idx].path);
                 if (img) startDraft({{}, 1.0f, {}, img}, canvas.items.size());
-                else ui.hint = "Cannot open image. Try a smaller PNG, JPG or BMP.";
+                else ui.hint = "Could not open the image. Try a smaller PNG, JPG or BMP.";
             }
             rebuildFull();
             return;
         }
 
-        // Notebook list actions: Delete row, Rename row, Open row
         if (action >= Controls::DeleteRow) {
             int idx = action - Controls::DeleteRow;
             if (idx >= 0 && idx < int(ui.notes.size()) && ui.notes.size() > 1) {
@@ -885,7 +873,7 @@ private:
                 ui.confirmClear = false;
                 ui.confirmDeleteId.clear();
                 bool deletingCurrent = (targetId == current);
-                saver.flush(); // A queued autosave must not resurrect the deleted note.
+                saver.flush(); // Drain queued saves before deleting the file.
                 Storage::deleteNotebook(data, targetId);
                 if (deletingCurrent) openNextValidOrFallback();
                 listNotes();
@@ -894,7 +882,7 @@ private:
             rebuildFull();
             return;
         }
-        // Clear 2-tap confirm states if another action was tapped
+        // Tapping elsewhere cancels a pending confirmation.
         if (action != Controls::ClearCanvas) ui.confirmClear = false;
         ui.confirmDeleteId.clear();
 
@@ -903,7 +891,7 @@ private:
             if (idx >= 0 && idx < int(ui.notes.size())) {
                 renameTarget = ui.notes[idx].id;
                 ui.panel = Panel::Menu;
-                if (!askText(PromptNoteTitle, "Note title", title(renameTarget), 48)) {
+                if (!askText(PromptNoteTitle, "Rename note", title(renameTarget), 48)) {
                     ui.panel = Panel::None;
                     ui.hint = "Keyboard unavailable.";
                 }
@@ -926,7 +914,6 @@ private:
             return;
         }
 
-        // Paper template selection
         if (action >= Controls::Paper && action < Controls::Paper + 5) {
             canvas.bg_template = TemplateType(action - Controls::Paper);
             canvas.dirty_flag = true;
@@ -938,7 +925,7 @@ private:
             return;
         }
 
-        // Brush Studio selections (keep Brush Studio open so user sees live S-curve update!)
+        // Keep the brush panel open so the new stroke preview is visible.
         if (action >= Controls::BrushFineliner && action <= Controls::Shade5) {
             if (action == Controls::BrushFineliner)   ui.activeBrush = ToolType::Fineliner;
             if (action == Controls::BrushFountain)    ui.activeBrush = ToolType::Fountain;
@@ -958,12 +945,11 @@ private:
             return;
         }
 
-        // Shapes Palette selections (pick shape & close palette immediately to draw!)
         if (action >= Controls::ShapeLine && action <= Controls::ShapeAxes) {
             ui.activeShape = static_cast<ShapeKind>(action - Controls::ShapeLine);
             ui.tool = art::Line;
             if (const char* sName = Controls::actionTooltip(action)) {
-                ui.hint = std::string(sName) + " - drag or tap 2 points";
+                ui.hint = std::string(sName) + ": drag or tap two points";
                 expire = lastInput + 2400;
             }
             canvas.render(surface, {0, ui.panelTop(old), surface.width, surface.height});
@@ -986,7 +972,7 @@ private:
                 if (ui.tool == art::Erase && old != Panel::Eraser) ui.panel = Panel::Eraser;
                 ui.tool = art::Erase;
                 break;
-            case art::Circle: // Shapes dock button
+            case art::Circle:
                 if (old != Panel::Shapes) ui.panel = Panel::Shapes;
                 break;
             case art::Plus:
@@ -1021,11 +1007,11 @@ private:
                 Storage::writeTextAtomic(data + "/finger-draws", ui.fingerDraws ? "1" : "0");
                 syncSystemEdgePolicy(lastInput, true);
                 ui.panel = Panel::Settings;
-                ui.hint = ui.fingerDraws ? "Finger draw ON" : "Finger draw OFF (1-finger pans)";
+                ui.hint = ui.fingerDraws ? "Finger drawing on" : "Finger drawing off";
                 expire = lastInput + 2400;
                 break;
             case Controls::AddText:
-                if (!askText(PromptCanvasLabel, "Canvas text", "", 120))
+                if (!askText(PromptCanvasLabel, "Add text", "", 120))
                     ui.hint = "Keyboard unavailable.";
                 break;
             case Controls::AddImage:
@@ -1038,7 +1024,7 @@ private:
                 break;
             case Controls::SelectItem:
                 ui.panel = Panel::Pick;
-                ui.hint = "Tap item to edit, or drag loop to lasso";
+                ui.hint = "Tap an item to edit it, or draw a loop around strokes.";
                 expire = lastInput + 2600;
                 break;
             case Controls::ClearCanvas:
@@ -1059,7 +1045,7 @@ private:
                 ui.confirmClear = false;
                 canvas.clearAll(true);
                 ui.panel = Panel::None;
-                ui.hint = "Canvas cleared (2-finger tap to undo)";
+                ui.hint = "Canvas cleared. Tap with two fingers to undo.";
                 expire = lastInput + 2600;
                 rebuildFull();
                 return;
@@ -1108,7 +1094,7 @@ private:
                 rebuildFull(RefreshKind::Full);
                 return;
             case Controls::Guide:
-                ui.hint = "2-finger: pan/pinch/tap=Undo. 3-finger tap=Redo. Corner badge=Menu.";
+                ui.hint = "Two fingers: drag, pinch or tap to undo. Three to redo. Corner: tools.";
                 expire = lastInput + 4000;
                 break;
             case Controls::Hide:
@@ -1134,7 +1120,7 @@ private:
                 bool ok = Storage::exportPDF(base + ".pdf", canvas) &&
                           Storage::exportSVG(base + ".svg", canvas) &&
                           Storage::exportPNG(base + ".png", surface);
-                ui.hint = ok ? "Saved PDF, SVG & PNG" : "Export failed.";
+                ui.hint = ok ? "Saved PDF, SVG and PNG" : "Could not export the note.";
                 expire = lastInput + 2800;
                 break;
             }
@@ -1149,7 +1135,7 @@ private:
                 break;
         }
 
-        // Fast localized panel/dock refresh without replaying distant strokes
+        // Redraw just the dock and panel, leaving distant strokes alone.
         if (!hadHint && ui.hint.empty() &&
             action != Controls::New && action != art::Fit &&
             action != Controls::Smaller && action != Controls::Actual && action != Controls::Larger) {
@@ -1189,7 +1175,7 @@ private:
             RectI dirty = screenBounds(canvas.selectionBounds()).expanded(8);
             canvas.translateSelection({dScreen.x / canvas.camera.zoom, dScreen.y / canvas.camera.zoom}, false);
             last = pos;
-            // Redraw only the old and new selection areas, not the whole screen per move.
+            // Repaint both selection bounds so the old outline disappears.
             dirty.include(screenBounds(canvas.selectionBounds()).expanded(8));
             dirty = dirty.clipped(surface.width, surface.height);
             canvas.render(surface, dirty);
@@ -1212,7 +1198,6 @@ private:
                 ui.cornerBadgeRect().expanded(12).contains(int(pos.x), int(pos.y)))
                 action = Controls::CornerToggle;
 
-            // Lasso selection drag inside bounding box
             if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && pos.y < surface.height - ui.dockHeight()) {
                 RectI sb = screenBounds(canvas.selectionBounds()).expanded(20);
                 if (sb.contains(int(pos.x), int(pos.y))) {
@@ -1227,7 +1212,7 @@ private:
                 return;
             }
 
-            // Object placement / smart select (tap item OR drag lasso loop!)
+            // The same tool can pick an item or lasso strokes.
             if ((placing() || ui.panel == Controls::Panel::Pick) && pos.y < surface.height - ui.dockHeight()) {
                 if (!placing()) {
                     for (size_t i = canvas.items.size(); i > 0; --i) {
@@ -1238,7 +1223,6 @@ private:
                             return;
                         }
                     }
-                    // No item tapped -> start freehand Lasso loop!
                     origin = last = pos;
                     lassoWorld.clear();
                     lassoWorld.push_back(canvas.camera.screenToWorld(pos.x, pos.y));
@@ -1264,7 +1248,6 @@ private:
                 return;
             }
 
-            // UI button / corner badge / slider hit
             bool onDock = !ui.hidden && p.y >= surface.height - ui.dockHeight();
             bool onPanel = ui.panel != Controls::Panel::None && p.y >= ui.panelTop(ui.panel);
             bool modalPanel = (ui.panel == Controls::Panel::ConfirmExit ||
@@ -1283,10 +1266,8 @@ private:
                 return;
             }
 
-            // Touching canvas while a tool popover or dock is open:
-            // auto-hide the menu immediately and fall straight through into drawing!
-            // Defer the bottom-strip EPD refresh until lift so the first ink dot flushes
-            // via a tiny PartialUpdateHandwrite instead of a huge DynamicUpdateA2.
+            // Draw through the popup. Refresh the bottom strip after pen lift so
+            // the first dot uses a small PartialUpdateHandwrite, not DynamicUpdateA2.
             if (ui.panel != Controls::Panel::None || !ui.hidden) {
                 int clearTop = (ui.panel != Controls::Panel::None)
                                    ? ui.panelTop(ui.panel)
@@ -1300,18 +1281,16 @@ private:
                 lowPending.merge(RefreshKind::Fast, strip);
             }
 
-            // 1-finger on canvas when Finger draw is OFF -> IGNORE (prevents resting palm from panning!)
-            // Use 2-finger drag/pinch to pan & zoom (or explicit Move tool in Zoom menu).
+            // Ignore stray palm touches. Pan with two fingers or the Move tool.
             if (!pen && !ui.fingerDraws && ui.tool != art::Move) {
                 mode = Mode::TouchHold;
                 return;
             }
 
-            // Canvas contact! Auto-hide corner badge while actively drawing/panning
             badgeShowAt = 0;
             setBadgeHidden(true, true);
 
-            // Two-tap shape endpoint completion
+            // A second tap sets the shape's endpoint.
             if (awaitingEnd && !(p.tools & (kToolRubber | kBtnStylus))) {
                 clearAnchor();
                 origin = startPoint;
@@ -1357,7 +1336,7 @@ private:
         if (mode == Mode::Pan) { navigate(pos, 1.0f, Mode::Pan); return; }
         if (mode == Mode::Erase) { erase(pos); return; }
 
-        if (mode == Mode::Ink && snapped) return; // Keep snapped shape locked until lift
+        if (mode == Mode::Ink && snapped) return; // Keep the snapped shape fixed until lift.
         if ((pos - last).lengthSq() < 1.5f && (mode == Mode::Shape || !stroke.points.empty()))
             return;
         if (mode == Mode::Ink && (pos - holdAnchor).lengthSq() > 100.0f) {
@@ -1456,7 +1435,6 @@ private:
         }
         if (!dirty.empty()) canvas.render(surface, dirty);
 
-        // Draw crisp circular eraser nib cursor while actively erasing
         if (mode == Mode::Erase) {
             int cx = int(std::lround(last.x)), cy = int(std::lround(last.y));
             const int r = 16;
@@ -1479,14 +1457,14 @@ private:
     void presentNavigation() {
         auto& cam = canvas.camera;
         int w = surface.width, h = surface.height - (ui.hidden ? 0 : ui.dockHeight());
-        // Match E-Ink A2 waveform cadence (~75ms) so EPD never queues stale lag frames!
+        // Pace updates to A2 (~75 ms) so the panel doesn't queue stale frames.
         nextPan = lastInput + 75;
         int dx = int(std::lround((renderedCamera.x - cam.x) * cam.zoom));
         int dy = int(std::lround((renderedCamera.y - cam.y) * cam.zoom));
         if (ui.panel != Controls::Panel::None || !ui.hint.empty() || renderedCamera.zoom != cam.zoom ||
             std::abs(dx) >= w / 2 || std::abs(dy) >= h / 2) {
             navigationPending = false;
-            // Ultra-fast draft render during active pinch-zoom (skips Bezier & dot grid; crisp settle on lift)
+            // Skip curves and the dot grid during pinch. Draw both again on lift.
             canvas.render(surface, {0, 0, w, h}, nullptr, -1, true);
             ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
             miniMapVisible = true;
@@ -1497,13 +1475,13 @@ private:
         }
         navigationPending = false;
         if (!dx && !dy) return;
-        // Always hide bottom-right badge BEFORE shifting pixels so it NEVER drags across screen!
+        // Remove the badge before shifting pixels so it stays in its corner.
         if (ui.hidden && !ui.badgeHidden) {
             ui.badgeHidden = true;
             RectI br = ui.cornerBadgeRect().expanded(14).clipped(w, h);
             if (!br.empty()) canvas.render(surface, br);
         }
-        // Clear old mini-map before shifting pixels so it never smears
+        // Erase the mini-map before shifting its corner of the framebuffer.
         if (miniMapVisible) {
             RectI mm = ui.miniMapRect().clipped(w, h);
             if (!mm.empty()) canvas.render(surface, mm);
@@ -1533,7 +1511,7 @@ private:
         if (mode != type) {
             mode = type;
             setBadgeHidden(true);
-            navContentBounds = canvas.contentBounds(); // Cached once at pan start (O(1) per pan frame!)
+            navContentBounds = canvas.contentBounds(); // Don't scan strokes in every pan frame.
             zoomUnlocked = false;
             if (navigationPending) presentNavigation();
             renderedCamera = cam;
@@ -1550,7 +1528,7 @@ private:
         if (!moved && (center - gestureStart).lengthSq() < 81.0f && change < 26.0f) return;
         moved = true;
         clearAnchor();
-        // Lock zoom during 2-finger pan until span changes >= 42px (keeps pan in ultra-fast memmove path!)
+        // A 42 px dead zone keeps ordinary two-finger pans on the memmove path.
         if (!zoomUnlocked && change >= 42.0f) zoomUnlocked = true;
         if (!zoomUnlocked) distance = initialSpan;
         cam.zoom = std::clamp(initialZoom * distance / initialSpan, Camera::kMinZoom, Camera::kMaxZoom);
@@ -1621,11 +1599,11 @@ private:
             lassoWorld.clear();
             if (count > 0) {
                 ui.panel = Controls::Panel::Lasso;
-                ui.hint = std::to_string(count) + " selected - drag to move";
+                ui.hint = std::to_string(count) + " selected. Drag to move.";
                 expire = lastInput + 2200;
             } else {
                 ui.panel = Controls::Panel::None;
-                ui.hint = "No strokes inside loop";
+                ui.hint = "No strokes inside the loop.";
                 expire = lastInput + 1600;
             }
             rebuildFull();
@@ -1633,7 +1611,7 @@ private:
         }
         if (done == Mode::LassoDrag) {
             Vec2 total{(last.x - origin.x) / canvas.camera.zoom, (last.y - origin.y) / canvas.camera.zoom};
-            // Translate already applied live; record single clean undo entry for total delta
+            // The drag already moved the strokes. Record one undo for the whole drag.
             if (total.lengthSq() > 1.0f) {
                 canvas.translateSelection({-total.x, -total.y}, false);
                 canvas.translateSelection(total, true);

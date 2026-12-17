@@ -1,20 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Deploy InkCanvas (launcher + ARMhf binary + 8-bit BMP icons) cleanly onto mounted PB1030
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 BIN="${ROOT}/build/InkCanvas.bin"
 APP="${ROOT}/build/InkCanvas.app"
 
 if [[ ! -f "${BIN}" || ! -f "${APP}" ]]; then
-    echo "ERROR: Build artifacts missing. Run scripts/build_pb1030.sh first." >&2
+    echo "ERROR: InkCanvas build files are missing. Run scripts/build_pb1030.sh first." >&2
     exit 1
 fi
 
 MP="${1:-$(findmnt -rn -o TARGET -S LABEL=PB1030 2>/dev/null || true)}"
 if [[ -z "${MP}" || ! -d "${MP}/system" ]]; then
-    echo "ERROR: PocketBook PB1030 not mounted." >&2
+    echo "ERROR: Mount the PocketBook PB1030 or pass its mount path." >&2
     exit 1
 fi
 
@@ -35,8 +34,8 @@ for suffix in "" "_f"; do
     install_verified "${ROOT}/assets/${icon}" "${MP}/applications/icons/${icon}"
 done
 
-# This independent entry stays discoverable even if the desktop rejects the custom icon.
+# Keep a launcher in Applications if the home-screen tile doesn't load.
 install_verified "${APP}" "${MP}/applications/InkCanvas Rescue.app"
 python3 "${SCRIPT_DIR}/register_launcher.py" "${MP}"
 sync -f "${MP}"
-echo "Verified InkCanvas launcher, ARM binary and both icons on ${MP}"
+echo "Installed and verified the InkCanvas launchers, ARM binary and icons on ${MP}"

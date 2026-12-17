@@ -4,14 +4,14 @@
 
 namespace inkcanvas {
 
-// Input device classification matching InkView 6.11 hwconfig.h
+// Device IDs from InkView 6.11 hwconfig.h.
 enum class InputDevKind : uint8_t {
     Unknown = 0,
     Capacitive = 1, // TP_CAPACITIVE (fingers / palm / wrist)
     Digitizer = 2,  // TP_DIGITIZER (inductive / active stylus)
 };
 
-// Tool bitmask matching InkView 6.11 hwconfig.h enum input_dev_tool_e
+// Tool bits from input_dev_tool_e in InkView 6.11 hwconfig.h.
 constexpr uint32_t kToolPen     = 0x00000001u;
 constexpr uint32_t kToolRubber  = 0x00000002u;
 constexpr uint32_t kBtnTouch    = 0x00010000u;
@@ -31,7 +31,6 @@ struct PointerSample {
     int64_t time_ms = 0;
 };
 
-// Reusable hardware stylus / palm classification helpers (shared by Notes and future workspaces)
 struct StylusClassifier {
     static bool explicitStylus(const PointerSample& p) {
         return p.dev == InputDevKind::Digitizer ||

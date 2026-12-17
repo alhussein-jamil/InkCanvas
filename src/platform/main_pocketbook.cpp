@@ -24,9 +24,7 @@ bool g_seen_mtsync = false;
 IvCanvas* framebuffer = nullptr;
 bool visible = false;
 
-// Manages PocketBook system top (notification bar) and bottom (home) edge gestures.
-// Blocks system edges ONLY while actively drawing (stylus down/debounce or finger-draw mode),
-// leaving finger edge swipes enabled whenever the user is navigating/idle.
+// Restore the notification-bar and home swipes when InkCanvas no longer needs them.
 class EdgeGestureGuard {
 public:
     static constexpr int kDisabled = 0;
@@ -37,7 +35,7 @@ public:
         for (int area = 0; area < 2; ++area) {
             if (savedFlags_[area] < 0) {
                 int f = iv.GetGestureFlags(area, kEnabledVisible);
-                // Self-heal if a prior session left global edge gestures stuck at 0
+                // Restore usable defaults if the last session left swipes disabled.
                 savedFlags_[area] = (f > 0) ? f : (area == 0 ? kEnabledVisible : 1);
             }
         }
@@ -138,7 +136,7 @@ int64_t nowUs() {
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
-// In-memory pen-down -> EPD submit timings; logged only on hide/exit to keep I/O off the pen path.
+// Log pen-down timings on hide or exit so a stroke never has to wait on disk I/O.
 struct PenDownStats {
     unsigned count = 0;
     int64_t sumUs = 0, maxUs = 0;
@@ -373,7 +371,7 @@ int mainHandler(int type, int par1, int par2) {
         break;
     }
 
-    // Single-pointer fallback (only if EVT_MTSYNC is not firing)
+    // Use single-pointer events only if InkView isn't sending EVT_MTSYNC.
     case kEvtPointerDown:
     case kEvtPointerMove:
     case kEvtPointerDrag:
@@ -419,8 +417,7 @@ int mainHandler(int type, int par1, int par2) {
     }
     g_edges.apply(g_iv, visible);
 
-    // Consume pointer events while stylus is active or finger-draw/place mode blocks edges;
-    // otherwise return 0 so InkView's system top/bottom edge swipe recognizers work natively.
+    // Let InkView handle edge swipes unless the stylus or a workspace mode owns them.
     if (visible && (g_edges.isBlocked() || g_shell.activeStylus()) &&
         (type == kEvtMtSync || type == kEvtPointerDown || type == kEvtPointerUp ||
          type == kEvtPointerMove || type == kEvtPointerDrag || type == kEvtPointerCancel))
@@ -431,8 +428,7 @@ int mainHandler(int type, int par1, int par2) {
 } // namespace
 
 int main() {
-    // InkView can emit thousands of input warnings per session. Batch
-    // writes to the USB storage log and explicitly flush startup diagnostics.
+    // Buffer the log: InkView can write thousands of input warnings in one session.
     static char diagnostics[16384];
     std::setvbuf(stderr, diagnostics, _IOFBF, sizeof(diagnostics));
     if (!g_iv.load()) {

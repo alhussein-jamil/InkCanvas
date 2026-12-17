@@ -47,7 +47,7 @@ qemu-test: pb1030
 		-E INKCANVAS_DATA_DIR="$$dir" \
 		$(BUILD_DIR)/InkCanvas.bin && \
 	test -s "$$dir/notebook_1.inkc"
-	@echo "[QEMU-ARM PASS] Full ARMhf binary + dlopen(libinkview.so) + auto-save verified!"
+	@echo "[QEMU-ARM PASS] The ARM binary loaded libinkview.so and saved a note."
 
 icons:
 	python3 scripts/gen_icons.py
@@ -55,7 +55,7 @@ icons:
 check-icons:
 	file assets/desktop_app_inkcanvas.bmp assets/desktop_app_inkcanvas_f.bmp
 
-# Device-root layout: extract onto the PocketBook USB storage root.
+# Unpack at the root of the reader's USB storage.
 dist: pb1030
 	rm -rf $(DIST_DIR) && mkdir -p $(DIST_DIR)/root/applications/inkcanvas $(DIST_DIR)/root/applications/icons
 	cp $(BUILD_DIR)/InkCanvas.bin $(DIST_DIR)/root/applications/inkcanvas/

@@ -6,7 +6,7 @@
 
 namespace inkcanvas {
 
-// Exact ABI-matching InkView 6.11 structs & constants (from pocketbook-inkview/611/inkview.h)
+// These layouts and values must match pocketbook-inkview/611/inkview.h (InkView 6.11).
 struct IvCanvas {
     int width;
     int height;
@@ -77,7 +77,7 @@ struct InkViewAPI {
     IvCanvas* (*GetTaskFramebuffer)(int) = nullptr;
     void (*ReleaseTaskFramebuffer)(IvCanvas*) = nullptr;
 
-    // Display update functions (ordered fastest -> slowest)
+    // Display updates, fastest first
     void (*PartialUpdateHandwrite)(int, int, int, int) = nullptr;
     void (*DynamicUpdateA2)(int, int, int, int) = nullptr;
     void (*DynamicUpdateBW)(int, int, int, int) = nullptr;
@@ -87,7 +87,7 @@ struct InkViewAPI {
     void (*UpdateEx)(int, int, int, int, int) = nullptr;
     void (*ExitUpdateA2)() = nullptr;
 
-    // Multi-touch & stylus info
+    // Touch and stylus
     IvPointer* (*GetTouchInfoI)(unsigned int) = nullptr;
     unsigned int (*GetTouchContainerLength)(unsigned int) = nullptr;
     IvPointer* (*GetTouchSection)(unsigned int, unsigned int) = nullptr;

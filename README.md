@@ -8,9 +8,9 @@
 ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
 ![Platform](https://img.shields.io/badge/PocketBook-InkPad%20One%20(PB1030)-333333)
 
-**InkCanvas is a fast, offline handwriting app for the PocketBook InkPad One (PB1030).** It gives the stylus an infinite, zoomable canvas with pressure-aware brushes, shapes, lasso editing, notes management and PDF/SVG/PNG export. It runs as a native InkView application with no network access, no accounts and no background services.
+InkCanvas is a fast, offline handwriting app for the PocketBook InkPad One (PB1030). Write or sketch with the stylus, zoom out when you need more room, and export your notes as PDF, SVG or PNG. It runs directly on InkView without a network connection, an account or a background service.
 
-The project is written as a foundation to build on: a small C++20 codebase with clear layering, an automated test suite, an ARM emulator test and reproducible release packages.
+If you want to build on it, the C++20 codebase is small and split into layers. You can run the tests on your computer and in an ARM emulator, and reproduce the release packages locally.
 
 **[Highlights](#highlights)** · **[Install](#install)** · **[Using InkCanvas](#using-inkcanvas)** · **[Performance](#performance)** · **[Reliability](#reliability-and-data-safety)** · **[Architecture](#architecture)** · **[Development](#development)** · **[Roadmap](#roadmap-and-collaboration)**
 
@@ -19,30 +19,30 @@ The project is written as a foundation to build on: a small C++20 codebase with 
   <img src="docs/images/notes.png" width="32%" alt="Notes grid and drawing toolbar">
 </p>
 
-*Previews are rendered by the test suite from the app's own framebuffer; they are not device photographs.*
+*The test suite renders these previews from the app's framebuffer.*
 
 ## Highlights
 
-- **Ink starts at pen contact.** The first pen contact is drawn and sent to the display before any other work. On a PB1030 the app needs about 0.1 ms from receiving pen-down to submitting the screen update ([details](#performance)).
-- **Infinite canvas.** Pan and zoom from 15% to 600% with two fingers, with a transient mini-map; jump back to 100% or fit all content.
-- **Five brushes, six shades.** Pen, pressure brush, graphite pencil, chisel marker and highlighter, with an adjustable width and a live preview.
-- **Shapes.** Line, arrow, rectangle, circle, triangle and coordinate axes, plus hold-to-snap: pause the stylus for 350 ms at the end of a freehand stroke to turn it into a clean shape.
-- **Editing.** Stroke or brush eraser (including the stylus eraser end and side button), lasso to move, duplicate or delete strokes, and undo/redo for every edit.
-- **Text and images.** Insert typed text (with math shortcuts such as `^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`) and PNG, JPG or BMP images; move, resize, edit or remove them later.
-- **Paper templates.** Blank, dot grid, square grid, ruled and isometric.
-- **Notes.** Thumbnail grid, one-tap new note, rename, and two-tap delete.
-- **Export.** Vector PDF and SVG, plus a grayscale PNG of the current view, with no external libraries.
-- **Palm rejection.** The stylus always takes priority; resting hands and touches shortly after a pen lift are ignored.
+- The app draws and submits the first pen contact before processing the rest of the input. That takes about 0.1 ms on a PB1030 ([details](#performance)).
+- Pan the infinite canvas with two fingers and pinch to zoom from 15% to 600%. A mini-map appears while you move around. Jump back to 100% or fit everything on screen.
+- Pick from five brushes (pen, pressure brush, graphite pencil, chisel marker and highlighter) and six shades. Adjust the width and see the stroke change in the preview.
+- Draw lines, arrows, rectangles, circles, triangles or coordinate axes. To snap a freehand stroke to a shape, hold the stylus still for 350 ms at the end.
+- Erase with the brush or remove whole strokes. The stylus eraser end and side button work too. Lasso strokes to move, duplicate or delete them. Every edit can be undone or redone.
+- Add text with math shortcuts such as `^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`, or insert a PNG, JPG or BMP. Move, resize, edit or remove items later.
+- Choose blank, dotted, square-grid, ruled or isometric paper.
+- Open or rename notes from the thumbnail grid. It takes one tap to make a note and two to delete one.
+- Export a vector PDF or SVG, or save the current view as a grayscale PNG. No extra libraries are needed for export.
+- Rest your hand on the screen while you write. The stylus takes priority, and the app ignores touches for a short time after you lift it.
 
 ## Install
 
 ### From a release (recommended)
 
-1. Download `InkCanvas-<version>-pb1030.tar.gz` and its `.sha256` file from [Releases](https://github.com/alhussein-jamil/InkCanvas/releases/latest), and check it with `sha256sum -c InkCanvas-<version>-pb1030.sha256`.
+1. Download `InkCanvas-<version>-pb1030.tar.gz` and its `.sha256` file from [Releases](https://github.com/alhussein-jamil/InkCanvas/releases/latest). Verify the download with `sha256sum -c InkCanvas-<version>-pb1030.sha256`.
 2. Connect the reader over USB and extract the archive at the root of its storage. It contains only `applications/InkCanvas.app`, `applications/inkcanvas/` and `applications/icons/`.
 3. Eject the reader safely. InkCanvas appears under **Applications**.
 
-The same archive works on every PB1030; nothing in it is device-specific.
+Use the same archive on any PB1030.
 
 ### From source, with a home-screen tile
 
@@ -53,11 +53,11 @@ With the reader mounted (for example at `/run/media/$USER/PB1030`):
 ./scripts/deploy_pb1030.sh /run/media/$USER/PB1030
 ```
 
-The deploy script verifies each copied file and also adds an InkCanvas tile to the home screen by editing `system/config/desktop/view.json`. It keeps all other entries, saves the original as `view.json.before-inkcanvas`, and refuses to overwrite a conflicting entry. It also installs **InkCanvas Rescue**, a second launcher that stays reachable from **Applications** if the home-screen tile is ever reset.
+The deploy script checks each file after copying it, then adds a home-screen tile in `system/config/desktop/view.json`. It backs up the original as `view.json.before-inkcanvas`, leaves the other entries alone and stops if an existing entry conflicts. If the tile disappears after a reset, open **InkCanvas Rescue** from **Applications**.
 
 ### Uninstall
 
-Delete `applications/InkCanvas.app`, `applications/InkCanvas Rescue.app`, `applications/inkcanvas/` and `applications/icons/desktop_app_inkcanvas*.bmp`. If you used the deploy script, restore `view.json.before-inkcanvas` or remove the `U_InkCanvas` entry. Your notes in `InkCanvas/` are left untouched.
+Delete `applications/InkCanvas.app`, `applications/InkCanvas Rescue.app`, `applications/inkcanvas/` and `applications/icons/desktop_app_inkcanvas*.bmp`. If you used the deploy script, restore `view.json.before-inkcanvas` or remove the `U_InkCanvas` entry. Leave `InkCanvas/` alone to keep your notes.
 
 ### Compatibility
 
@@ -67,7 +67,7 @@ Delete `applications/InkCanvas.app`, `applications/InkCanvas Rescue.app`, `appli
 | Binary | ARMv7 hard-float with NEON, C++ runtime linked statically |
 | System dependencies | `libinkview.so`, loaded at run time; glibc (the build reports the highest version it needs) |
 
-Other PocketBook models with InkView 6.11 and a digitizer stylus are likely to work but have not been tested. The InkView functions the app uses are resolved at start-up, and missing optional ones fall back to slower screen updates instead of crashing.
+Other PocketBook models with InkView 6.11 and a digitizer stylus will likely work, but haven't been tested. InkCanvas looks up InkView functions on startup. If an optional function is missing, it uses a slower screen update instead.
 
 ## Using InkCanvas
 
@@ -76,43 +76,42 @@ Other PocketBook models with InkView 6.11 and a digitizer stylus are likely to w
 | Action | How |
 |---|---|
 | Show or hide the toolbar | Tap the small badge in the bottom-right corner, or press the menu key. Drawing hides it again. |
-| Explain an icon | Press and hold the icon for half a second. |
+| Find out what an icon does | Hold it for half a second. |
 | Brush, shade, width | **Pen** icon. |
 | Erase | **Eraser** icon (stroke or brush mode), the stylus eraser end, or the side button. **Clear** asks for a second tap. |
 | Shapes | **Shapes** icon, or hold the stylus still for 350 ms at the end of a stroke. |
 | Select | **Select** icon: tap text or an image to edit it, or draw a loop around strokes to move, duplicate or delete them. |
-| Insert | **+** → Text or Image. Put images in `InkCanvas/Images/` (also searched: `Downloads`, `My pictures`, `Photo`). |
+| Insert | Tap **+**, then Text or Image. Put images in `InkCanvas/Images/`. The app also looks in `Downloads`, `My pictures` and `Photo`. |
 | Pan and zoom | Two-finger drag or pinch, or the zoom pill (**100%** / **Fit**). |
 | Undo / redo | Two-finger tap / three-finger tap, the toolbar arrows, or the hardware page keys. |
 | Notes | **Menu** icon: open, create, rename, delete and export notes. |
 | Finger drawing | Off by default once a stylus has been used; turn it on in the toolbar. |
 
-The reader's system top and bottom swipe gestures keep working while you write with the stylus. They are paused only while finger drawing is on or an item is being placed, so a finger stroke near the edge doesn't open a system panel, and they are restored when the app closes.
+You can still use the reader's top and bottom edge swipes while writing with the stylus. InkCanvas pauses those gestures while finger drawing is on or while you place an item, so a stroke near the edge doesn't open a system panel. It restores them when you close the app.
 
 ## Performance
 
-E Ink readers are slow displays, so InkCanvas spends very little time between a pen event and the screen update:
+On a PB1030, the app took 93 µs on average and 142 µs at most to submit the screen update after receiving pen-down (19 strokes). That measures the app's work, not the time it takes for ink to appear on the panel. InkCanvas keeps the timings in memory and writes a summary to `InkCanvas/launch.log` when it closes.
 
-- **Pen-down.** The first contact is rasterized and submitted with the fast handwriting waveform (`PartialUpdateHandwrite`) right away. If InkView delivers several samples in one batch, the first one is shown before the rest are processed. Toolbar or badge redraws caused by a pen-down are delayed until the pen lifts, so they never enlarge the first ink update.
-- **Measured on a PB1030:** 93 µs on average, 142 µs at most, from receiving pen-down to submitting the screen update (19 strokes). The app records this in memory and writes one summary line to `InkCanvas/launch.log` when it closes. The time the display takes to physically show the ink is outside the app's control and is not included.
-- **Drawing.** Each new stylus sample redraws and refreshes only the small area around it. Strokes use NEON-accelerated 8-bit rasterization and are smoothed with quadratic curves.
-- **Navigation.** Panning shifts the existing image and draws only the newly exposed strip; refreshes are paced to the panel's fast waveform. Strokes are found through a spatial index, so large notes stay responsive.
-- **Saving.** Autosave runs 2 s after the last input, on a background thread at lower priority. The UI thread only takes a flat in-memory copy of the note.
+- **First contact.** InkCanvas draws the first pen sample and submits it with `PartialUpdateHandwrite` before processing the rest of the batch. Toolbar and badge redraws wait until the pen lifts, keeping them out of the first ink update.
+- **Drawing.** Each new stylus sample refreshes only the area around it. InkCanvas uses NEON for 8-bit rasterization and smooths strokes with quadratic curves.
+- **Panning.** The app shifts the image already on screen and draws only the newly exposed strip. Refreshes follow the pace of the panel's fast waveform. A spatial index finds the strokes in that strip, even on large notes.
+- **Saving.** Autosave starts 2 s after the last input on a lower-priority thread. The UI thread only takes a flat copy of the note in memory.
 
-`make bench` replays fixed drawing, shape, pan and erase sessions on a page with about 1,800 strokes and reports host timings. Use it to catch regressions; it does not measure the device.
+`make bench` replays drawing, shapes, panning and erasing on a page with about 1,800 strokes. Use the host timings to catch regressions, not to estimate device speed.
 
 ## Reliability and data safety
 
-- **Atomic saves.** Every file (notes, thumbnails, titles, settings) is written to a temporary file, flushed with `fsync`, renamed over the original, and the directory is synced. A crash or power loss leaves either the old file or the new one, never a partial one.
-- **Failed saves are not lost.** If a background save fails (for example, the storage is full), the note stays marked as changed, a warning is shown, and the save is retried.
-- **Strict loading.** Note files are parsed with bounds checks and limits on stroke count, points per stroke, item size and image dimensions. Corrupt or hostile files are rejected instead of crashing the app, and the app opens a new note rather than overwriting the unreadable one.
-- **Safe deletion.** Deleting the open note first finishes any pending save, then opens another readable note, or creates a new one if none can be read.
-- **No exceptions.** The code is built with `-fno-exceptions`; file-system calls use error codes, so unexpected storage errors cannot abort the app.
+- **Atomic saves.** InkCanvas writes notes, thumbnails, titles and settings to temporary files. It flushes each file with `fsync`, renames it over the original, then syncs the directory. A crash or power loss leaves either the old file or the new one, never a partial write.
+- **Save retries.** If a background save fails, for example when storage is full, InkCanvas warns you, keeps the edits marked as unsaved and retries.
+- **Unreadable notes.** The loader checks bounds and limits the stroke count, points per stroke, item size and image dimensions. It rejects corrupt or hostile files and opens a new note without overwriting the unreadable one.
+- **Deletion.** Before deleting the open note, InkCanvas finishes any pending save. It then opens another readable note or creates one if none can be read.
+- **Storage errors.** The build uses `-fno-exceptions`. File-system calls return error codes, so unexpected storage errors can't abort the app by throwing.
 - **Bounded logs.** The launcher keeps `InkCanvas/launch.log` under 256 KB.
 
 ### Where data lives
 
-All data stays in `InkCanvas/` on the reader's storage (`/mnt/ext1/InkCanvas`):
+InkCanvas keeps its data in `InkCanvas/` on the reader (`/mnt/ext1/InkCanvas`):
 
 | File | Contents |
 |---|---|
@@ -127,7 +126,7 @@ All data stays in `InkCanvas/` on the reader's storage (`/mnt/ext1/InkCanvas`):
 
 ![Architecture](docs/images/architecture.svg)
 
-The app is split into layers so that new features, or a whole new workspace, can reuse the rendering, input and platform code:
+Rendering, input and platform code are separate from notes, so another workspace can reuse them.
 
 ```text
 src/
@@ -140,9 +139,9 @@ src/
 └── tests/      Host tests, benchmark and a mock InkView for the ARM emulator test
 ```
 
-- **`platform/`** is the only code that talks to InkView. It turns InkView events into pointer frames, copies dirty rectangles to the task framebuffer, and picks the waveform for each refresh. InkView is loaded with `dlopen`, so the binary depends only on the system C and math libraries.
+- **`platform/`** is the only layer that talks to InkView. It turns events into pointer frames, copies changed rectangles to the task framebuffer and picks the waveform for each refresh. It loads InkView with `dlopen`, so the binary links only to the system C and math libraries.
 - **`app/`** defines `WorkspaceView`: input in, refresh requests out. The notes workspace is one implementation; a reader or annotation workspace could be another.
-- **`notes/`** contains all note logic. It has no InkView dependency and is tested entirely on the host.
+- **`notes/`** contains the note logic. It doesn't need InkView, so the whole layer can be tested on the host.
 
 ## Development
 
@@ -161,22 +160,22 @@ sudo apt-get install g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf qe
 | `./scripts/build_pb1030.sh` | Everything above plus an ABI report (architecture, stack flags, highest glibc version) |
 | `make dist` | Reproducible release archive and checksum in `build/dist/` |
 
-The same checks run in [CI](.github/workflows/ci.yml) on every push. Pushing a `v*` tag runs them again and publishes the release archive ([release workflow](.github/workflows/release.yml)). The build version is printed in `launch.log` at start-up.
+Every push runs the same checks in [CI](.github/workflows/ci.yml). Push a `v*` tag to run the checks again and publish the archive via the [release workflow](.github/workflows/release.yml). InkCanvas writes its build version to `launch.log` on startup.
 
-The emulator cannot judge stylus feel, display waveforms, battery use or firmware differences, so check those on a device before a release.
+Before a release, check stylus feel, display waveforms, battery use and firmware differences on a real device. The emulator can't check those.
 
 ## Roadmap and collaboration
 
-InkCanvas is ready for daily use and designed to grow. Areas where it can improve:
+InkCanvas is ready for everyday notes. Here's what I'd like to work on next:
 
-- **Display pipeline.** End-to-end latency on the glass (stylus to visible ink) has not been measured with a high-speed camera. Help with waveform selection and the handwriting update path would make the biggest difference.
-- **Input.** Using hardware timestamps and stylus tilt, and getting pen samples without the multi-touch container, would improve stroke accuracy and pressure response.
-- **Rendering.** Faster variable-width, pencil and highlighter strokes would speed up full redraws and panning on very dense pages.
-- **Features.** Pages and notebooks, layers, PDF annotation as a second workspace, and import from other formats.
-- **More devices.** Confirming other InkView 6.x models with a digitizer stylus.
+- Measure the time from stylus contact to visible ink with a high-speed camera. Waveform selection and the handwriting update path are where help would make the biggest difference.
+- Try hardware timestamps, stylus tilt and pen samples outside the multi-touch container to improve stroke accuracy and pressure response.
+- Speed up variable-width, pencil and highlighter strokes so dense pages pan and redraw faster.
+- Add pages, notebooks, layers, PDF annotation in a second workspace and import from other formats.
+- Test other InkView 6.x models with a digitizer stylus.
 
 Issues and pull requests are welcome. Please run `./scripts/build_pb1030.sh` before submitting.
 
 ## License
 
-MIT, see [LICENSE](LICENSE). Bundled third-party components: [`stb_image.h`](third_party/stb/stb_image.h) (public domain / MIT) and the Lato font ([license](assets/Lato-LICENSE.txt)). The InkView headers in `third_party/pocketbook-inkview` are a submodule used for reference only.
+InkCanvas is under the MIT license ([LICENSE](LICENSE)). It bundles [`stb_image.h`](third_party/stb/stb_image.h) (public domain / MIT) and the Lato font ([license](assets/Lato-LICENSE.txt)). The InkView headers in `third_party/pocketbook-inkview` are a reference-only submodule.

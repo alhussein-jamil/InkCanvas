@@ -10,7 +10,7 @@
 
 namespace inkcanvas {
 
-// Spatial hash grid for O(k) queries on an unbounded infinite canvas.
+// Find nearby strokes without scanning the whole canvas.
 class SpatialIndex {
 public:
     static constexpr float kCellSize = 192.0f;
@@ -28,8 +28,7 @@ public:
         int cx1 = cellCoord(bounds.x1);
         int cy1 = cellCoord(bounds.y1);
 
-        // A very large stroke can cover thousands of cells. Store its
-        // bounds once instead of allocating or truncating the grid.
+        // Store bounds once for strokes that cover thousands of cells.
         if ((int64_t(cx1) - cx0 + 1) * (int64_t(cy1) - cy0 + 1) > 1024) {
             large_[stroke_id] = bounds;
             return;
@@ -87,7 +86,7 @@ public:
         int cx1 = cellCoord(area.x1);
         int cy1 = cellCoord(area.y1);
 
-        // If zoomed way out over thousands of cells, iterate active stroke_cells_ directly
+        // At far zoom levels, scan active strokes instead of thousands of cells.
         int64_t cell_count = static_cast<int64_t>(cx1 - cx0 + 1) * static_cast<int64_t>(cy1 - cy0 + 1);
         if (cell_count > 4096) {
             out_ids.reserve(stroke_cells_.size());

@@ -26,8 +26,8 @@ enum class RefreshKind : uint8_t {
     None = 0,
     Handwrite = 1, // PartialUpdateHandwrite / DynamicUpdateA2 (lowest latency)
     Fast = 2,      // DynamicUpdateA2 / DynamicUpdateBW (pan/zoom/UI)
-    Partial = 3,   // PartialUpdate (crisp settle)
-    Full = 4,      // FullUpdate (ghost clear)
+    Partial = 3,   // PartialUpdate after fast refreshes
+    Full = 4,      // FullUpdate to clear ghosting
 };
 
 struct RefreshRequest {
@@ -46,7 +46,7 @@ struct RefreshRequest {
     }
 };
 
-// High-speed 8-bit grayscale surface (0=black, 255=white) with direct blit to 8/24/32bpp E-Ink FB.
+// 8-bit grayscale (0 is black, 255 is white), with blits to 8-, 24- or 32-bit framebuffers.
 class Surface8 {
 public:
     int width = 0;
@@ -147,8 +147,8 @@ public:
         }
     }
 
-    // Ultra-fast tapered capsule segment rasterizer (returns dirty screen RectI)
-    // `textured`: deterministic graphite grain stipple for Pencil brush
+    // Draw a tapered capsule and return its dirty screen rectangle.
+    // Pencil grain is deterministic so it doesn't change on redraw.
     RectI drawCapsule(float x0, float y0, float r0,
                       float x1, float y1, float r1,
                       uint8_t gray, bool multiply = false, const RectI* clip = nullptr,
@@ -275,7 +275,7 @@ public:
         }
     }
 
-    // Draw infinite world-space background template clipped to dirty screen rect
+    // Anchor the paper pattern to the canvas, then clip to the dirty screen rectangle.
     void drawTemplate(TemplateType tpl, const Camera& cam, const RectI& clip) {
         RectI r = clip.clipped(width, height);
         if (r.empty()) return;
@@ -341,7 +341,7 @@ public:
         }
     }
 
-    // Blit a dirty rect directly into a PocketBook InkView framebuffer (8bpp, 24bpp, or 32bpp)
+    // Copy only the dirty rectangle to InkView's framebuffer.
     void blitToFramebuffer(uint8_t* fb_addr, int fb_w, int fb_h, int fb_scanline, int fb_depth,
                            const RectI& dirty) const {
         if (!fb_addr || pixels.empty()) return;

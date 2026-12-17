@@ -10,18 +10,18 @@ jobs:
   build-and-verify:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout repository
+      - name: Check out the code
         uses: actions/checkout@v4
 
-      - name: Install ARMhf cross-toolchain & QEMU
+      - name: Install the ARMhf toolchain and QEMU
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
             qemu-user file python3
 
-      - name: Run host tests, ARMv7 NEON build, QEMU-ARM & ABI audit
+      - name: Test on the host and in QEMU, then report the ARMv7 NEON ABI
         run: ./scripts/build_pb1030.sh
 
-      - name: Run deterministic input & render benchmark
+      - name: Benchmark drawing and input
         run: make bench

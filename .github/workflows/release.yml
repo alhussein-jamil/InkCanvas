@@ -15,20 +15,20 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install ARMhf cross-toolchain & QEMU
+      - name: Install the ARMhf toolchain and QEMU
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
             qemu-user file python3
 
-      - name: Verify
+      - name: Build and test InkCanvas
         run: ./scripts/build_pb1030.sh
 
-      - name: Package
+      - name: Make the archive and checksum
         run: make dist VERSION="${GITHUB_REF_NAME}"
 
-      - name: Publish
+      - name: Publish the tagged release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

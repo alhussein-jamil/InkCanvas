@@ -3,8 +3,7 @@
 #include <cstdlib>
 #include <filesystem>
 
-// Bound temporary decoder allocations independently of the stored note.
-// InkCanvas decodes one image at a time, only on an explicit selection.
+// Cap decoder memory separately from note size. Only the image you pick is decoded.
 namespace {
 struct alignas(std::max_align_t) Block { size_t bytes; };
 size_t inUse = 0;

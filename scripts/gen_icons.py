@@ -1,4 +1,4 @@
-"""Bake the line art and type into grayscale masks. No font or SVG engine on device."""
+"""Bake icons and type into masks so the reader doesn't need a font or SVG engine."""
 from io import BytesIO
 from pathlib import Path
 import cairosvg

@@ -1,42 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250">
   <rect x="1" y="1" width="958" height="248" rx="14" fill="#ffffff" stroke="#222222" stroke-width="2"/>
-  <text x="480" y="34" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#141414">Quick Gesture &amp; Object Controls</text>
+  <text x="480" y="34" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#141414">Gestures and shortcuts</text>
 
   <g font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
-    <!-- Card 1: Dock -->
     <rect x="24" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <rect x="64" y="74" width="136" height="84" rx="6" fill="#ffffff" stroke="#141414" stroke-width="2"/>
     <rect x="170" y="130" width="22" height="22" rx="6" fill="#141414"/>
-    <text x="132" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Floating Dock</text>
-    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap corner badge (auto-hides)</text>
+    <text x="132" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Show the toolbar</text>
+    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap the corner badge</text>
 
-    <!-- Card 2: Pan & Pinch -->
     <rect x="256" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <circle cx="340" cy="116" r="14" fill="#141414"/>
     <circle cx="388" cy="116" r="14" fill="#141414"/>
     <line x1="306" y1="116" x2="322" y2="116" stroke="#141414" stroke-width="2.5"/>
     <line x1="406" y1="116" x2="422" y2="116" stroke="#141414" stroke-width="2.5"/>
-    <text x="364" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Pan &amp; Zoom</text>
-    <text x="364" y="206" text-anchor="middle" font-size="12" fill="#444444">2-finger drag / pinch (15–600%)</text>
+    <text x="364" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Pan or zoom (15–600%)</text>
+    <text x="364" y="206" text-anchor="middle" font-size="12" fill="#444444">Drag or pinch with two fingers</text>
 
-    <!-- Card 3: Undo / Redo -->
     <rect x="488" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <circle cx="556" cy="116" r="11" fill="#141414"/>
     <circle cx="584" cy="116" r="11" fill="#141414"/>
     <circle cx="624" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
     <circle cx="648" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
     <circle cx="672" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
-    <text x="596" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Undo / Redo</text>
-    <text x="596" y="206" text-anchor="middle" font-size="12" fill="#444444">2-finger tap · 3-finger tap</text>
+    <text x="596" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Undo or redo</text>
+    <text x="596" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap with two or three fingers</text>
 
-    <!-- Card 4: Photo Corner Resize -->
     <rect x="720" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
     <rect x="772" y="76" width="112" height="76" fill="#ffffff" stroke="#141414" stroke-width="2" stroke-dasharray="5,4"/>
     <rect x="765" y="69" width="14" height="14" fill="#ffffff" stroke="#141414" stroke-width="2.5"/>
     <rect x="877" y="69" width="14" height="14" fill="#ffffff" stroke="#141414" stroke-width="2.5"/>
     <rect x="765" y="145" width="14" height="14" fill="#ffffff" stroke="#141414" stroke-width="2.5"/>
     <rect x="877" y="145" width="14" height="14" fill="#141414" stroke="#141414" stroke-width="2.5"/>
-    <text x="828" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Move &amp; Resize Photos</text>
-    <text x="828" y="206" text-anchor="middle" font-size="12" fill="#444444">Drag body · Drag any corner</text>
+    <text x="828" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Move or resize a photo</text>
+    <text x="828" y="206" text-anchor="middle" font-size="12" fill="#444444">Drag the photo or grab a corner</text>
   </g>
 </svg>

@@ -29,7 +29,7 @@
 
 namespace inkcanvas {
 
-// Binary persistence (.inkc) + SVG vector exporter + zero-dependency PNG exporter.
+// Note files and standalone PDF, SVG and PNG exports.
 class Storage {
 public:
     static constexpr uint32_t kMagic = 0x434B4E49u; // "INKC"
@@ -43,7 +43,7 @@ public:
 
     static bool saneCoord(float v) { return std::isfinite(v) && std::abs(v) < kMaxCoord; }
 
-    // Temp file + fsync + rename, so a power cut leaves either the old or the new file.
+    // Sync before replacing the old file so a power cut can't leave a partial write.
     class AtomicFile {
     public:
         explicit AtomicFile(const std::string& path) : path_(path), tmp_(path + ".tmp") {
@@ -93,7 +93,7 @@ public:
                 ::unlink(tmp_.c_str());
                 return false;
             }
-            // Persist the rename itself; best effort because some filesystems reject directory fsync.
+            // Sync the rename too, if the filesystem supports directory fsync.
             std::string dir = std::filesystem::path(path_).parent_path().string();
             int dfd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
             if (dfd >= 0) {
@@ -114,8 +114,7 @@ public:
         return out.write(content) && out.commit();
     }
 
-    // Everything up to and including the stroke table, plus shared immutable item payloads.
-    // Building it is a flat copy, cheap enough for the UI thread; the worker does the I/O.
+    // Copy bytes through the stroke table on the UI thread. Share item payloads and write on the worker.
     struct NotebookSnapshot {
         std::string head;
         std::vector<BoardItem> items;
@@ -155,7 +154,7 @@ public:
             }
         }
 
-        // Strokes in stable ascending ID draw order: validate and count points in a single pass.
+        // Validate and count points in draw order (ascending ID).
         std::vector<uint32_t> ordered_ids = canvas.strokeOrder();
         if (!std::is_sorted(ordered_ids.begin(), ordered_ids.end()))
             std::sort(ordered_ids.begin(), ordered_ids.end());
@@ -217,8 +216,7 @@ public:
         if (!snap.valid) return false;
         AtomicFile out(path);
         out.write(snap.head);
-        // Preserve the original format for ink-only notes. Embedded pixels
-        // keep imported references portable when their source is removed.
+        // Keep ink-only notes in the old format. Embed image pixels so the source file can go away.
         if (!snap.items.empty()) {
             std::string meta;
             auto put = [&](const auto& v) { meta.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
@@ -275,8 +273,7 @@ public:
         return parseNotebook(bytes, canvas, true);
     }
 
-    // Parses bytes written by snapshot()/writeSnapshot(). Every count is checked
-    // against the remaining input before allocating, so corrupt files fail cleanly.
+    // Check counts against the remaining input before allocating.
     static bool parseNotebook(std::string_view bytes, Canvas& canvas, bool withItems) {
         size_t pos = 0;
         auto read = [&](void* dst, size_t n) {
@@ -380,7 +377,7 @@ public:
         return true;
     }
 
-    // Export entire infinite canvas content as crisp scalable vector SVG
+    // The SVG covers all content, including ink outside the current view.
     static bool exportSVG(const std::string& path, const Canvas& canvas) {
         RectF bb = canvas.contentBounds();
         if (bb.empty()) {
@@ -469,7 +466,7 @@ public:
         return file.write(out.view()) && file.commit();
     }
 
-    // Zero-dependency 8-bit grayscale PNG exporter (atomic fsync + rename)
+    // Write an 8-bit grayscale PNG with no encoder dependency.
     static bool exportPNG(const std::string& path, const Surface8& surf) {
         if (surf.width <= 0 || surf.height <= 0 || surf.pixels.empty()) return false;
         std::ostringstream out;
@@ -525,7 +522,7 @@ public:
         ihdr.push_back(8); ihdr.push_back(0); ihdr.push_back(0); ihdr.push_back(0); ihdr.push_back(0);
         writeChunk("IHDR", ihdr);
 
-        // Raw scanlines (filter=0 per row)
+        // Each scanline starts with filter byte 0 (unfiltered).
         size_t row_bytes = static_cast<size_t>(surf.width) + 1;
         std::vector<uint8_t> raw(row_bytes * static_cast<size_t>(surf.height));
         for (int y = 0; y < surf.height; ++y) {
@@ -535,14 +532,14 @@ public:
                         static_cast<size_t>(surf.width));
         }
 
-        // Zlib wrapper with uncompressed DEFLATE blocks (65535-byte max per block)
+        // Wrap in zlib with uncompressed DEFLATE blocks of at most 65,535 bytes.
         std::vector<uint8_t> idat;
         idat.reserve(raw.size() + 6 + 5*((raw.size()+65534)/65535));
         idat.push_back(0x78); // CMF
         idat.push_back(0x01); // FLG (no dict, fastest)
 
         uint64_t adler_a = 1, adler_b = 0;
-        // Reduce in blocks small enough to prevent 32-bit overflow.
+        // Reduce between blocks to stay within 32 bits.
         for (size_t i = 0; i < raw.size();) {
             size_t end = std::min(raw.size(), i + 5552);
             while (i < end) {
@@ -584,7 +581,7 @@ public:
         std::vector<Entry> entries;
         std::error_code ec;
         if (!fs::exists(dir, ec)) return {};
-        // Non-throwing iteration: the build uses -fno-exceptions, where a throw aborts.
+        // Use error codes: throwing from this loop would abort a -fno-exceptions build.
         for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
             std::error_code tec;
             if (it->path().extension() == ".inkc" && it->is_regular_file(tec)) {
@@ -611,7 +608,7 @@ public:
         return removed;
     }
 
-    // Render the fitted content area of the entire infinite canvas into a crisp 180x240 thumbnail (atomic write)
+    // Fit all content into a 180 by 240 thumbnail.
     static bool saveFittedThumbnail(const std::string& path, Canvas& canvas) {
         Surface8 thumb;
         thumb.resize(kThumbW, kThumbH);
@@ -661,7 +658,7 @@ public:
         return surf;
     }
 
-    // Zero-dependency atomic PDF 1.4 vector exporter (strokes + embedded DeviceGray BoardItem images)
+    // PDF 1.4 keeps ink as vectors and embeds BoardItem bitmaps as DeviceGray images.
     static bool exportPDF(const std::string& path, const Canvas& canvas) {
         RectF bb = canvas.contentBounds();
         if (bb.empty()) {
@@ -701,10 +698,9 @@ public:
 
         std::ostringstream content;
         content << std::fixed << std::setprecision(2);
-        // White page background
         content << "1 g 0 0 " << pageW << " " << pageH << " re f\n";
 
-        // Draw BoardItem bitmaps underneath strokes
+        // Draw images first so the ink stays on top.
         for (const auto& ref : imgRefs) {
             RectF ib = ref.item->bounds();
             float x = toPdfX(ib.x0);
@@ -714,7 +710,7 @@ public:
             content << "q " << w << " 0 0 " << h << " " << x << " " << y << " cm /Im" << ref.idx << " Do Q\n";
         }
 
-        // Round caps & joins for crisp vector ink
+        // Match the canvas's round ink caps and joins.
         content << "1 J 1 j\n";
 
         std::vector<uint32_t> ordered_ids = canvas.strokeOrder();
@@ -820,7 +816,7 @@ public:
     }
 };
 
-// Thread-safe coalescing background saver for non-blocking auto-save + thumbnail writes.
+// +--- Save it off the pen path ---+
 class AsyncSaver {
 public:
     using TextFiles = std::vector<std::pair<std::string, std::string>>;
@@ -841,7 +837,7 @@ public:
         }
     }
 
-    // `texts` are small metadata files written after the note; later values win per path.
+    // Write metadata after the note. For each path, keep the newest value.
     void enqueue(std::string inkcPath, Storage::NotebookSnapshot snapshot, std::string thumbPath = "",
                  TextFiles texts = {}) {
         std::unique_lock<std::mutex> lk(mu_);
@@ -856,7 +852,7 @@ public:
                 if (!replaced) texts.push_back(std::move(t));
             }
         }
-        // Old payloads are freed after unlocking, off the critical section.
+        // Release the lock before freeing old payloads.
         Job old = std::move(pending_);
         pending_.inkcPath = std::move(inkcPath);
         pending_.snapshot = std::move(snapshot);
