@@ -23,7 +23,7 @@
 
 ## Highlights
 
-- The app draws and submits the first pen contact before processing the rest of the input. That takes about 0.1 ms on a PB1030 ([details](#performance)).
+- The app prioritizes the first pen contact and submits it before processing the rest of the input ([details](#performance)).
 - Pan the infinite canvas with two fingers and pinch to zoom from 15% to 600%. A mini-map appears while you move around. Jump back to 100% or fit everything on screen.
 - Pick from five brushes (pen, pressure brush, graphite pencil, chisel marker and highlighter) and six shades. Adjust the width and see the stroke change in the preview.
 - Draw lines, arrows, rectangles, circles, triangles or coordinate axes. To snap a freehand stroke to a shape, hold the stylus still for 350 ms at the end.
