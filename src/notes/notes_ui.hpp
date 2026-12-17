@@ -276,10 +276,11 @@ public:
             if (!cr.empty()) s.fillRect(cr.x0, cr.y0, cr.x1, cr.y1, 205);
         }
         RectI vr = mapRect(view);
-        if (!vr.empty()) {
-            s.strokeRect(vr.x0, vr.y0, std::max(vr.x0 + 4, vr.x1), std::max(vr.y0 + 4, vr.y1),
-                         std::max(1, layout.px(2)), 0);
-        }
+        if (inner.width() < 4 || inner.height() < 4) return;
+        int x = std::clamp(vr.x0, inner.x0, inner.x1 - 4);
+        int y = std::clamp(vr.y0, inner.y0, inner.y1 - 4);
+        s.strokeRect(x, y, std::max(x + 4, vr.x1), std::max(y + 4, vr.y1),
+                     std::max(1, layout.px(2)), 0);
     }
 
     void drawWidthPreview(Surface8& s) const {

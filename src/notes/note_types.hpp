@@ -37,6 +37,7 @@ struct StrokePoint {
 };
 
 struct Stroke {
+    static constexpr float minWidth = 0.2f, maxWidth = 128.0f;
     uint32_t id = 0;
     ToolType tool = ToolType::Fineliner;
     uint8_t gray = 0;         // 0 is black, 255 is white
@@ -46,7 +47,7 @@ struct Stroke {
 
     void recomputeBounds() {
         bounds = RectF{};
-        float pad = base_width * 1.5f + 2.0f;
+        float pad = base_width * (tool == ToolType::Highlighter ? 2.25f : 1.5f) + 2.0f;
         for (const auto& p : points) {
             bounds.include(p.x, p.y, pad);
         }

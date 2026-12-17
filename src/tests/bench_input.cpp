@@ -58,6 +58,51 @@ int main() {
                tool == art::Move ? "pan" : tool == art::Line ? "line" : "circle",
                us(start,rendered),us(rendered,lift),us(lift,done),us(done,saved),updates,area);
     }
+    {
+        InkCanvasApp a;
+        a.init(1404, 1872, dir);
+        for (int i = 0; i < 1000; ++i) {
+            Stroke s;
+            float x = 200 + i * 37 % 500, y = 400 + i * 43 % 450;
+            for (int j = 0; j < 80; ++j) s.points.push_back({x + j, y + j % 3});
+            a.canvas.addStroke(std::move(s), false);
+        }
+        a.ui.panel = Controls::Panel::Pick;
+        a.rebuildFull();
+        PointerSample p{0,true,0,0,2048,0,0,InputDevKind::Digitizer};
+        auto send = [&](float x, float y, int64_t t) {
+            p.x = x;
+            p.y = y;
+            a.onPointerFrame({p}, t);
+            a.consumeRefresh();
+        };
+        send(100, 300, 100);
+        send(900, 300, 125);
+        send(900, 950, 150);
+        send(100, 950, 175);
+        a.onPointerFrame({}, 200);
+        a.consumeRefresh();
+        if (!a.canvas.hasSelection()) return 1;
+        auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b-a).count(); };
+        for (bool resize : {false, true}) {
+            RectF box = a.canvas.selectionBounds();
+            float x = resize ? box.x1 : (box.x0 + box.x1) / 2;
+            float y = resize ? box.y1 : (box.y0 + box.y1) / 2;
+            int64_t time = resize ? 3000 : 1000;
+            auto t0 = Clock::now();
+            send(x, y, time);
+            send(x + 5, y + 5, time + 25);
+            auto t1 = Clock::now();
+            for (int i = 2; i < 62; ++i)
+                send(x + i * 2 + 5, y + i * 2 + 5, time + i * 25);
+            auto t2 = Clock::now();
+            a.onPointerFrame({}, time + 1550);
+            a.consumeRefresh();
+            auto t3 = Clock::now();
+            printf("lasso-%s start %.0f drag60 %.0f settle %.0f us\n",
+                   resize ? "scale" : "move", us(t0,t1), us(t1,t2), us(t2,t3));
+        }
+    }
     // Time the photo outline separately from the redraw on lift.
     {
         Surface8 surf, bg;

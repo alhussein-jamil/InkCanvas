@@ -75,7 +75,10 @@ public:
     // Use the nearest handle if the enlarged targets overlap.
     Corner hitCorner(Vec2 pos, const Camera& cam) const {
         if (!active || !item.bitmap) return Corner::None;
-        RectI box = item.screen(cam);
+        return hitCorner(pos, item.screen(cam));
+    }
+
+    static Corner hitCorner(Vec2 pos, const RectI& box) {
         Vec2 corners[4] = {
             {float(box.x0), float(box.y0)},
             {float(box.x1), float(box.y0)},
@@ -94,6 +97,10 @@ public:
         return best;
     }
 
+    static Vec2 oppositeCorner(Corner c, const RectF& bounds) {
+        return {int(c) & 1 ? bounds.x0 : bounds.x1, int(c) & 2 ? bounds.y0 : bounds.y1};
+    }
+
     // A stylus tap can move the item to a new spot. Ignore stray finger taps outside it.
     bool startInteraction(Vec2 pos, const Camera& cam, bool allowTapMove = false) {
         if (!active || !item.bitmap) return false;
@@ -101,14 +108,7 @@ public:
         if (c != Corner::None) {
             activeCorner = c;
             interacting = true;
-            RectF wb = item.bounds();
-            switch (c) {
-                case Corner::TopLeft:     anchorWorld = {wb.x1, wb.y1}; break;
-                case Corner::TopRight:    anchorWorld = {wb.x0, wb.y1}; break;
-                case Corner::BottomLeft:  anchorWorld = {wb.x1, wb.y0}; break;
-                case Corner::BottomRight: anchorWorld = {wb.x0, wb.y0}; break;
-                default: break;
-            }
+            anchorWorld = oppositeCorner(c, item.bounds());
             return true;
         }
         RectI box = item.screen(cam);

@@ -37,6 +37,7 @@ public:
     static constexpr uint32_t kThumbMagic = 0x544B4E49u; // "INKT"
     static constexpr uint32_t kMaxStrokePoints = 1000000;
     static constexpr uint32_t kMaxStrokes = 2000000;
+    // Wider than Camera::kWorldLimit so notes saved by older builds still load.
     static constexpr float kMaxCoord = 1e8f;
     static constexpr int kThumbW = 180;
     static constexpr int kThumbH = 240;
@@ -165,7 +166,7 @@ public:
             const Stroke* s = canvas.findStroke(id);
             if (!s) continue;
             if (s->id == 0 || s->points.size() > kMaxStrokePoints ||
-                !std::isfinite(s->base_width) || s->base_width <= 0.0f || s->base_width > 128.0f) {
+                !std::isfinite(s->base_width) || s->base_width <= 0.0f || s->base_width > Stroke::maxWidth) {
                 snap.valid = false;
                 return snap;
             }
@@ -332,7 +333,7 @@ public:
                 !std::isfinite(s.base_width) || s.base_width <= 0.0f) {
                 return false;
             }
-            s.base_width = std::clamp(s.base_width, 0.2f, 128.0f);
+            s.base_width = std::clamp(s.base_width, Stroke::minWidth, Stroke::maxWidth);
             s.tool = static_cast<ToolType>(tool);
             if (s.id == 0 || !seen_ids.insert(s.id).second) return false;
             s.points.resize(pcount);

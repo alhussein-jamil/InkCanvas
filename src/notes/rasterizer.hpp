@@ -53,12 +53,51 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
     const float clipPad = clip ? (s.base_width * cam.zoom * (mult ? 2.25f : (s.tool == ToolType::Marker ? 1.3f : 1.0f)) + 2.0f) : 0.0f;
     const float cx = cam.x, cy = cam.y, cz = cam.zoom;
 
-    auto drawSeg = [&](float x0, float y0, float r0, float x1, float y1, float r1) {
+    auto emitSeg = [&](float x0, float y0, float r0, float x1, float y1, float r1) {
         if (!clip ||
             !(std::max(x0, x1) < clip->x0 - clipPad || std::min(x0, x1) > clip->x1 + clipPad ||
               std::max(y0, y1) < clip->y0 - clipPad || std::min(y0, y1) > clip->y1 + clipPad)) {
             dirty.include(surf.drawCapsule(x0, y0, r0, x1, y1, r1, gray, mult, clip, textured));
         }
+    };
+    // Uniform-width chains arrive as many short capsules; merge runs that stay within 0.25 px
+    // of one chord so each pixel row is filled once instead of several times.
+    constexpr int kMaxRun = 8;
+    float runX[kMaxRun + 1], runY[kMaxRun + 1];
+    int run = 0;
+    auto flush = [&] {
+        if (run > 0) emitSeg(runX[0], runY[0], constR, runX[run], runY[run], constR);
+        run = 0;
+    };
+    auto drawSeg = [&](float x0, float y0, float r0, float x1, float y1, float r1) {
+        if (!uniformRadius) return emitSeg(x0, y0, r0, x1, y1, r1);
+        if (run > 0 && (runX[run] != x0 || runY[run] != y0)) flush();
+        if (run == 0) {
+            runX[0] = x0;
+            runY[0] = y0;
+        } else if (run < kMaxRun) {
+            float cx = x1 - runX[0], cy = y1 - runY[0], len2 = cx * cx + cy * cy;
+            bool fits = true;
+            for (int k = 1; k <= run && fits; ++k) {
+                float px = runX[k] - runX[0], py = runY[k] - runY[0];
+                float t = px * cx + py * cy, cross = px * cy - py * cx;
+                fits = t >= 0 && t <= len2 && cross * cross <= 0.0625f * len2;
+            }
+            if (!fits) {
+                float sx = runX[run], sy = runY[run];
+                flush();
+                runX[0] = sx;
+                runY[0] = sy;
+            }
+        } else {
+            float sx = runX[run], sy = runY[run];
+            flush();
+            runX[0] = sx;
+            runY[0] = sy;
+        }
+        ++run;
+        runX[run] = x1;
+        runY[run] = y1;
     };
 
     const size_t n = s.points.size();
@@ -80,6 +119,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
             float pr1 = uniformRadius ? constR : strokePointRadius(s, s.points[n - 1], cz);
             drawSeg(px0, py0, pr0, px1, py1, pr1);
         }
+        flush();
         return dirty;
     }
 
@@ -93,6 +133,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
 
     if (s.points.size() == 2) {
         drawSeg(p0x, p0y, r0, p1x, p1y, r1);
+        flush();
         return dirty;
     }
 
@@ -155,6 +196,7 @@ inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
     }
 
     drawSeg(m0x, m0y, rm0, p1x, p1y, r1);
+    flush();
     return dirty;
 }
 

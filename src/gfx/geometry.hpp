@@ -118,6 +118,14 @@ struct Camera {
 
     static constexpr float kMinZoom = 0.15f;
     static constexpr float kMaxZoom = 6.0f;
+    // 2^18 keeps float steps at 1/32 world unit (0.19 px at max zoom) at the edge.
+    static constexpr float kWorldLimit = 262144.0f;
+
+    void constrainToWorld(int screen_w, int screen_h) {
+        const float edge = std::nextafter(kWorldLimit, 0.0f);
+        x = std::clamp(x, -edge, edge - screen_w / zoom);
+        y = std::clamp(y, -edge, edge - screen_h / zoom);
+    }
 
     Vec2 screenToWorld(float sx, float sy) const {
         return {x + sx / zoom, y + sy / zoom};

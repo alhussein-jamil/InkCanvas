@@ -20,16 +20,19 @@ struct HistoryAction {
     enum class Kind : uint8_t {
         AddStrokes,
         RemoveStrokes,
-        TranslateStrokes,
+        TransformStrokes,
         Items,
     };
     std::vector<BoardItem> items;
-    RectF itemBounds;
+    RectF repaintBounds;
     Kind kind = Kind::AddStrokes;
-    std::vector<Stroke> strokes;      // for Add / Remove
-    std::vector<uint32_t> stroke_ids; // for Translate
+    std::vector<Stroke> strokes;
     std::vector<Stroke> fragments; // replacement pieces after a brush erasure
-    Vec2 delta{};                     // for Translate
+    size_t transformBytes = 0;
+
+    bool changesItems() const {
+        return kind != Kind::TransformStrokes && !repaintBounds.empty();
+    }
 };
 
 class Canvas {
@@ -53,9 +56,9 @@ public:
         HistoryAction act;
         act.kind = HistoryAction::Kind::Items;
         act.items = items;
-        if (index < items.size()) act.itemBounds = items[index].bounds();
+        if (index < items.size()) act.repaintBounds = items[index].bounds();
         if (replacement) {
-            act.itemBounds.include(replacement->bounds());
+            act.repaintBounds.include(replacement->bounds());
             if (index < items.size()) items[index] = *replacement;
             else if (!replacement->text.empty()) items.push_back(*replacement);
             else {
@@ -89,7 +92,7 @@ public:
             HistoryAction act;
             act.kind = HistoryAction::Kind::RemoveStrokes;
             act.items = items;
-            for (auto& obj : items) act.itemBounds.include(obj.bounds());
+            for (auto& obj : items) act.repaintBounds.include(obj.bounds());
             act.strokes.reserve(stroke_order_.size());
             for (uint32_t id : stroke_order_) {
                 auto it = strokes_.find(id);
@@ -102,6 +105,8 @@ public:
         stroke_order_.clear();
         stroke_pos_.clear();
         index_.clear();
+        strokeBounds_ = {};
+        strokeBoundsDirty_ = false;
         selected_ids_.clear();
         dirty_flag = true;
     }
@@ -112,6 +117,8 @@ public:
         stroke_order_.clear();
         stroke_pos_.clear();
         index_.clear();
+        strokeBounds_ = {};
+        strokeBoundsDirty_ = false;
         undo_stack_.clear();
         redo_stack_.clear();
         selected_ids_.clear();
@@ -131,6 +138,7 @@ public:
         s.recomputeBounds();
         uint32_t id = s.id;
         index_.insert(id, s.bounds);
+        strokeBounds_.include(s.bounds);
         if (record_undo) strokes_[id] = s;
         else strokes_[id] = std::move(s);
         stroke_pos_[id] = stroke_order_.size();
@@ -221,17 +229,19 @@ public:
         index_.query(bb, erase_ids_scratch_);
         for (uint32_t id : erase_ids_scratch_) {
             auto it = strokes_.find(id);
-            if (it == strokes_.end()) continue;
+            if (it == strokes_.end() || !it->second.bounds.intersects(bb)) continue;
             const auto& pts = it->second.points;
             if (pts.empty()) continue;
-            int inside = 0;
-            size_t step = std::max<size_t>(1, pts.size() / 16);
-            int sampled = 0;
+            size_t inside = 0, outside = 0;
+            const size_t step = std::max<size_t>(1, pts.size() / 16);
+            const size_t count = (pts.size() - 1) / step + 1;
+            const size_t needed = (count + 1) / 2;
             for (size_t i = 0; i < pts.size(); i += step) {
-                ++sampled;
                 if (pointInPolygon({pts[i].x, pts[i].y}, poly_world)) ++inside;
+                else ++outside;
+                if (inside >= needed || outside > count - needed) break;
             }
-            if (sampled > 0 && inside * 2 >= sampled) {
+            if (inside >= needed) {
                 selected_ids_.insert(id);
             }
         }
@@ -249,17 +259,31 @@ public:
         return bb;
     }
 
-    void translateSelection(Vec2 delta, bool record_undo = true) {
-        if (selected_ids_.empty() || (delta.x == 0.0f && delta.y == 0.0f)) return;
-        std::vector<uint32_t> ids(selected_ids_.begin(), selected_ids_.end());
-        translateStrokesInternal(ids, delta);
-        if (record_undo) {
-            HistoryAction act;
-            act.kind = HistoryAction::Kind::TranslateStrokes;
-            act.stroke_ids = std::move(ids);
-            act.delta = delta;
-            pushUndo(std::move(act));
+    void transformSelection(Vec2 anchor, Vec2 delta, float scale) {
+        if (selected_ids_.empty() || (scale == 1.0f && delta.lengthSq() == 0.0f)) return;
+        HistoryAction act;
+        act.kind = HistoryAction::Kind::TransformStrokes;
+        act.strokes.reserve(selected_ids_.size());
+        for (uint32_t id : selected_ids_) {
+            Stroke& s = strokes_.at(id);
+            act.repaintBounds.include(s.bounds);
+            act.strokes.push_back(s);
+            act.transformBytes += sizeof(Stroke) + s.points.size() * sizeof(StrokePoint);
+            for (auto& p : s.points) {
+                if (scale == 1.0f) { p.x += delta.x; p.y += delta.y; }
+                else {
+                    p.x = anchor.x + (p.x - anchor.x) * scale + delta.x;
+                    p.y = anchor.y + (p.y - anchor.y) * scale + delta.y;
+                }
+            }
+            if (scale != 1.0f)
+                s.base_width = std::clamp(s.base_width * scale, Stroke::minWidth, Stroke::maxWidth);
+            s.recomputeBounds();
+            index_.update(id, s.bounds);
+            act.repaintBounds.include(s.bounds);
         }
+        pushUndo(std::move(act));
+        strokeBoundsDirty_ = true;
         dirty_flag = true;
     }
 
@@ -307,8 +331,9 @@ public:
         const auto& stack = redo ? redo_stack_ : undo_stack_;
         RectF r;
         if (!stack.empty()) {
-            r.include(stack.back().itemBounds);
-            for (const auto& s : stack.back().strokes) r.include(s.bounds);
+            r.include(stack.back().repaintBounds);
+            if (stack.back().kind != HistoryAction::Kind::TransformStrokes)
+                for (const auto& s : stack.back().strokes) r.include(s.bounds);
         }
         return r;
     }
@@ -317,14 +342,14 @@ public:
         if (undo_stack_.empty()) return false;
         HistoryAction act = std::move(undo_stack_.back());
         undo_stack_.pop_back();
-        if (!act.itemBounds.empty()) items.swap(act.items);
+        if (act.changesItems()) items.swap(act.items);
         if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
             for (const auto& s : act.fragments) removeStrokeInternal(s.id);
             for (const auto& s : act.strokes) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::TranslateStrokes) {
-            translateStrokesInternal(act.stroke_ids, {-act.delta.x, -act.delta.y});
+        } else if (act.kind == HistoryAction::Kind::TransformStrokes) {
+            swapTransformedStrokes(act.strokes);
         }
         redo_stack_.push_back(std::move(act));
         dirty_flag = true;
@@ -335,14 +360,14 @@ public:
         if (redo_stack_.empty()) return false;
         HistoryAction act = std::move(redo_stack_.back());
         redo_stack_.pop_back();
-        if (!act.itemBounds.empty()) items.swap(act.items);
+        if (act.changesItems()) items.swap(act.items);
         if (act.kind == HistoryAction::Kind::AddStrokes) {
             for (const auto& s : act.strokes) restoreStrokeInternal(s);
         } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
             for (const auto& s : act.strokes) removeStrokeInternal(s.id);
             for (const auto& s : act.fragments) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::TranslateStrokes) {
-            translateStrokesInternal(act.stroke_ids, act.delta);
+        } else if (act.kind == HistoryAction::Kind::TransformStrokes) {
+            swapTransformedStrokes(act.strokes);
         }
         undo_stack_.push_back(std::move(act));
         dirty_flag = true;
@@ -350,8 +375,12 @@ public:
     }
 
     RectF contentBounds() const {
-        RectF bb;
-        for (const auto& kv : strokes_) bb.include(kv.second.bounds);
+        if (strokeBoundsDirty_) {
+            strokeBounds_ = {};
+            for (const auto& kv : strokes_) strokeBounds_.include(kv.second.bounds);
+            strokeBoundsDirty_ = false;
+        }
+        RectF bb = strokeBounds_;
         for (const auto& item : items) bb.include(item.bounds());
         return bb;
     }
@@ -371,10 +400,11 @@ public:
         float cy = (bb.y0 + bb.y1) * 0.5f;
         camera.x = cx - static_cast<float>(screen_w) * 0.5f / camera.zoom;
         camera.y = cy - static_cast<float>(screen_h) * 0.5f / camera.zoom;
+        camera.constrainToWorld(screen_w, screen_h);
     }
 
     void render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr,
-                int skipItem = -1, bool fastDraft = false) const {
+                int skipItem = -1, bool fastDraft = false, bool skipSelection = false) const {
         RectI r = clip.clipped(surf.width, surf.height);
         if (r.empty()) return;
 
@@ -400,6 +430,7 @@ public:
         hl_scratch_.clear();
         ink_scratch_.clear();
         for (uint32_t id : visible_ids_scratch_) {
+            if (skipSelection && selected_ids_.contains(id)) continue;
             auto it = strokes_.find(id);
             if (it == strokes_.end()) continue;
             const Stroke& st = it->second;
@@ -414,15 +445,6 @@ public:
             rasterizeStroke(surf, *active_stroke, camera, clipPixels, fastDraft);
         }
 
-        if (!selected_ids_.empty()) {
-            RectF sb = selectionBounds();
-            if (!sb.empty()) {
-                Vec2 s0 = camera.worldToScreen(sb.x0, sb.y0);
-                Vec2 s1 = camera.worldToScreen(sb.x1, sb.y1);
-                surf.strokeRect(static_cast<int>(s0.x) - 4, static_cast<int>(s0.y) - 4,
-                                static_cast<int>(s1.x) + 4, static_cast<int>(s1.y) + 4, 2, 80);
-            }
-        }
     }
 
 private:
@@ -524,7 +546,14 @@ private:
 
     void removeStrokeInternal(uint32_t id) {
         index_.remove(id);
-        strokes_.erase(id);
+        auto it = strokes_.find(id);
+        if (it != strokes_.end()) {
+            const RectF& b = it->second.bounds;
+            if (b.x0 <= strokeBounds_.x0 || b.y0 <= strokeBounds_.y0 ||
+                b.x1 >= strokeBounds_.x1 || b.y1 >= strokeBounds_.y1)
+                strokeBoundsDirty_ = true;
+            strokes_.erase(it);
+        }
         selected_ids_.erase(id);
         auto pit = stroke_pos_.find(id);
         if (pit != stroke_pos_.end()) {
@@ -544,6 +573,7 @@ private:
         Stroke copy = s;
         copy.recomputeBounds();
         index_.insert(copy.id, copy.bounds);
+        strokeBounds_.include(copy.bounds);
         strokes_[s.id] = std::move(copy);
         if (stroke_pos_.find(s.id) == stroke_pos_.end()) {
             stroke_pos_[s.id] = stroke_order_.size();
@@ -552,16 +582,12 @@ private:
         next_id_ = std::max(next_id_, s.id + 1);
     }
 
-    void translateStrokesInternal(const std::vector<uint32_t>& ids, Vec2 delta) {
-        for (uint32_t id : ids) {
-            auto it = strokes_.find(id);
-            if (it == strokes_.end()) continue;
-            for (auto& p : it->second.points) {
-                p.x += delta.x;
-                p.y += delta.y;
-            }
-            it->second.recomputeBounds();
-            index_.update(id, it->second.bounds);
+    void swapTransformedStrokes(std::vector<Stroke>& snapshot) {
+        strokeBoundsDirty_ = true;
+        for (auto& previous : snapshot) {
+            auto& current = strokes_.at(previous.id);
+            std::swap(previous, current);
+            index_.update(current.id, current.bounds);
         }
     }
 
@@ -572,8 +598,19 @@ private:
         }
         undo_stack_.push_back(std::move(act));
         redo_stack_.clear();
+        if (undo_stack_.back().transformBytes > 0) {
+            constexpr size_t budget = 16 * 1024 * 1024;
+            size_t bytes = undo_stack_.back().transformBytes;
+            for (size_t n = undo_stack_.size() - 1; n > 0; --n) {
+                bytes += undo_stack_[n-1].transformBytes;
+                if (bytes > budget) {
+                    undo_stack_.erase(undo_stack_.begin(), undo_stack_.begin() + n);
+                    break;
+                }
+            }
+        }
         // Cap history so deleted photos can't pile up in memory.
-        if (!undo_stack_.back().itemBounds.empty()) {
+        if (undo_stack_.back().changesItems()) {
             std::unordered_set<const Surface8*> seen;
             size_t bytes = 0;
             auto account = [&](const auto& list) {
@@ -596,6 +633,8 @@ private:
     std::vector<uint32_t> stroke_order_;
     std::unordered_map<uint32_t, size_t> stroke_pos_;
     SpatialIndex index_;
+    mutable RectF strokeBounds_;
+    mutable bool strokeBoundsDirty_ = false;
     mutable std::vector<uint32_t> visible_ids_scratch_;
     mutable std::vector<const Stroke*> hl_scratch_;
     mutable std::vector<const Stroke*> ink_scratch_;

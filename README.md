@@ -27,7 +27,7 @@ If you want to build on it, the C++20 codebase is small and split into layers. Y
 - Pan the infinite canvas with two fingers and pinch to zoom from 15% to 600%. A mini-map appears while you move around. Jump back to 100% or fit everything on screen.
 - Pick from five brushes (pen, pressure brush, graphite pencil, chisel marker and highlighter) and six shades. Adjust the width and see the stroke change in the preview.
 - Draw lines, arrows, rectangles, circles, triangles or coordinate axes. To snap a freehand stroke to a shape, hold the stylus still for 350 ms at the end.
-- Erase with the brush or remove whole strokes. The stylus eraser end and side button work too. Lasso strokes to move, duplicate or delete them. Every edit can be undone or redone.
+- Erase with the brush or remove whole strokes. The stylus eraser end and side button work too. Lasso strokes to move, resize, duplicate or delete them. Every edit can be undone or redone.
 - Add text with math shortcuts such as `^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`, or insert a PNG, JPG or BMP. Move, resize, edit or remove items later.
 - Choose blank, dotted, square-grid, ruled or isometric paper.
 - Open or rename notes from the thumbnail grid. It takes one tap to make a note and two to delete one.
@@ -80,14 +80,14 @@ Other PocketBook models with InkView 6.11 and a digitizer stylus will likely wor
 | Brush, shade, width | **Pen** icon. |
 | Erase | **Eraser** icon (stroke or brush mode), the stylus eraser end, or the side button. **Clear** asks for a second tap. |
 | Shapes | **Shapes** icon, or hold the stylus still for 350 ms at the end of a stroke. |
-| Select | **Select** icon: tap text or an image to edit it, or draw a loop around strokes to move, duplicate or delete them. |
+| Select | **Select** icon: tap text or an image to edit it, or draw a loop around strokes. Drag inside the selection to move it or drag a corner to resize it proportionally. The outline follows your drag; the ink updates on lift. |
 | Insert | Tap **+**, then Text or Image. Put images in `InkCanvas/Images/`. The app also looks in `Downloads`, `My pictures` and `Photo`. |
-| Pan and zoom | Two-finger drag or pinch, or the zoom pill (**100%** / **Fit**). |
+| Pan and zoom | Two-finger drag or pinch, or the zoom pill (**100%** / **Fit**). Pan stops at the note's coordinate limits. Use **Fit** to find your drawings again. |
 | Undo / redo | Two-finger tap / three-finger tap, the toolbar arrows, or the hardware page keys. |
 | Notes | **Menu** icon: open, create, rename, delete and export notes. |
 | Finger drawing | Off by default once a stylus has been used; turn it on in the toolbar. |
 
-You can still use the reader's top and bottom edge swipes while writing with the stylus. InkCanvas pauses those gestures while finger drawing is on or while you place an item, so a stroke near the edge doesn't open a system panel. It restores them when you close the app.
+You can still use the reader's top and bottom edge swipes while writing with the stylus. InkCanvas pauses those gestures during finger drawing, item placement and lasso drags so a gesture near the edge doesn't open a system panel. It restores them when you close the app.
 
 ## Performance
 
@@ -95,6 +95,8 @@ On a PB1030, the app took 93 µs on average and 142 µs at most to submit the sc
 
 - **First contact.** InkCanvas draws the first pen sample and submits it with `PartialUpdateHandwrite` before processing the rest of the batch. Toolbar and badge redraws wait until the pen lifts, keeping them out of the first ink update.
 - **Drawing.** Each new stylus sample refreshes only the area around it. InkCanvas uses NEON for 8-bit rasterization and smooths strokes with quadratic curves.
+- **Redraws.** For constant-width ink, the renderer merges nearly straight runs and fills each row of a segment in one pass.
+- **Lasso.** While you drag, only an outline moves over a cached copy of the page. The selection is redrawn once, on lift.
 - **Panning.** The app shifts the image already on screen and draws only the newly exposed strip. Refreshes follow the pace of the panel's fast waveform. A spatial index finds the strokes in that strip, even on large notes.
 - **Saving.** Autosave starts 2 s after the last input on a lower-priority thread. The UI thread only takes a flat copy of the note in memory.
 

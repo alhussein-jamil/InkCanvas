@@ -49,6 +49,82 @@ static void testSpatialIndexAndPerf() {
     assert(render_ms < 200);
 }
 
+static void testDenseNavigationAtWorldEdges() {
+    TestDirectory dir;
+    InkCanvasApp app;
+    app.init(1404, 1872, dir.path);
+    app.ui.hint.clear();
+    app.ui.tool = art::Move;
+    for (int i = 0; i < 12000; ++i) {
+        float x = float(i * 7301 % 5000000 - 2500000);
+        float y = float(i * 8879 % 6000000 - 3000000);
+        Stroke s;
+        s.points = {{x,y}, {x + 25,y + 40}};
+        app.canvas.addStroke(std::move(s), false);
+    }
+
+    Stroke wide;
+    wide.tool = ToolType::Highlighter;
+    wide.base_width = Stroke::maxWidth;
+    wide.points = {{-95000000, 50}, {95000000, 51}};
+    uint32_t wideID = app.canvas.addStroke(std::move(wide));
+    const RectF wideBounds = app.canvas.contentBounds();
+    assert(wideBounds.x1 > 95000000 && wideBounds.x0 < -95000000);
+    assert(app.canvas.undo() && app.canvas.contentBounds().x1 < 2500000);
+    assert(app.canvas.redo() && app.canvas.contentBounds().x0 == wideBounds.x0);
+    app.canvas.camera = {-100, 0, Camera::kMaxZoom};
+    app.rebuildFull();
+    assert(app.surface.pixels[300 * app.surface.width + 600] < 255);
+
+    int64_t t = 1000;
+    const float edge = std::nextafter(Camera::kWorldLimit, 0.0f);
+    for (float direction : {-1.0f, 1.0f}) {
+        auto& cam = app.canvas.camera;
+        cam = {direction * (edge - 14000), 0, Camera::kMinZoom};
+        app.rebuildFull();
+        app.consumeRefresh();
+        auto pan = [&](float x) {
+            app.onPointerFrame({{0, true, x, 800, 2048, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
+            t += 90;
+            return app.consumeRefresh();
+        };
+        const float from = direction > 0 ? 1320 : 80;
+        const float to = direction > 0 ? 80 : 1320;
+        pan(from);
+        assert(pan(to).kind == RefreshKind::Fast);
+        app.onPointerFrame({}, t);
+        t += 90;
+        app.consumeRefresh();
+        // A second swipe reaches the negative edge; further swipes must not rerender.
+        pan(from);
+        pan(to);
+        app.onPointerFrame({}, t);
+        t += 90;
+        app.consumeRefresh();
+        float stop = cam.x;
+        pan(from);
+        assert(pan(to).rect.empty());
+        app.onPointerFrame({}, t);
+        t += 90;
+        assert(cam.x == stop);
+        auto view = cam.visibleWorld(app.surface.width, app.surface.height);
+        assert(Storage::saneCoord(view.x0) && Storage::saneCoord(view.x1));
+        const Camera fine{direction * (edge - 300), 0, Camera::kMaxZoom};
+        const float step = (fine.screenToWorld(701, 0).x - fine.screenToWorld(700, 0).x) * Camera::kMaxZoom;
+        assert(std::abs(step - 1) < 0.25f);
+        assert(app.forceSave());
+        Canvas saved;
+        assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", saved));
+        assert(saved.camera.x == cam.x && saved.findStroke(wideID));
+        pan(to);
+        assert(pan(from).kind == RefreshKind::Fast);
+        app.onPointerFrame({}, t);
+        t += 90;
+        assert(cam.x != stop);
+    }
+    std::puts("[PASS] 12,000-stroke note, extreme highlighter, both pan limits and save/reopen");
+}
+
 static void testNotesPaginationRedraw() {
     char dir[] = "/tmp/inkcanvas_pagination_test_XXXXXX";
     char* created = mkdtemp(dir);
@@ -168,17 +244,55 @@ static void testLassoToolbar() {
         select(2800);
         app.consumeRefresh();
         float startX = app.canvas.selectionBounds().x0;
+        const Stroke original = *app.canvas.findStroke(selectedId);
+        const Stroke unrelated = *app.canvas.findStroke(outsideId);
+        auto sourcePixel = [&] { return app.surface.pixels[400 * app.surface.width + 250]; };
+        assert(sourcePixel() == 0);
         int64_t t = 3000;
         for (float x = 300; x <= 360; x += 20, t += 20) {
             app.onPointerFrame({{0, true, x, 400, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, t}}, t);
             auto r = app.consumeRefresh();
-            if (x > 300) assert(r.kind == RefreshKind::Fast && r.rect.width() < 500 && r.rect.height() < 200);
+            if (x == 320) {
+                assert(r.kind == RefreshKind::Handwrite && r.rect.width() < 500 && r.rect.height() < 200);
+                assert(sourcePixel() != 0);
+            }
+            assert(app.canvas.findStroke(selectedId)->points.front().x == original.points.front().x);
         }
         app.onPointerFrame({}, t);
         assert(app.canvas.selectionBounds().x0 > startX + 50);
+        assert(app.consumeRefresh().kind == RefreshKind::Partial);
+        const Stroke moved = *app.canvas.findStroke(selectedId);
+        assert(moved.points.front().x == original.points.front().x + 60);
+        assert(app.canvas.undo() && app.canvas.findStroke(selectedId)->points.front().x == original.points.front().x);
+        assert(app.canvas.redo() && app.canvas.findStroke(selectedId)->points.front().x == moved.points.front().x);
+
+        auto b = app.canvas.selectionBounds();
+        auto bottomRight = app.canvas.camera.worldToScreen(b.x1, b.y1);
+        auto resize = [&](float offset, int64_t now) {
+            app.onPointerFrame({{0, true, bottomRight.x + offset, bottomRight.y, 2000, 0, 0,
+                                InputDevKind::Digitizer, kToolPen, now}}, now);
+            return app.consumeRefresh();
+        };
+        assert(resize(0, 3300).rect.empty());
+        auto wire = resize(90, 3325);
+        assert(wire.kind == RefreshKind::Handwrite && wire.rect.width() < 500 && wire.rect.height() < 200);
+        assert(app.canvas.findStroke(selectedId)->base_width == moved.base_width);
+        assert(resize(100, 3330).rect.empty());
+        app.onPointerFrame({}, 3335);
+        assert(app.consumeRefresh().kind == RefreshKind::Partial);
+        const Stroke scaled = *app.canvas.findStroke(selectedId);
+        float scale = scaled.base_width / moved.base_width;
+        assert(scale > 1.45f && scale < 1.5f);
+        assert(std::abs(scaled.points.back().x - (b.x0 + (moved.points.back().x - b.x0) * scale)) < 0.001f);
+        assert(app.canvas.findStroke(outsideId)->points.front().x == unrelated.points.front().x);
+        assert(app.canvas.undo() && app.canvas.findStroke(selectedId)->base_width == moved.base_width);
+        assert(app.canvas.findStroke(selectedId)->points.back().x == moved.points.back().x);
+        assert(app.canvas.redo() && app.canvas.findStroke(selectedId)->points.back().x == scaled.points.back().x);
+        assert(app.forceSave() && Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
+        assert(saved.findStroke(selectedId)->base_width == scaled.base_width);
     }
     std::filesystem::remove_all(dir);
-    std::puts("[PASS] Lasso toolbar duplicate, delete, done and undo/redo");
+    std::puts("[PASS] Lasso move, resize, duplicate, delete, undo/redo and save");
 }
 
 static void testAllFiveBrushesAndSixShapes() {
@@ -871,6 +985,7 @@ static void testAuditInvariants() {
 
 int main() {
     testSpatialIndexAndPerf();
+    testDenseNavigationAtWorldEdges();
     testNotesPaginationRedraw();
     testLassoToolbar();
     testAllFiveBrushesAndSixShapes();

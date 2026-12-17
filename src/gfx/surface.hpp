@@ -132,19 +132,25 @@ public:
         float r2 = r * r;
         for (int y = iy0; y <= iy1; ++y) {
             float dy = static_cast<float>(y) + 0.5f - cy;
-            float dy2 = dy * dy;
-            uint8_t* row = pixels.data() + static_cast<size_t>(y) * width;
-            for (int x = ix0; x <= ix1; ++x) {
-                float dx = static_cast<float>(x) + 0.5f - cx;
-                if (dx * dx + dy2 <= r2) {
-                    if (multiply) {
-                        if (gray < row[x]) row[x] = gray;
-                    } else {
-                        row[x] = gray;
-                    }
-                }
-            }
+            float h2 = r2 - dy * dy;
+            if (h2 < 0) continue;
+            float h = std::sqrt(h2);
+            fillSpan(y, cx - h, cx + h, ix0, ix1 + 1, gray, multiply);
         }
+    }
+
+    // Fill pixels whose centers lie in [lo, hi] on row y, limited to [minX, maxX).
+    void fillSpan(int y, float lo, float hi, int minX, int maxX, uint8_t gray, bool multiply) {
+        if (!(lo <= hi)) return;
+        // Both bounds are clamped to >= -1 first, so truncation plus one step replaces ceil/floor calls.
+        float l = std::clamp(lo - 0.5f, -1.0f, float(width)), h = std::clamp(hi - 0.5f, -1.0f, float(width));
+        int li = static_cast<int>(l), hi_i = static_cast<int>(h);
+        int xs = std::max(minX, li + (static_cast<float>(li) < l));
+        int xe = std::min(maxX, hi_i - (static_cast<float>(hi_i) > h) + 1);
+        if (xe <= xs) return;
+        uint8_t* row = pixels.data() + static_cast<size_t>(y) * width;
+        if (multiply) darkenSpan(row + xs, xe - xs, gray);
+        else std::memset(row + xs, gray, static_cast<size_t>(xe - xs));
     }
 
     // Draw a tapered capsule and return its dirty screen rectangle.
@@ -177,6 +183,45 @@ public:
 
         float inv_len2 = 1.0f / len2;
         float dr = r1 - r0;
+        if (dr == 0 && !textured) {
+            // A stadium is convex, so each row is one span: union of both end discs and the band
+            // |cross| <= r*len limited to the projection 0 <= t <= 1. Cost is per row, not per pixel.
+            const float rr = r0 * r0, rl = r0 * std::sqrt(len2);
+            const float ivy = vy != 0 ? 1.0f / vy : 0, ivx = vx != 0 ? 1.0f / vx : 0;
+            for (int y = by0; y < by1; ++y) {
+                float py = static_cast<float>(y) + 0.5f;
+                float lo = INFINITY, hi = -INFINITY;
+                for (auto [cx, cy] : {std::pair{x0, y0}, std::pair{x1, y1}}) {
+                    float d = py - cy, h2 = rr - d * d;
+                    if (h2 >= 0) {
+                        float h = std::sqrt(h2);
+                        lo = std::min(lo, cx - h);
+                        hi = std::max(hi, cx + h);
+                    }
+                }
+                float dy = py - y0, blo = -INFINITY, bhi = INFINITY;
+                if (vy != 0) {
+                    float a = (dy * vx - rl) * ivy, b = (dy * vx + rl) * ivy;
+                    blo = std::min(a, b);
+                    bhi = std::max(a, b);
+                } else if (std::abs(dy) > r0) {
+                    blo = INFINITY;
+                }
+                if (vx != 0) {
+                    float a = -dy * vy * ivx, b = (len2 - dy * vy) * ivx;
+                    blo = std::max(blo, std::min(a, b));
+                    bhi = std::min(bhi, std::max(a, b));
+                } else if (dy * vy < 0 || dy * vy > len2) {
+                    blo = INFINITY;
+                }
+                if (blo <= bhi) {
+                    lo = std::min(lo, x0 + blo);
+                    hi = std::max(hi, x0 + bhi);
+                }
+                fillSpan(y, lo, hi, bx0, bx1, gray, multiply);
+            }
+            return {bx0, by0, bx1, by1};
+        }
         bool narrow = std::abs(vy) > 4 && bx1 - bx0 > 16;
         float slope = narrow ? vx / vy : 0;
         float extent = narrow ? max_r * std::sqrt(1 + slope * slope) + 1 : 0;
@@ -187,8 +232,8 @@ public:
             int left = bx0, right = bx1;
             if (narrow) {
                 float center = x0 + py * slope;
-                left = std::max(left, int(center - extent));
-                right = std::min(right, int(center + extent) + 1);
+                left = int(std::clamp(center - extent, float(bx0), float(bx1)));
+                right = int(std::clamp(center + extent, float(bx0 - 1), float(bx1 - 1))) + 1;
             }
             auto covers = [&](int x) {
                 float px = static_cast<float>(x) + 0.5f - x0;
@@ -198,37 +243,13 @@ public:
                 float r = r0 + dr * t;
                 return dx * dx + dy * dy <= r * r;
             };
-            const float r0_sq = r0 * r0;
-            if (!multiply && !textured && dr == 0) {
-                if (right - left >= 10) {
-                    while (left < right && !covers(left)) ++left;
-                    while (right > left && !covers(right - 1)) --right;
-                    if (right > left) std::memset(row + left, gray, right - left);
-                    continue;
-                }
-                for (int x = left; x < right; ++x) {
-                    float px = static_cast<float>(x) + 0.5f - x0;
-                    float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
-                    float dx = px - vx * t;
-                    float dy = py - vy * t;
-                    if (dx * dx + dy * dy <= r0_sq) row[x] = gray;
-                }
-                continue;
-            }
-            if (multiply && !textured && dr == 0) {
-                if (right - left >= 16) {
-                    while (left < right && !covers(left)) ++left;
-                    while (right > left && !covers(right - 1)) --right;
-                    if (right > left) darkenSpan(row + left, right - left, gray);
-                    continue;
-                }
-                for (int x = left; x < right; ++x) {
-                    float px = static_cast<float>(x) + 0.5f - x0;
-                    float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
-                    float dx = px - vx * t;
-                    float dy = py - vy * t;
-                    if (dx * dx + dy * dy <= r0_sq && gray < row[x]) row[x] = gray;
-                }
+            if (!textured) {
+                // A tapered capsule is still convex: trim both ends, then fill one span.
+                while (left < right && !covers(left)) ++left;
+                while (right > left && !covers(right - 1)) --right;
+                if (right <= left) continue;
+                if (multiply) darkenSpan(row + left, right - left, gray);
+                else std::memset(row + left, gray, right - left);
                 continue;
             }
             for (int x = left; x < right; ++x) {

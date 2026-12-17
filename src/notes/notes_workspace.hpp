@@ -161,6 +161,7 @@ public:
     RefreshRequest consumeRefresh() override {
         if (placing() && draft.dirty && lastInput >= draft.nextPaintMs)
             paintDraft(draft.interacting);
+        paintLasso(lastInput);
         previewShape(lastInput);
         if (mode == Mode::Erase && lastInput >= nextErase)
             paintErasure();
@@ -203,6 +204,7 @@ public:
     void onTick(int64_t now) override {
         if (placing() && draft.dirty && now >= draft.nextPaintMs)
             paintDraft(draft.interacting);
+        paintLasso(now);
         previewShape(now);
         if (mode == Mode::Erase && now >= nextErase)
             paintErasure();
@@ -269,6 +271,12 @@ public:
     }
 
     void rebuildFull(RefreshKind kind = RefreshKind::Partial) override {
+        if (mode == Mode::LassoDrag) {
+            lasso.cached = false;
+            lasso.painted = {};
+            lasso.nextPaint = 0;
+            lasso.dirty = true;
+        }
         awaitingEnd = false;
         navigationPending = false;
         miniMapVisible = false;
@@ -505,7 +513,7 @@ private:
     // Pause system edge swipes for finger drawing or item placement only.
     // mainHandler consumes stylus events without a gesture IPC round trip.
     void syncSystemEdgePolicy(int64_t /*now*/, bool force = false) {
-        bool shouldBlock = ui.fingerDraws || placing();
+        bool shouldBlock = ui.fingerDraws || placing() || mode == Mode::LassoDrag;
         if (force || shouldBlock != systemEdgesBlocked_) {
             systemEdgesBlocked_ = shouldBlock;
             if (host_ && host_->setSystemEdgesBlocked) host_->setSystemEdgesBlocked(shouldBlock);
@@ -523,12 +531,28 @@ private:
     RefreshRequest pending, lowPending;
     DraftController draft;
     Camera renderedCamera;
+    bool renderedFast = false;
 
     Vec2 origin, last, anchor, gestureStart, startPoint, holdAnchor;
     float initialSpan = 1.0f, initialZoom = 1.0f;
     RectI preview, eraserRingRect;
     std::vector<Vec2> eraseCenters;
     std::vector<Vec2> lassoWorld;
+    struct {
+        RectF bounds;
+        Vec2 anchor, diagonal, delta;
+        float scale = 1.0f;
+        RectI painted, swept;
+        int64_t nextPaint = 0;
+        bool cached = false, dirty = false;
+
+        RectF transformed() const {
+            if (scale == 1.0f)
+                return {bounds.x0 + delta.x, bounds.y0 + delta.y, bounds.x1 + delta.x, bounds.y1 + delta.y};
+            return {anchor.x + (bounds.x0 - anchor.x) * scale, anchor.y + (bounds.y0 - anchor.y) * scale,
+                    anchor.x + (bounds.x1 - anchor.x) * scale, anchor.y + (bounds.y1 - anchor.y) * scale};
+        }
+    } lasso;
 
     std::string path() const { return data + "/" + current + ".inkc"; }
     std::string thumbPath() const { return data + "/" + current + ".thumb"; }
@@ -547,6 +571,8 @@ private:
         ui.canUndo = canvas.canUndo();
         ui.canRedo = canvas.canRedo();
         ui.showWhisper = (canvas.strokeCount() == 0 && canvas.items.empty());
+        if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && !lasso.cached)
+            DraftController::drawHandles(surface, selectionBox(canvas.selectionBounds()), lassoCanvasHeight(), false);
         ui.draw(surface, canvas.camera.zoom, canvas.bg_template, current);
     }
 
@@ -764,6 +790,61 @@ private:
         pending.merge(useWire ? RefreshKind::Handwrite
                               : (wireframeMode ? RefreshKind::Fast : RefreshKind::Partial),
                       changed);
+    }
+
+    int lassoCanvasHeight() const { return surface.height - ui.dockHeight(); }
+
+    RectI selectionBox(const RectF& bounds) const {
+        auto a = canvas.camera.worldToScreen(bounds.x0, bounds.y0);
+        auto b = canvas.camera.worldToScreen(bounds.x1, bounds.y1);
+        return {int(std::floor(a.x)), int(std::floor(a.y)), int(std::ceil(b.x)), int(std::ceil(b.y))};
+    }
+
+    bool startLassoTransform(Vec2 pos) {
+        RectF bounds = canvas.selectionBounds();
+        RectI box = selectionBox(bounds);
+        RectI center{box.x0 + box.width() / 4, box.y0 + box.height() / 4,
+                     box.x1 - box.width() / 4, box.y1 - box.height() / 4};
+        auto corner = center.contains(int(pos.x), int(pos.y)) ? DraftController::Corner::None :
+                      DraftController::hitCorner(pos, box);
+        if (corner == DraftController::Corner::None && !box.expanded(20).contains(int(pos.x), int(pos.y)))
+            return false;
+        lasso = {};
+        lasso.bounds = bounds;
+        if (corner != DraftController::Corner::None) {
+            lasso.anchor = DraftController::oppositeCorner(corner, bounds);
+            lasso.diagonal = Vec2{int(corner) & 1 ? bounds.x1 : bounds.x0,
+                                  int(corner) & 2 ? bounds.y1 : bounds.y0} - lasso.anchor;
+        }
+        origin = last = pos;
+        mode = Mode::LassoDrag;
+        return true;
+    }
+
+    void paintLasso(int64_t now) {
+        if (mode != Mode::LassoDrag || !lasso.dirty || now < lasso.nextPaint) return;
+        RectI changed;
+        if (!lasso.cached) {
+            // Erase the source ink once. Subsequent frames only restore and draw the outline.
+            changed = selectionBox(lasso.bounds).expanded(DraftController::kWireRefreshPad)
+                          .clipped(surface.width, surface.height);
+            canvas.render(surface, changed, nullptr, -1, false, true);
+            lasso.cached = true;
+            overlay();
+            background = surface;
+        }
+        auto box = selectionBox(lasso.transformed());
+        auto dirty = box.expanded(DraftController::kWireRefreshPad).clipped(surface.width, lassoCanvasHeight());
+        background.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height,
+                                     surface.width, 8, lasso.painted);
+        DraftController::drawHandles(surface, box, lassoCanvasHeight(), true);
+        changed.include(lasso.painted);
+        changed.include(dirty);
+        lasso.swept.include(changed);
+        lasso.painted = dirty;
+        lasso.dirty = false;
+        lasso.nextPaint = now + 24;
+        pending.merge(RefreshKind::Handwrite, changed);
     }
 
     void itemAction(int action) {
@@ -1092,6 +1173,7 @@ private:
                 canvas.camera.zoomAt(surface.width * 0.5f, surface.height * 0.5f,
                                      action == Controls::Actual  ? (1.0f / canvas.camera.zoom)
                                      : action == Controls::Smaller ? 0.8f : 1.25f);
+                canvas.camera.constrainToWorld(surface.width, surface.height);
                 canvas.dirty_flag = true;
                 if (action != Controls::Actual) ui.panel = Panel::Scale;
                 break;
@@ -1175,17 +1257,19 @@ private:
             return;
         }
         if (mode == Mode::LassoDrag) {
-            Vec2 dScreen = pos - last;
-            if (dScreen.lengthSq() < 16.0f) return;
-            RectI dirty = screenBounds(canvas.selectionBounds()).expanded(8);
-            canvas.translateSelection({dScreen.x / canvas.camera.zoom, dScreen.y / canvas.camera.zoom}, false);
+            if ((pos - last).lengthSq() < (lasso.cached || lasso.dirty ? 1.0f : 4.0f)) return;
             last = pos;
-            // Repaint both selection bounds so the old outline disappears.
-            dirty.include(screenBounds(canvas.selectionBounds()).expanded(8));
-            dirty = dirty.clipped(surface.width, surface.height);
-            canvas.render(surface, dirty);
-            overlay();
-            pending.merge(RefreshKind::Fast, dirty);
+            Vec2 delta = (pos - origin) / canvas.camera.zoom;
+            if (float lenSq = lasso.diagonal.lengthSq(); lenSq > 0) {
+                float span = std::max(lasso.bounds.width(), lasso.bounds.height()) * canvas.camera.zoom;
+                float minScale = std::min(1.0f, DraftController::kMinScreenDim / span);
+                float maxScale = std::max(1.0f, 3.0f * std::max(surface.width, lassoCanvasHeight()) / span);
+                auto d = lasso.diagonal;
+                lasso.scale = std::clamp(1.0f + (delta.x * d.x + delta.y * d.y) / lenSq, minScale, maxScale);
+            } else {
+                lasso.delta = delta;
+            }
+            lasso.dirty = true;
             return;
         }
         if (mode == Mode::Button || mode == Mode::Ignore) return;
@@ -1204,12 +1288,7 @@ private:
                 action = Controls::CornerToggle;
 
             if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && pos.y < surface.height - ui.dockHeight()) {
-                RectI sb = screenBounds(canvas.selectionBounds()).expanded(20);
-                if (sb.contains(int(pos.x), int(pos.y))) {
-                    origin = last = pos;
-                    mode = Mode::LassoDrag;
-                    return;
-                }
+                if (startLassoTransform(pos)) return;
                 canvas.clearSelection();
                 ui.panel = Controls::Panel::None;
                 rebuildFull();
@@ -1479,20 +1558,23 @@ private:
             if (!ui.hidden) overlay();
             pending.merge(RefreshKind::Fast, {0, 0, w, h});
             renderedCamera = cam;
+            renderedFast = true;
             return;
         }
         navigationPending = false;
         if (!dx && !dy) return;
+        const Camera target = cam;
+        cam = renderedCamera;
         // Remove the badge before shifting pixels so it stays in its corner.
         if (ui.hidden && !ui.badgeHidden) {
             ui.badgeHidden = true;
             RectI br = ui.cornerBadgeRect().expanded(14).clipped(w, h);
-            if (!br.empty()) canvas.render(surface, br);
+            if (!br.empty()) canvas.render(surface, br, nullptr, -1, renderedFast);
         }
         // Erase the mini-map before shifting its corner of the framebuffer.
         if (miniMapVisible) {
             RectI mm = ui.miniMapRect().clipped(w, h);
-            if (!mm.empty()) canvas.render(surface, mm);
+            if (!mm.empty()) canvas.render(surface, mm, nullptr, -1, renderedFast);
             miniMapVisible = false;
         }
         auto* pixels = surface.pixels.data();
@@ -1502,13 +1584,18 @@ private:
             auto* dst = pixels + y * w + left;
             std::memmove(dst, dst - dy * w - dx, size_t(w - std::abs(dx)));
         }
-        if (dx) canvas.render(surface, dx > 0 ? RectI{0, 0, dx, h} : RectI{w + dx, 0, w, h});
+        // Exposed strips must use the same pixel-aligned camera as the shifted pixels.
+        cam.x -= dx / cam.zoom;
+        cam.y -= dy / cam.zoom;
+        if (dx) canvas.render(surface, dx > 0 ? RectI{0, 0, dx, h} : RectI{w + dx, 0, w, h},
+                              nullptr, -1, renderedFast);
         if (dy) {
             int right = w + std::min(dx, 0);
-            canvas.render(surface, dy > 0 ? RectI{left, 0, right, dy} : RectI{left, h + dy, right, h});
+            canvas.render(surface, dy > 0 ? RectI{left, 0, right, dy} : RectI{left, h + dy, right, h},
+                          nullptr, -1, renderedFast);
         }
-        renderedCamera.x -= dx / cam.zoom;
-        renderedCamera.y -= dy / cam.zoom;
+        renderedCamera = cam;
+        cam = target;
         ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
         miniMapVisible = true;
         pending.merge(RefreshKind::Fast, {0, 0, w, h});
@@ -1519,10 +1606,11 @@ private:
         if (mode != type) {
             mode = type;
             setBadgeHidden(true);
-            navContentBounds = canvas.contentBounds(); // Don't scan strokes in every pan frame.
+            navContentBounds = canvas.contentBounds();
             zoomUnlocked = false;
             if (navigationPending) presentNavigation();
             renderedCamera = cam;
+            renderedFast = false;
             nextPan = 0;
             gestureStart = center;
             moved = false;
@@ -1534,14 +1622,18 @@ private:
         }
         float change = std::abs(distance - initialSpan);
         if (!moved && (center - gestureStart).lengthSq() < 81.0f && change < 26.0f) return;
-        moved = true;
-        clearAnchor();
         // A 42 px dead zone keeps ordinary two-finger pans on the memmove path.
         if (!zoomUnlocked && change >= 42.0f) zoomUnlocked = true;
         if (!zoomUnlocked) distance = initialSpan;
-        cam.zoom = std::clamp(initialZoom * distance / initialSpan, Camera::kMinZoom, Camera::kMaxZoom);
-        cam.x = anchor.x - center.x / cam.zoom;
-        cam.y = anchor.y - center.y / cam.zoom;
+        Camera next;
+        next.zoom = std::clamp(initialZoom * distance / initialSpan, Camera::kMinZoom, Camera::kMaxZoom);
+        next.x = anchor.x - center.x / next.zoom;
+        next.y = anchor.y - center.y / next.zoom;
+        next.constrainToWorld(surface.width, surface.height);
+        if (next.x == cam.x && next.y == cam.y && next.zoom == cam.zoom) return;
+        moved = true;
+        clearAnchor();
+        cam = next;
         canvas.dirty_flag = true;
         navigationPending = true;
     }
@@ -1603,28 +1695,54 @@ private:
             shapePending = false;
         }
         if (done == Mode::LassoDraw) {
+            RectI oldBox = canvas.hasSelection()
+                ? selectionBox(canvas.selectionBounds()).expanded(DraftController::kWireRefreshPad) : RectI{};
             size_t count = canvas.selectByLasso(lassoWorld);
             lassoWorld.clear();
             if (count > 0) {
                 ui.panel = Controls::Panel::Lasso;
-                ui.hint = std::to_string(count) + " selected. Drag to move.";
+                ui.hint = "Drag to move. Drag a corner to resize.";
                 expire = lastInput + 2200;
             } else {
                 ui.panel = Controls::Panel::None;
                 ui.hint = "No strokes inside the loop.";
                 expire = lastInput + 1600;
             }
-            rebuildFull();
+            // Clear only the dashed loop, the hint band and the panel strip; a full-screen
+            // re-render here cost ~70 ms with dense notes.
+            const int w = surface.width, h = surface.height;
+            int y = std::min({ui.panelTop(Controls::Panel::Pick), ui.panelTop(ui.panel), h - ui.dockHeight() - 16});
+            RectI parts[] = {preview.expanded(4).clipped(w, h), oldBox.clipped(w, h),
+                             RectI{0, 0, w, std::min(h, ui.hintBandHeight())},
+                             RectI{0, std::max(0, y), w, h}};
+            preview = {};
+            for (const RectI& r : parts) {
+                if (r.empty()) continue;
+                canvas.render(surface, r);
+                pending.merge(RefreshKind::Partial, r);
+            }
+            overlay();
+            if (count > 0) pending.merge(RefreshKind::Partial,
+                selectionBox(canvas.selectionBounds()).expanded(DraftController::kWireRefreshPad).clipped(w, h));
             return;
         }
         if (done == Mode::LassoDrag) {
-            Vec2 total{(last.x - origin.x) / canvas.camera.zoom, (last.y - origin.y) / canvas.camera.zoom};
-            // The drag already moved the strokes. Record one undo for the whole drag.
-            if (total.lengthSq() > 1.0f) {
-                canvas.translateSelection({-total.x, -total.y}, false);
-                canvas.translateSelection(total, true);
-            }
-            rebuildFull();
+            if (!lasso.cached && !lasso.dirty) return;
+            auto bounds = lasso.transformed();
+            bool valid = Storage::saneCoord(bounds.x0) && Storage::saneCoord(bounds.y0) &&
+                         Storage::saneCoord(bounds.x1) && Storage::saneCoord(bounds.y1);
+            RectI dirty = selectionBox(lasso.bounds).expanded(DraftController::kWireRefreshPad);
+            dirty.include(lasso.painted);
+            RectI settle = lasso.swept;
+            if (valid) canvas.transformSelection(lasso.anchor, lasso.delta, lasso.scale);
+            lasso = {};
+            dirty.include(selectionBox(canvas.selectionBounds()).expanded(DraftController::kWireRefreshPad));
+            dirty = dirty.clipped(surface.width, surface.height);
+            canvas.render(surface, dirty);
+            overlay();
+            settle.include(dirty);
+            pending.merge(RefreshKind::Partial, settle);
+            if (!valid) showBubble("Selection is outside the note's limits.", lastInput);
             return;
         }
         if (done == Mode::Erase) {
