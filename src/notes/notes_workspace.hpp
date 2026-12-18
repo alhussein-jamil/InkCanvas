@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../app/workspace.hpp"
-#include "../input/pointer.hpp"
+#include "../input/finger_gesture.hpp"
 #include "canvas.hpp"
 #include "draft.hpp"
 #include "notes_ui.hpp"
@@ -13,6 +13,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <functional>
 #include <string>
@@ -140,31 +141,20 @@ public:
         std::getline(std::ifstream(data + "/last-board"), last);
         if (!names.empty()) {
             auto iter = std::find(names.begin(), names.end(), last);
-            current = (iter == names.end()) ? names.front() : last;
-            saved = Storage::loadNotebook(path(), canvas);
-            if (!saved) {
-                canvas = Canvas{};
+            if (!loadBoard(iter == names.end() ? names.front() : last)) {
                 current = unusedName();
                 ui.hint = "Could not open the last note. Started a new one.";
             }
-        }
-        if (!Storage::loadDocument(documentPath(), document)) {
-            document.pages.clear();
-            document.pdfAnnotations.clear();
-            document.active = 0;
-            NotebookPage page;
-            page.id = 1;
-            page.name = "Page 1";
-            page.canvas = canvas;
-            document.pages.push_back(std::move(page));
-        } else if (auto* page = document.activePage()) {
-            canvas = page->canvas;
         }
         rebuildFull(RefreshKind::Full);
     }
 
     void resize(int w, int h) override {
-        finish();
+        // Old touch coordinates cannot be carried across a rotation.
+        if (fingers.peak || historyAction >= 0)
+            onPointerCancel(fingers.peak != 0);
+        else
+            finish();
         clearAnchor();
         surface.resize(w, h);
         ui.layout.resize(w, h);
@@ -181,72 +171,58 @@ public:
         previewShape(lastInput);
         if (mode == Mode::Erase && lastInput >= nextErase)
             paintErasure();
-        if (navigationPending && lastInput >= nextPan)
-            presentNavigation(lastInput);
+        previewNavigation(lastInput);
         paintBadgeMove(lastInput);
         auto result = pending;
         pending.clear();
-        if (!deferredUi.empty() && result.rect.empty()) {
-            if (mode == Mode::Idle) {
-                result.merge(RefreshKind::Partial, deferredUi);
-                deferredUi = {};
-                deferredShown = false;
-            } else if (!deferredShown) {
-                result.merge(RefreshKind::Handwrite, deferredUi);
-                deferredShown = true;
-            }
+        if (result.rect.empty() && !hintRefresh.empty()) {
+            result.merge(RefreshKind::Partial, hintRefresh);
+            hintRefresh = {};
         }
+        if (result.rect.empty()) result = deferredUi.take(mode == Mode::Idle);
+        if (result.rect.empty()) result = deferredPanel.take(mode == Mode::Idle);
         return result;
     }
 
     bool forceSave() {
         saver.flush();
         if (saver.takeFailure()) canvas.dirty_flag = true;
-        if (rememberPen) {
-            Storage::writeTextAtomic(data + "/digitizer", "1");
-            rememberPen = false;
-        }
-        if (canvas.dirty_flag || !saved) {
-            if (!Storage::saveNotebook(path(), canvas)) {
-                ui.panel = Controls::Panel::None;
-                ui.hidden = false;
-                ui.hint = "Save failed. Check the reader's free space and try again.";
-                expire = 0;
-                rebuildFull();
+        if (rememberPen && Storage::writeTextAtomic(data + "/digitizer", "1")) rememberPen = false;
+        if (canvas.dirty_flag || document.dirty || !saved) {
+            queueSave();
+            saver.flush();
+            if (saver.takeFailure()) {
+                saveFailed();
                 return false;
             }
-            Storage::saveFittedThumbnail(thumbPath(), canvas);
-            saved = true;
-            canvas.dirty_flag = false;
-            Storage::writeTextAtomic(data + "/last-board", current);
         }
-        syncDocumentActive();
-        document.dirty = !Storage::saveDocument(documentPath(), document);
         return true;
     }
 
     void onTick(int64_t now) override {
+        if (historyAction >= 0 && now >= historyDue) applyHistoryTap();
+        if (now >= nextGrayFrame) flushGrayInk(now);
         if (placing() && draft.dirty && now >= draft.nextPaintMs)
             paintDraft(draft.interacting);
         paintLasso(now);
         previewShape(now);
         if (mode == Mode::Erase && now >= nextErase)
             paintErasure();
-        if (navigationPending && now >= nextPan)
-            presentNavigation(now);
+        previewNavigation(now);
         paintBadgeMove(now);
 
         // Snap a freehand stroke after a 350 ms pause.
         if (mode == Mode::Ink && !snapped && stroke.points.size() >= 8 && (now - holdStart) >= 350) {
             auto res = ShapeSnapper::trySnap(stroke.points, canvas.camera.zoom);
             if (res.matched) {
+                grayInk = {};
                 snapped = true;
                 stroke.recomputeBounds();
                 RectI oldDirty = screenBounds(stroke.bounds).expanded(6).clipped(surface.width, surface.height);
-                canvas.render(surface, oldDirty);
                 stroke.points = std::move(res.points);
-                RectI newDirty = rasterizeStrokeBounded(surface, stroke, canvas.camera).expanded(4).clipped(surface.width, surface.height);
-                oldDirty.include(newDirty);
+                stroke.recomputeBounds();
+                oldDirty.include(inkBounds(stroke, canvas.camera).clipped(surface.width, surface.height));
+                renderCanvas(oldDirty);
                 pending.merge(RefreshKind::Partial, oldDirty);
                 showBubble(std::string("Snapped to ") + res.label, now, 2000);
             } else {
@@ -277,26 +253,12 @@ public:
         if (mode != Mode::Idle && mode != Mode::Ignore)
             return;
         if (saver.takeFailure()) {
-            canvas.dirty_flag = true;
             lastInput = now;
-            ui.panel = Controls::Panel::None;
-            ui.hidden = false;
-            ui.hint = "Save failed. Check the reader's free space and try again.";
-            expire = 0;
-            rebuildFull();
+            saveFailed();
         }
-        if (canvas.dirty_flag && now - lastInput >= 2000) {
+        if ((canvas.dirty_flag || document.dirty) && now - lastInput >= 2000) {
             lastInput = now;
-            AsyncSaver::TextFiles texts{{data + "/last-board", current}};
-            if (rememberPen) {
-                texts.push_back({data + "/digitizer", "1"});
-                rememberPen = false;
-            }
-            syncDocumentActive();
-            document.dirty = !Storage::saveDocument(documentPath(), document);
-            saver.enqueue(path(), Storage::snapshot(canvas), thumbPath(), std::move(texts));
-            saved = true;
-            canvas.dirty_flag = false;
+            queueSave();
         }
         if (badgeShowAt && now >= badgeShowAt) {
             badgeShowAt = 0;
@@ -318,9 +280,11 @@ public:
         navigationPending = false;
         miniMapVisible = false;
         deferredUi = {};
-        deferredShown = false;
+        deferredPanel = {};
+        grayInk = {};
+        hintRefresh = {};
         RectI full{0, 0, surface.width, surface.height};
-        canvas.render(surface, full, (mode == Mode::Ink || mode == Mode::Shape) ? &stroke : nullptr,
+        canvas.render(surface, full, activeStroke(),
                       placing() ? int(draft.index) : -1);
         if (placing()) {
             background = surface;
@@ -333,6 +297,7 @@ public:
 
     void onKey(int key, int64_t now) override {
         if (mode != Mode::Idle) return;
+        applyHistoryTap();
         lastInput = now;
         if (placing() || ui.panel == Controls::Panel::Pick) {
             if (key == 27) execute(Controls::Cancel);
@@ -349,48 +314,32 @@ public:
     // ##  Pen first, fingers second             ##
     // ############################################
     void onPointerFrame(const std::vector<PointerSample>& frame, int64_t now) override {
-        std::vector<PointerSample> normalized = frame;
-        normalizePointerFrame(normalized, now * 1000LL);
         if (cancelUntilClear) {
-            const bool anyActive = std::any_of(normalized.begin(), normalized.end(),
-                                               [](const PointerSample& p) { return p.active; });
-            if (!anyActive) cancelUntilClear = false;
-            else return;
+            cancelUntilClear = std::any_of(frame.begin(), frame.end(), validContact);
+            return;
         }
-        int touches = 0;
-        const PointerSample* pen = nullptr;
-        const PointerSample* first = nullptr;
-        const PointerSample* second = nullptr;
+        const auto contacts = partitionPointerFrame(frame, seenPen);
+        const int touches = int(contacts.touchCount);
+        const auto* pen = contacts.stylus;
+        const auto* first = contacts.firstFinger;
+        const auto* second = contacts.secondFinger;
 
-        for (const auto& p : normalized) {
-            if (!p.active) continue;
-            if (p.source == PointerSource::InkViewExtra) {
-                pen = &p;
-                break;
-            }
-            if (p.dev == InputDevKind::Digitizer) {
-                pen = &p;
-                break;
-            }
-            if (StylusClassifier::explicitStylus(p) || (!seenPen && StylusClassifier::isHardwareStylus(p))) {
-                if (!pen || StylusClassifier::explicitStylus(p)) pen = &p;
-                continue;
-            }
-            ++touches;
-            if (!first) first = &p;
-            else if (!second) second = &p;
+        if (historyAction >= 0 && (pen || first || now >= historyDue)) {
+            if (now < historyDue) historyAction = -1;
+            else applyHistoryTap();
         }
-
         if (pen) {
             lastInput = now;
             if (!penDown) {
+                if (mode != Mode::Idle || fingers.peak) {
+                    // A pen arriving during a tentative pan takes priority.
+                    if ((mode == Mode::Pinch || mode == Mode::Pan) && now - downTime >= 180)
+                        finish();
+                    else
+                        onPointerCancel();
+                    fingers = {};
+                }
                 clearMiniMap();
-                if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
-                    cancelPreview();
-                else if (mode == Mode::Pinch && !moved)
-                    mode = Mode::Idle;
-                else if (mode != Mode::Idle)
-                    finish();
                 penDown = true;
                 if (!seenPen && StylusClassifier::explicitStylus(*pen)) {
                     rememberPen = seenPen = true;
@@ -398,7 +347,7 @@ public:
                 }
                 // Keep the first ink update small; queued UI repaints follow it.
                 if (pending.kind != RefreshKind::Full) {
-                    deferUi(pending.rect);
+                    deferredUi.include(pending.rect);
                     pending.clear();
                 }
             }
@@ -423,17 +372,20 @@ public:
         if (waitForClear) return;
 
         if (!first) {
-            bool tapCandidate = !anyFingerMoved && (now - tapStartTime) <= 450;
-            int tapFingers = maxTouchCount;
-            resetMultiTouch();
+            bool tapCandidate = fingers.tap(now);
+            int tapFingers = fingers.peak;
+            fingers = {};
             if (mode == Mode::TouchButton) {
                 releaseButton(now);
                 return;
             }
-            if ((mode == Mode::TouchHold || mode == Mode::Pinch) && tapCandidate && tapFingers >= 2 && tapFingers <= 3) {
+            if (mode == Mode::TouchHold && tapCandidate && tapFingers >= 2) {
                 mode = Mode::Idle;
                 setBadgeHidden(false);
-                execute(tapFingers == 3 ? int(art::Redo) : int(art::Undo));
+                // The hand can lift just before the digitizer reports pen-down.
+                historyAction = tapFingers == 3 ? int(art::Redo) : int(art::Undo);
+                historyDue = now + 75;
+                if (host_ && !host_->periodicTicks) applyHistoryTap();
                 return;
             }
             if (mode == Mode::TouchHold && tapCandidate && tapFingers == 1 &&
@@ -449,7 +401,7 @@ public:
         if (mode == Mode::Ignore || mode == Mode::Button || mode == Mode::SystemEdge) return;
 
         // The reader owns top and bottom edge swipes; their first contact is never a tap or ink.
-        if (mode == Mode::Idle && maxTouchCount == 0) {
+        if (mode == Mode::Idle && fingers.peak == 0) {
             const int edge = ui.layout.px(32);
             if (first->y < edge || first->y >= surface.height - edge) {
                 mode = Mode::SystemEdge;
@@ -461,30 +413,24 @@ public:
         if (now < rejectUntil) {
             if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase) cancelPreview();
             else finish();
-            resetMultiTouch();
+            fingers = {};
             mode = Mode::Ignore;
             return;
         }
 
-        // Keep each finger's start position, even when fingers land at different times.
-        if (maxTouchCount == 0) tapStartTime = now;
-        maxTouchCount = std::max(maxTouchCount, touches);
-        for (const auto& p : normalized) {
-            if (!p.active || p.dev == InputDevKind::Digitizer) continue;
-            int sl = std::clamp(p.slot, 0, 9);
-            if (!touchSeen[sl]) {
-                touchSeen[sl] = true;
-                touchStartPos[sl] = {p.x, p.y};
-            } else if ((Vec2{p.x, p.y} - touchStartPos[sl]).lengthSq() > 900.0f) { // 30 px tap tolerance per finger
-                anyFingerMoved = true;
-            }
+        if (!fingers.update(frame, touches, now, surface.width, surface.height) ||
+            (mode == Mode::Pinch && touches > 2)) {
+            if (mode == Mode::Pinch || mode == Mode::Pan) finish();
+            else onPointerCancel();
+            mode = Mode::Ignore;
+            return;
         }
 
         if (touches >= 2) {
             if (mode == Mode::Sliding || mode == Mode::BadgeDrag ||
                 (ui.panel != Controls::Panel::None && !selecting())) {
                 finish();
-                resetMultiTouch();
+                fingers = {};
                 mode = Mode::Ignore;
                 return;
             }
@@ -503,29 +449,17 @@ public:
             }
             if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
                 cancelPreview();
-            if (touches > 3) {
-                finish();
-                resetMultiTouch();
-                mode = Mode::Ignore;
-                return;
-            }
-            // Three fingers can redo, but never pan or zoom.
-            if (touches == 3 || maxTouchCount >= 3) {
-                if (mode != Mode::TouchHold) {
-                    mode = Mode::TouchHold;
-                    navigationPending = false;
-                }
-                return;
-            }
-            // Don't move the canvas until a two-finger tap turns into a drag.
-            if (!anyFingerMoved) {
-                if (mode != Mode::TouchHold) mode = Mode::TouchHold;
-                return;
-            }
             if (mode != Mode::Pinch) {
-                Vec2 s0 = touchStartPos[std::clamp(first->slot, 0, 9)];
-                Vec2 s1 = touchStartPos[std::clamp(second->slot, 0, 9)];
-                navigate((s0 + s1) * 0.5f, std::hypot(s0.x - s1.x, s0.y - s1.y), Mode::Pinch);
+                const auto motion = fingers.motion(first->slot, second->slot, now);
+                if (motion == FingerGesture::Motion::Waiting) {
+                    if (mode != Mode::Pan) mode = Mode::TouchHold;
+                    return;
+                }
+                Vec2 s0 = fingers.start(first->slot);
+                Vec2 s1 = fingers.start(second->slot);
+                lastInput = now;
+                navigate((s0 + s1) * 0.5f, (s0 - s1).length(), Mode::Pinch);
+                zoomUnlocked = motion == FingerGesture::Motion::Pinch;
             }
             float span = std::hypot(first->x - second->x, first->y - second->y);
             lastInput = now;
@@ -534,13 +468,14 @@ public:
         }
 
         // Don't start a new gesture with the last finger still down.
-        if (mode == Mode::Pinch || mode == Mode::TouchHold) return;
+        if (fingers.peak > 1 || mode == Mode::Pinch || mode == Mode::TouchHold) return;
 
         lastInput = now;
         contact(*first, false);
     }
 
     void onPointerCancel(bool awaitClear = false) override {
+        historyAction = -1;
         // Cancellation means the input stream was interrupted by the system
         // (for example, an edge gesture or control panel).  It is not a
         // pointer-up: committing the current mode here can create a partial
@@ -558,7 +493,7 @@ public:
             renderedFast = false;
             pending.clear();
             deferredUi = {};
-            deferredShown = false;
+            deferredPanel = {};
             ui.badgeHidden = navigationBadgeHiddenBefore;
             mode = Mode::Idle;
             clearMiniMap();
@@ -597,7 +532,7 @@ public:
         badgeMovePending = false;
         eraserRingRect = {};
         eraseCenters.clear();
-        resetMultiTouch();
+        fingers = {};
         penDown = waitForClear = false;
         cancelUntilClear = awaitClear;
     }
@@ -636,19 +571,20 @@ private:
     bool cancelUntilClear = false;
     bool moved = false, awaitingEnd = false, shapePending = false, tooltipShown = false;
     bool snapped = false;
-    bool anyFingerMoved = false, zoomUnlocked = false, miniMapVisible = false;
-    int touchAction = -1, maxTouchCount = 0;
-    Vec2 touchStartPos[10]{};
-    bool touchSeen[10]{};
-    int64_t tapStartTime = 0;
-    RectF navContentBounds;
+    bool zoomUnlocked = false, miniMapVisible = false;
+    int touchAction = -1;
+    FingerGesture fingers;
+    int historyAction = -1;
+    int64_t historyDue = 0;
 
-    void resetMultiTouch() {
-        maxTouchCount = 0;
-        anyFingerMoved = false;
-        tapStartTime = 0;
-        for (int i = 0; i < 10; ++i) touchSeen[i] = false;
+    void applyHistoryTap() {
+        if (historyAction < 0) return;
+        int action = historyAction;
+        historyAction = -1;
+        execute(action);
     }
+
+    RectF navContentBounds;
 
     int64_t lastInput = 0, rejectUntil = 0, expire = 0, downTime = 0, holdStart = 0;
     int64_t nextPan = 0, nextErase = 0, nextPreview = 0, badgeShowAt = 0, nextBadgeFrame = 0;
@@ -662,14 +598,68 @@ private:
     Surface8 background;
     AsyncSaver saver;
     RefreshRequest pending;
-    // UI repaints held back so a contact's first ink update goes out alone. They follow
-    // as a Handwrite (DU) update while the contact lasts, then as a grayscale Partial
-    // once it ends, which restores the grays DU flattened.
-    RectI deferredUi;
-    bool deferredShown = false;
+    RectI hintRefresh, grayInk;
+    int64_t nextGrayFrame = 0;
+
+    // Submit the first dot immediately. Coalesce motion within a display
+    // frame, always presenting the final pixels on lift.
+    void flushGrayInk(int64_t now) {
+        if (grayInk.empty()) return;
+        pending.merge(RefreshKind::Handwrite, grayInk);
+        pending.handwrite = HandwriteMode::Ink;
+        grayInk = {};
+        nextGrayFrame = now + 8;
+    }
+
+    // Keep the first dot separate. A floating panel and side column can be
+    // far apart, so clearing either should leave the canvas between them alone.
+    struct DeferredRepaint {
+        RectI rect;
+        bool shown = false;
+
+        void include(RectI r) {
+            if (r.empty()) return;
+            rect.include(r);
+            shown = false;
+        }
+
+        RefreshRequest take(bool idle) {
+            if (rect.empty()) return {};
+            if (idle) {
+                RefreshRequest result{RefreshKind::Partial, rect};
+                rect = {};
+                return result;
+            }
+            if (shown) return {};
+            shown = true;
+            return {RefreshKind::Handwrite, rect, HandwriteMode::Restore};
+        }
+    };
+    DeferredRepaint deferredUi, deferredPanel;
     DraftController draft;
     Camera renderedCamera;
-    bool renderedFast = false;
+    bool renderedFast = false, fixedPaperPreview = false;
+    Surface8 mapUnderlay;
+
+    void paintNavigationMap() {
+        const auto r = ui.miniMapRect().clipped(surface.width, surface.height);
+        if (r.empty()) return;
+        mapUnderlay.resize(r.width(), r.height());
+        for (int y = 0; y < r.height(); ++y)
+            std::memcpy(mapUnderlay.pixels.data() + y*r.width(),
+                        surface.pixels.data() + (y+r.y0)*surface.width + r.x0, r.width());
+        ui.drawMiniMap(surface, navContentBounds, canvas.camera);
+        miniMapVisible = true;
+    }
+
+    void restoreNavigationMap() {
+        if (!miniMapVisible) return;
+        miniMapVisible = false;
+        const auto r = ui.miniMapRect().clipped(surface.width, surface.height);
+        for (int y = 0; y < r.height(); ++y)
+            std::memcpy(surface.pixels.data() + (y+r.y0)*surface.width + r.x0,
+                        mapUnderlay.pixels.data() + y*r.width(), r.width());
+    }
 
     Vec2 origin, last, anchor, gestureStart, startPoint, holdAnchor;
     Camera gestureCamera;
@@ -711,41 +701,83 @@ private:
         std::error_code ec;
         for (int i = 1;; ++i) {
             auto name = "notebook_" + std::to_string(i);
-            if (name != current && !std::filesystem::exists(data + "/" + name + ".inkc", ec))
+            if (name != current && !std::filesystem::exists(data + "/" + name + ".inkc", ec) &&
+                !std::filesystem::exists(data + "/" + name + ".indb", ec))
                 return name;
         }
     }
 
-    void syncDocumentActive() {
-        if (auto* page = document.activePage())
-            page->canvas = canvas;
-        document.dirty = true;
+    // While editing, the workspace owns the active canvas. Return it to its
+    // page for document operations, then take the selected page back.
+    template<class Operation>
+    auto withDocument(Operation operation) {
+        document.activePage()->canvas = std::move(canvas);
+        auto result = operation(document);
+        canvas = std::move(document.activePage()->canvas);
+        return result;
     }
 
-    bool switchDocumentPage(size_t index) {
-        syncDocumentActive();
-        if (!document.switchTo(index)) return false;
-        if (auto* page = document.activePage()) {
-            canvas = page->canvas;
-            canvas.dirty_flag = true;
+    void queueSave() {
+        AsyncSaver::TextFiles texts{{data + "/last-board", current}};
+        if (rememberPen) {
+            texts.push_back({data + "/digitizer", "1"});
+            rememberPen = false;
         }
-        rebuildFull(RefreshKind::Full);
+        saver.enqueueDocument(documentPath(), path(), withDocument(Storage::snapshotDocument),
+                              thumbPath(), std::move(texts));
+        saved = true;
+        canvas.dirty_flag = document.dirty = false;
+    }
+
+    void saveFailed() {
+        canvas.dirty_flag = true;
+        ui.panel = Controls::Panel::None;
+        ui.hidden = false;
+        ui.hint = "Save failed. Check the reader's free space and try again.";
+        expire = 0;
+        rebuildFull();
+    }
+
+    void activateBoard(std::string name, NotebookDocument next, bool persisted) {
+        current = std::move(name);
+        document = std::move(next);
+        canvas = std::move(document.activePage()->canvas);
+        saved = persisted;
+        ui.tool = art::Pen;
+        ui.confirmClear = false;
+        ui.confirmDeleteId.clear();
+        if (saved) Storage::writeTextAtomic(data + "/last-board", current);
+    }
+
+    bool loadBoard(const std::string& name) {
+        NotebookDocument next;
+        if (!Storage::openBoard(data + "/" + name, next)) return false;
+        activateBoard(name, std::move(next), true);
         return true;
     }
 
-    void addDocumentPage() {
-        syncDocumentActive();
-        if (NotebookPage* page = document.addPage()) {
-            canvas = page->canvas;
-            canvas.bg_template = page->canvas.bg_template;
-            rebuildFull(RefreshKind::Full);
-        }
+    const Stroke* activeStroke() const {
+        return mode == Mode::Ink || mode == Mode::Shape ? &stroke : nullptr;
+    }
+
+    RefreshKind renderCanvas(const RectI& clip) {
+        return canvas.render(surface, clip, activeStroke());
     }
 
     void overlay() {
+        if (ui.panel == Controls::Panel::Document) {
+            ui.pageNumber = document.active + 1;
+            ui.pageCount = document.pageCount();
+            ui.layerCount = canvas.layers.size();
+            if (const auto* layer = canvas.findLayer(canvas.activeLayerId)) {
+                ui.layerNumber = size_t(layer - canvas.layers.data()) + 1;
+                ui.layerVisible = layer->visible;
+                ui.layerLocked = layer->locked;
+            }
+        }
         ui.canUndo = canvas.canUndo();
         ui.canRedo = canvas.canRedo();
-        ui.showWhisper = (canvas.strokeCount() == 0 && canvas.items.empty());
+        ui.showWhisper = !activeStroke() && canvas.strokeCount() == 0 && canvas.items.empty();
         if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection() && !lasso.cached)
             DraftController::drawHandles(surface, selectionBox(canvas.selectionBounds()), surface.height, false);
         ui.draw(surface, canvas.camera.zoom, canvas.bg_template, current);
@@ -753,12 +785,8 @@ private:
 
     void clearMiniMap() {
         if (!miniMapVisible) return;
-        miniMapVisible = false;
-        RectI mm = ui.miniMapRect().clipped(surface.width, surface.height);
-        if (!mm.empty()) {
-            canvas.render(surface, mm);
-            pending.merge(RefreshKind::Fast, mm);
-        }
+        restoreNavigationMap();
+        pending.merge(RefreshKind::Fast, ui.miniMapRect().clipped(surface.width, surface.height));
     }
 
     void setBadgeHidden(bool hide, bool deferRefresh = false) {
@@ -766,17 +794,27 @@ private:
         if (!ui.hidden || ui.badgeHidden == hide) return;
         RectI br = ui.badgeRect().expanded(14).clipped(surface.width, surface.height);
         ui.badgeHidden = hide;
-        canvas.render(surface, br);
+        renderCanvas(br);
         if (!hide) overlay();
         // Use Handwrite (DU) for the 1-bit badge to stay out of A2.
-        if (deferRefresh) deferUi(br);
+        if (deferRefresh) deferredUi.include(br);
         else pending.merge(RefreshKind::Handwrite, br);
     }
 
-    void deferUi(RectI r) {
-        if (r.empty()) return;
-        deferredUi.include(r);
-        deferredShown = false;
+    void dismissToolsForDrawing() {
+        const auto dock = ui.dockRect();
+        const auto panel = ui.panelRect(ui.panel);
+        ui.panel = Controls::Panel::None;
+        ui.hidden = true;
+        ui.badgeHidden = true;
+        renderCanvas(dock);
+        deferredUi.include(dock);
+        if (!panel.empty()) {
+            renderCanvas(panel);
+            deferredPanel.include(panel);
+        }
+        // Rebuild hit targets and native labels for the remaining overlay.
+        overlay();
     }
 
     // The dragged button is black and white, so it moves with Handwrite (DU) updates,
@@ -833,14 +871,18 @@ private:
         refreshHintBand();
     }
 
+    RectI whisperBand() const {
+        return {0, std::max(0, surface.height - ui.hintBandHeight()), surface.width, surface.height};
+    }
+
     void refreshHintBand() {
         RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
-        canvas.render(surface, topBand);
+        renderCanvas(topBand);
         // Clear the bubble from the buffer used to restore shape previews.
         if ((mode == Mode::Shape || awaitingEnd) && background.width == surface.width && background.height == surface.height)
             canvas.render(background, topBand);
         overlay();
-        pending.merge(RefreshKind::Fast, topBand);
+        hintRefresh.include(topBand);
     }
 
     void releaseButton(int64_t now) {
@@ -888,7 +930,8 @@ private:
     std::string noteMeta(const std::string& id) const {
         namespace fs = std::filesystem;
         std::error_code ec;
-        auto sz = fs::file_size(data + "/" + id + ".inkc", ec);
+        auto sz = fs::file_size(data + "/" + id + ".indb", ec);
+        if (ec) sz = fs::file_size(data + "/" + id + ".inkc", ec);
         std::string sizeStr;
         if (!ec) {
             if (sz < 1024) sizeStr = std::to_string(sz) + " B";
@@ -908,84 +951,44 @@ private:
         ui.page = 0;
         for (auto& id : Storage::listNotebooks(data)) {
             if (id == current) ui.page = int(ui.notes.size()) / Controls::notesPageSize;
-            auto thumb = Storage::loadThumbnail(data + "/" + id + ".thumb");
-            ui.notes.push_back({id, title(id), noteMeta(id), std::move(thumb)});
+            ui.notes.push_back({id, title(id), noteMeta(id), {}});
+        }
+        loadVisibleThumbnails();
+    }
+
+    void loadVisibleThumbnails() {
+        size_t first = size_t(ui.page) * Controls::notesPageSize;
+        for (size_t i = 0; i < ui.notes.size(); ++i) {
+            auto& row = ui.notes[i];
+            if (i < first || i >= first + Controls::notesPageSize) row.thumb.reset();
+            else if (!row.thumb) row.thumb = Storage::loadThumbnail(data + "/" + row.id + ".thumb");
         }
     }
 
     bool switchBoard(const std::string& name, bool create) {
         if (!forceSave()) return false;
-        Canvas next;
-        if (create) next.bg_template = canvas.bg_template;
-        std::string target = data + "/" + name + ".inkc";
-        bool ok = create ? Storage::saveNotebook(target, next) : Storage::loadNotebook(target, next);
-        if (!ok) {
-            ui.hint = create ? "Could not create note." : "Could not read note.";
+        if (!create) {
+            if (loadBoard(name)) return true;
+            ui.hint = "Could not read note.";
             return false;
         }
-        canvas = std::move(next);
-        current = name;
-        saved = true;
-        document.pages.clear();
-        document.pdfAnnotations.clear();
-        document.active = 0;
-        NotebookPage page;
-        page.id = 1;
-        page.name = "Page 1";
-        page.canvas = canvas;
-        document.pages.push_back(std::move(page));
-        ui.tool = art::Pen;
-        ui.confirmClear = false;
-        ui.confirmDeleteId.clear();
-        Storage::writeTextAtomic(data + "/last-board", current);
-        if (create) {
-            ui.hint = "Created " + title(current);
-            expire = lastInput + 1600;
+        NotebookDocument next;
+        next.activePage()->canvas.bg_template = canvas.bg_template;
+        if (!Storage::saveNotebook(data + "/" + name + ".inkc", next.activePage()->canvas)) {
+            ui.hint = "Could not create note.";
+            return false;
         }
+        activateBoard(name, std::move(next), true);
+        ui.hint = "Created " + title(current);
+        expire = lastInput + 1600;
         return true;
     }
 
     void openNextValidOrFallback() {
-        auto remaining = Storage::listNotebooks(data);
-        for (const auto& name : remaining) {
-            Canvas candidate;
-            if (Storage::loadNotebook(data + "/" + name + ".inkc", candidate)) {
-                canvas = std::move(candidate);
-                document.pages.clear();
-                document.pdfAnnotations.clear();
-                document.active = 0;
-                NotebookPage page;
-                page.id = 1;
-                page.name = "Page 1";
-                page.canvas = canvas;
-                document.pages.push_back(std::move(page));
-                current = name;
-                saved = true;
-                canvas.dirty_flag = false;
-                Storage::writeTextAtomic(data + "/last-board", current);
-                return;
-            }
-        }
-        // Don't let the next autosave recreate the deleted note.
-        Canvas fresh;
-        current = unusedName();
-        if (Storage::saveNotebook(data + "/" + current + ".inkc", fresh)) {
-            saved = true;
-            Storage::writeTextAtomic(data + "/last-board", current);
-        } else {
-            saved = false;
-            ui.hint = "Could not open another note.";
-            expire = lastInput + 2200;
-        }
-        canvas = std::move(fresh);
-        document.pages.clear();
-        document.pdfAnnotations.clear();
-        document.active = 0;
-        NotebookPage page;
-        page.id = 1;
-        page.name = "Page 1";
-        page.canvas = canvas;
-        document.pages.push_back(std::move(page));
+        for (const auto& name : Storage::listNotebooks(data))
+            if (loadBoard(name)) return;
+        activateBoard(unusedName(), {}, false);
+        forceSave();
     }
 
     void listImages() {
@@ -1004,10 +1007,7 @@ private:
             for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
                 if (ui.files.size() >= 1000) break;
                 auto p = it->path();
-                auto ext = p.extension().string();
-                for (auto& ch : ext) ch = char(std::tolower(static_cast<unsigned char>(ch)));
-                if (ext != ".png" && ext != ".bmp" && ext != ".jpg" && ext != ".jpeg" &&
-                    ext != ".pdf" && ext != ".inkc" && ext != ".indb") continue;
+                if (!probeSupportedImport(p.string()).supported) continue;
                 std::error_code err;
                 if (it->is_regular_file(err))
                     ui.files.push_back({dir.filename().string() + " / " + p.filename().string(), p.string()});
@@ -1116,6 +1116,58 @@ private:
     // ############################################
     // ##  Toolbar taps and note actions         ##
     // ############################################
+    void editDocument(int action, RectI dirty) {
+        using C = Controls;
+        ui.panel = C::Panel::Document;
+        bool repaintPage = false;
+        const auto* layer = canvas.findLayer(canvas.activeLayerId);
+        if (!layer) return;
+        switch (action) {
+            case C::DocumentPagePrev:
+            case C::DocumentPageNext: {
+                bool next = action == C::DocumentPageNext;
+                if (next ? document.active + 1 >= document.pageCount() : !document.active) {
+                    ui.hint = next ? "At the last page" : "At the first page";
+                    break;
+                }
+                size_t target = next ? document.active + 1 : document.active - 1;
+                repaintPage = withDocument([&](auto& doc) { return doc.switchTo(target); });
+                break;
+            }
+            case C::DocumentAddPage:
+                repaintPage = withDocument([](auto& doc) { return doc.addPage() != nullptr; });
+                if (!repaintPage) ui.hint = "Notebook has reached the page limit.";
+                break;
+            case C::DocumentLayerPrev:
+            case C::DocumentLayerNext: {
+                size_t i = size_t(layer - canvas.layers.data());
+                bool next = action == C::DocumentLayerNext;
+                if (next ? i + 1 >= canvas.layers.size() : !i)
+                    ui.hint = next ? "At the last layer" : "At the first layer";
+                else canvas.setActiveLayer(canvas.layers[next ? i+1 : i-1].id);
+                break;
+            }
+            case C::DocumentAddLayer:
+                if (!canvas.addLayer()) ui.hint = "Page has reached the layer limit.";
+                break;
+            case C::DocumentToggleLayerVisible:
+                repaintPage = canvas.setLayerVisible(layer->id, !layer->visible);
+                break;
+            case C::DocumentToggleLayerLocked:
+                canvas.setLayerLocked(layer->id, !layer->locked);
+                break;
+        }
+        if (!ui.hint.empty()) expire = lastInput + 1800;
+        if (repaintPage) {
+            rebuildFull();
+            return;
+        }
+        dirty.include(ui.chromeRect(ui.panel));
+        renderCanvas(dirty);
+        overlay();
+        pending.merge(RefreshKind::Partial, dirty);
+    }
+
     void execute(int action) {
         if (action == Controls::DismissHint) {
             clearBubble();
@@ -1137,6 +1189,11 @@ private:
         ui.hint.clear();
         expire = 0;
 
+        if (hadHint) {
+            RectI band{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
+            renderCanvas(band);
+            hintRefresh.include(band);
+        }
         if (old == Panel::Lasso) {
             if (action != Controls::LassoDup && action != Controls::LassoDelete) {
                 // Clear the selection box before switching tools.
@@ -1169,7 +1226,7 @@ private:
             dirty.include(ui.chromeRect(ui.panel));
             canvas.render(surface, dirty);
             overlay();
-            pending.merge(RefreshKind::Fast, hadHint ? RectI{0, 0, surface.width, surface.height} : dirty);
+            pending.merge(RefreshKind::Fast, dirty);
             return;
         }
 
@@ -1177,7 +1234,7 @@ private:
             size_t idx = size_t(ui.page * Controls::pageSize + action - Controls::File);
             if (idx < ui.files.size()) {
                 if (host_ && host_->presentImmediate) {
-                    ui.hint = "Opening image...";
+                    ui.hint = "Opening file...";
                     rebuildFull(RefreshKind::Fast);
                     flushNow();
                 }
@@ -1191,28 +1248,30 @@ private:
                 } else if (probe.kind == SupportedImportKind::InkCanvasNote) {
                     Canvas imported;
                     if (Storage::loadNotebook(ui.files[idx].path, imported)) {
-                        syncDocumentActive();
                         std::string name = ui.files[idx].name;
                         if (name.rfind(" / ") != std::string::npos)
                             name = name.substr(name.rfind(" / ") + 3);
-                        if (NotebookPage* page = document.addPage(imported, name)) {
-                            canvas = page->canvas;
-                            ui.hint = "Imported " + name + " as a page.";
-                        }
+                        bool added = withDocument([&](auto& doc) {
+                            return doc.addPage(std::move(imported), name) != nullptr;
+                        });
+                        ui.hint = added ? "Imported " + name + " as a page." : "Could not add a page.";
                     } else {
                         ui.hint = "Could not read the .inkc note.";
                     }
                 } else if (probe.kind == SupportedImportKind::InkCanvasDocument) {
                     NotebookDocument imported;
                     if (Storage::loadDocument(ui.files[idx].path, imported)) {
-                        document = std::move(imported);
-                        if (auto* page = document.activePage()) canvas = page->canvas;
-                        ui.hint = "Imported notebook document.";
+                        if (!forceSave()) return;
+                        activateBoard(unusedName(), std::move(imported), false);
+                        if (!forceSave()) return;
+                        ui.hint = "Imported as a new notebook.";
                     } else {
                         ui.hint = "Could not read the .indb document.";
                     }
                 } else if (probe.kind == SupportedImportKind::PdfForAnnotation) {
-                    if (document.addPDFAnnotation(ui.files[idx].path, 0, document.active + 1)) {
+                    if (withDocument([&](auto& doc) {
+                            return doc.addPDFAnnotation(ui.files[idx].path, 0, doc.active + 1);
+                        })) {
                         ui.hint = "PDF attached for annotation; layout is not imported.";
                         canvas.dirty_flag = true;
                     } else {
@@ -1324,8 +1383,8 @@ private:
             canvas.render(surface, oldChrome);
             if (!ui.hint.empty()) {
                 RectI topBand{0, 0, surface.width, std::min(surface.height, ui.hintBandHeight())};
-                canvas.render(surface, topBand);
-                pending.merge(RefreshKind::Fast, topBand);
+                renderCanvas(topBand);
+                hintRefresh.include(topBand);
             }
             overlay();
             pending.merge(RefreshKind::Fast, oldChrome);
@@ -1360,42 +1419,15 @@ private:
                 ui.panel = Panel::Document;
                 break;
             case Controls::DocumentPagePrev:
-                if (document.active > 0) switchDocumentPage(document.active - 1);
-                else showBubble("At the first page", lastInput, 1800);
-                break;
             case Controls::DocumentPageNext:
-                if (document.active + 1 < document.pages.size()) switchDocumentPage(document.active + 1);
-                else showBubble("At the last page", lastInput, 1800);
-                break;
             case Controls::DocumentAddPage:
-                addDocumentPage();
-                showBubble("Page added", lastInput, 1800);
-                break;
+            case Controls::DocumentLayerPrev:
+            case Controls::DocumentLayerNext:
             case Controls::DocumentAddLayer:
-                canvas.addLayer();
-                showBubble("Layer added", lastInput, 1800);
-                rebuildFull();
-                break;
-            case Controls::DocumentToggleLayerVisible: {
-                const LayerInfo* layer = canvas.findLayer(canvas.activeLayerId);
-                if (layer) {
-                    bool visible = !layer->visible;
-                    canvas.setLayerVisible(layer->id, visible);
-                    showBubble(visible ? "Layer visible" : "Layer hidden", lastInput, 1800);
-                    rebuildFull();
-                }
-                break;
-            }
-            case Controls::DocumentToggleLayerLocked: {
-                const LayerInfo* layer = canvas.findLayer(canvas.activeLayerId);
-                if (layer) {
-                    bool locked = !layer->locked;
-                    canvas.setLayerLocked(layer->id, locked);
-                    showBubble(locked ? "Layer locked" : "Layer unlocked", lastInput, 1800);
-                    rebuildFull();
-                }
-                break;
-            }
+            case Controls::DocumentToggleLayerVisible:
+            case Controls::DocumentToggleLayerLocked:
+                editDocument(action, oldChrome);
+                return;
             case art::Menu:
                 if (old != Panel::Menu && forceSave()) {
                     listNotes();
@@ -1462,7 +1494,11 @@ private:
                 bool redo = (action == art::Redo);
                 auto bounds = canvas.historyBounds(redo);
                 bool changed = redo ? canvas.redo() : canvas.undo();
-                if (old != Panel::None || hadHint || (changed && bounds.empty())) {
+                if (changed && bounds.empty()) {
+                    rebuildFull();
+                    return;
+                }
+                if (old != Panel::None || hadHint) {
                     if (changed) {
                         ui.hint = redo ? "Redone" : "Undone";
                         expire = lastInput + 1400;
@@ -1512,6 +1548,7 @@ private:
             case Controls::Previous:
             case Controls::Next:
                 ui.page += (action == Controls::Previous) ? -1 : 1;
+                loadVisibleThumbnails();
                 ui.panel = Panel::Menu;
                 break;
             case Controls::New:
@@ -1525,9 +1562,10 @@ private:
                 }
                 canvas.render(surface, {0, 0, surface.width, surface.height});
                 auto base = data + "/" + current;
-                syncDocumentActive();
                 bool ok = (document.pages.size() > 1
-                              ? Storage::exportDocumentPDF(base + ".pdf", document)
+                              ? withDocument([&](const auto& doc) {
+                                    return Storage::exportDocumentPDF(base + ".pdf", doc);
+                                })
                               : Storage::exportPDF(base + ".pdf", canvas)) &&
                           Storage::exportSVG(base + ".svg", canvas) &&
                           Storage::exportPNG(base + ".png", surface);
@@ -1682,22 +1720,20 @@ private:
                 return;
             }
 
-            // Draw through the popup. Clear the toolbar after pen lift so
-            // the first dot uses a small PartialUpdateHandwrite, not DynamicUpdateA2.
-            if (ui.panel != Controls::Panel::None || !ui.hidden) {
-                RectI strip = ui.chromeRect(ui.panel);
-                ui.panel = Controls::Panel::None;
-                ui.hidden = true;
-                ui.badgeHidden = true;
-                canvas.render(surface, strip);
-                deferUi(strip);
-            }
+            if (ui.panel != Controls::Panel::None || !ui.hidden)
+                dismissToolsForDrawing();
 
             badgeShowAt = 0;
             setBadgeHidden(true, true);
 
+            if (ui.tool != art::Move && ui.tool != art::Erase && !StylusClassifier::isEraserOverride(p) &&
+                (!canvas.layerVisible(canvas.activeLayerId) || canvas.layerLocked(canvas.activeLayerId))) {
+                mode = Mode::Ignore;
+                showBubble(canvas.layerLocked(canvas.activeLayerId) ? "Layer locked" : "Layer hidden", lastInput);
+                return;
+            }
             // A second tap sets the shape's endpoint.
-            if (awaitingEnd && !(p.tools & (kToolRubber | kBtnStylus))) {
+            if (awaitingEnd && !StylusClassifier::isEraserOverride(p)) {
                 clearAnchor();
                 origin = startPoint;
                 last = pos;
@@ -1714,11 +1750,15 @@ private:
                 return;
             }
 
-            if (ui.tool == art::Erase || (p.tools & (kToolRubber | kBtnStylus))) {
+            if (ui.tool == art::Erase || StylusClassifier::isEraserOverride(p)) {
                 mode = Mode::Erase;
                 nextErase = 0;
                 eraserRingRect = {};
             } else {
+                if (ui.showWhisper) {
+                    ui.showWhisper = false;
+                    renderCanvas(whisperBand());
+                }
                 stroke = Stroke{};
                 stroke.layer_id = canvas.activeLayerId;
                 stroke.tool = (ui.tool == art::Line) ? ToolType::Fineliner : ui.activeBrush;
@@ -1744,7 +1784,9 @@ private:
         if (mode == Mode::Erase) { erase(pos); return; }
 
         if (mode == Mode::Ink && snapped) return; // Keep the snapped shape fixed until lift.
-        if ((pos - last).lengthSq() < 1.5f && (mode == Mode::Shape || !stroke.points.empty()))
+        // Ignore subpixel pen jitter while retaining one-pixel reversals.
+        float threshold = mode == Mode::Shape ? 1.5f : 1.0f;
+        if ((mode == Mode::Shape || !stroke.points.empty()) && (pos - last).lengthSq() < threshold)
             return;
         if (mode == Mode::Ink && (pos - holdAnchor).lengthSq() > 100.0f) {
             holdAnchor = pos;
@@ -1752,31 +1794,28 @@ private:
         }
         if (mode == Mode::Shape) shapePending = true;
         else ink(pos, p.pressure, p.tilt_x, p.tilt_y,
-                 p.hardware_time_us > 0 ? p.hardware_time_us : p.monotonic_time_us);
+                 p.hardware_time_us > 0 ? p.hardware_time_us : pointerMonotonicUs(p, 0));
         last = pos;
     }
 
     void ink(Vec2 pos, int pressure, int tiltX = 0, int tiltY = 0, int64_t timestampUs = 0) {
-        if (canvas.layerLocked(canvas.activeLayerId)) return;
         auto& cam = canvas.camera;
         auto wp = cam.screenToWorld(pos.x, pos.y);
         StrokePoint pt{wp.x, wp.y, uint16_t(std::clamp(pressure, 0, 4095)), 0,
                        int16_t(std::clamp(tiltX, -9000, 9000)),
                        int16_t(std::clamp(tiltY, -9000, 9000)),
                        std::max<int64_t>(0, timestampUs)};
-        const bool first = stroke.points.empty();
-        float radius = strokePointRadius(stroke, pt, cam.zoom);
-        if (first) radius = std::max(radius, kMinDotRadius);
-        float previous = first ? radius : strokePointRadius(stroke, stroke.points.back(), cam.zoom);
-        stroke.points.push_back(pt);
-        bool mult = (stroke.tool == ToolType::Highlighter);
-        bool textured = (stroke.tool == ToolType::Pencil);
-        uint8_t shade = mult ? 195 : stroke.gray;
-        auto dirty = surface.drawCapsule(last.x, last.y, previous, pos.x, pos.y, radius, shade, mult, nullptr, textured)
-                         .expanded(2)
-                         .clipped(surface.width, surface.height);
-        if (ui.overChrome(dirty)) overlay();
-        pending.merge(RefreshKind::Handwrite, dirty);
+        if (!Storage::saneCoord(wp.x) || !Storage::saneCoord(wp.y)) return;
+        auto update = canvas.appendInk(surface, stroke, pt, ui.hidden && ui.badgeHidden && ui.hint.empty());
+        if (ui.overChrome(update.rect)) overlay();
+        if (update.kind == RefreshKind::Partial) {
+            grayInk.include(update.rect);
+            if (stroke.points.size() == 1 || lastInput >= nextGrayFrame) flushGrayInk(lastInput);
+        } else {
+            flushGrayInk(lastInput);
+            pending.merge(update.kind, update.rect);
+            pending.handwrite = HandwriteMode::Ink;
+        }
     }
 
     void restorePreview() {
@@ -1806,21 +1845,21 @@ private:
     }
 
     void shape(Vec2 pos, bool livePreview = false) {
-        restorePreview();
         ShapeBuilder::build(ui.activeShape, origin, pos, canvas.camera, livePreview, stroke.points);
         RectI dirty = preview;
-        preview = rasterizeStrokeBounded(surface, stroke, canvas.camera)
-                      .expanded(2)
-                      .clipped(surface.width, surface.height);
+        preview = inkBounds(stroke, canvas.camera).clipped(surface.width, surface.height);
         dirty.include(preview);
+        auto kind = renderCanvas(dirty);
         if (ui.overChrome(dirty)) overlay();
-        pending.merge(livePreview ? RefreshKind::Handwrite : RefreshKind::Partial, dirty);
+        pending.merge(livePreview ? kind : RefreshKind::Partial, dirty);
     }
 
-    RectI screenBounds(const RectF& bounds) const {
+    RectI screenBounds(const RectF& bounds) const { return screenBounds(bounds, canvas.camera); }
+
+    RectI screenBounds(const RectF& bounds, const Camera& view) const {
         if (bounds.empty()) return {};
-        auto a = canvas.camera.worldToScreen(bounds.x0, bounds.y0);
-        auto b = canvas.camera.worldToScreen(bounds.x1, bounds.y1);
+        auto a = view.worldToScreen(bounds.x0, bounds.y0);
+        auto b = view.worldToScreen(bounds.x1, bounds.y1);
         return RectI{int(a.x) - 4, int(a.y) - 4, int(b.x) + 5, int(b.y) + 5}
             .clipped(surface.width, surface.height);
     }
@@ -1845,7 +1884,7 @@ private:
             dirty.include(screenBounds(canvas.eraseBatch(erasure, eraseCenters, 16.0f / canvas.camera.zoom, ui.brushErase)));
             eraseCenters.clear();
         }
-        if (!dirty.empty()) canvas.render(surface, dirty);
+        auto kind = dirty.empty() ? RefreshKind::Handwrite : renderCanvas(dirty);
 
         if (mode == Mode::Erase) {
             int cx = int(std::lround(last.x)), cy = int(std::lround(last.y));
@@ -1863,26 +1902,50 @@ private:
         }
         if (dirty.empty()) return;
         if (ui.overChrome(dirty)) overlay();
-        pending.merge(RefreshKind::Handwrite, dirty);
+        pending.merge(kind, dirty);
     }
 
     // ############################################
     // ##  Pan, pinch, repaint                   ##
     // ############################################
+    void previewNavigation(int64_t now) {
+        if (!navigationPending || now < nextPan) return;
+        if (host_ && host_->navigationReady && !host_->navigationReady()) return;
+        presentNavigation(now);
+    }
+
     void presentNavigation(int64_t now) {
         auto& cam = canvas.camera;
         int w = surface.width, h = surface.height;
-        // Pace updates to A2 (~75 ms) so the panel doesn't queue stale frames.
-        nextPan = now + 75;
+        // The platform separately checks for queued input after a slow update.
+        nextPan = now + 20;
         int dx = int(std::lround((renderedCamera.x - cam.x) * cam.zoom));
         int dy = int(std::lround((renderedCamera.y - cam.y) * cam.zoom));
+        // Moving the grid changes every screen row even for a single mark.
+        // On sparse pages keep the paper fixed until the final grayscale pass.
+        if (fixedPaperPreview && (navContentBounds.empty() ||
+                (navContentBounds.width() * cam.zoom < w * 0.65f &&
+                 navContentBounds.height() * cam.zoom < h * 0.65f))) {
+            restoreNavigationMap();
+            navigationPending = false;
+            RectI dirty = screenBounds(navContentBounds, renderedCamera);
+            dirty.include(screenBounds(navContentBounds, cam));
+            // The map paints its own background. Don't redraw the gap between
+            // it and the marks on every pan frame.
+            canvas.renderAt(surface, dirty, cam, nullptr, -1, false, false, &gestureCamera);
+            dirty.include(ui.miniMapRect().clipped(w, h));
+            paintNavigationMap();
+            renderedCamera = cam;
+            pending.merge(RefreshKind::Fast, dirty);
+            return;
+        }
+        fixedPaperPreview = false;
         if ((ui.panel != Controls::Panel::None && !selecting()) || !ui.hint.empty() || renderedCamera.zoom != cam.zoom ||
             std::abs(dx) >= w / 2 || std::abs(dy) >= h / 2) {
             navigationPending = false;
             // Skip curves and the dot grid during pinch. Draw both again on lift.
             canvas.render(surface, {0, 0, w, h}, nullptr, -1, true);
-            ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
-            miniMapVisible = true;
+            paintNavigationMap();
             if (!ui.hidden) overlay();
             pending.merge(RefreshKind::Fast, {0, 0, w, h});
             renderedCamera = cam;
@@ -1893,6 +1956,7 @@ private:
         if (!dx && !dy) return;
         const Camera target = cam;
         cam = renderedCamera;
+        restoreNavigationMap();
         // Remove the badge and toolbar before shifting pixels so they stay in place.
         if (ui.hidden && !ui.badgeHidden) {
             ui.badgeHidden = true;
@@ -1903,19 +1967,13 @@ private:
         if (ui.panel == Controls::Panel::Lasso && canvas.hasSelection())
             canvas.render(surface, selectionBox(canvas.selectionBounds()).expanded(DraftController::kWireRefreshPad),
                           nullptr, -1, renderedFast);
-        // Erase the mini-map before shifting its corner of the framebuffer.
-        if (miniMapVisible) {
-            RectI mm = ui.miniMapRect().clipped(w, h);
-            if (!mm.empty()) canvas.render(surface, mm, nullptr, -1, renderedFast);
-            miniMapVisible = false;
-        }
         auto* pixels = surface.pixels.data();
         int left = std::max(0, dx), top = std::max(0, dy);
-        for (int i = 0; i < h - std::abs(dy); ++i) {
-            int y = (dy > 0) ? (h - 1 - i) : (top + i);
-            auto* dst = pixels + y * w + left;
-            std::memmove(dst, dst - dy * w - dx, size_t(w - std::abs(dx)));
-        }
+        // A single overlapping copy also wraps pixels into the exposed
+        // columns between rows. The strip redraw below replaces those pixels.
+        auto* dst = pixels + top * w + left;
+        auto* src = pixels + (top - dy) * w + (left - dx);
+        std::memmove(dst, src, size_t(h - std::abs(dy)) * w - std::abs(dx));
         // Exposed strips must use the same pixel-aligned camera as the shifted pixels.
         cam.x -= dx / cam.zoom;
         cam.y -= dy / cam.zoom;
@@ -1928,9 +1986,8 @@ private:
         }
         renderedCamera = cam;
         cam = target;
+        paintNavigationMap();
         if (!ui.hidden) overlay();
-        ui.drawMiniMap(surface, navContentBounds, cam.visibleWorld(w, h));
-        miniMapVisible = true;
         pending.merge(RefreshKind::Fast, {0, 0, w, h});
     }
 
@@ -1950,6 +2007,11 @@ private:
             }
             setBadgeHidden(true);
             navContentBounds = canvas.contentBounds();
+            if (!continuingNavigation) {
+                fixedPaperPreview = ui.hidden && ui.hint.empty() &&
+                    (navContentBounds.empty() || (navContentBounds.width() * cam.zoom < surface.width / 2 &&
+                                                  navContentBounds.height() * cam.zoom < surface.height / 2));
+            }
             zoomUnlocked = false;
             if (navigationPending) presentNavigation(lastInput);
             renderedCamera = cam;
@@ -1964,7 +2026,7 @@ private:
             return;
         }
         float change = std::abs(distance - initialSpan);
-        if (!moved && (center - gestureStart).lengthSq() < 81.0f && change < 26.0f) return;
+        if (!moved && !zoomUnlocked && (center - gestureStart).lengthSq() < 81.0f && change < 26.0f) return;
         // A 42 px dead zone keeps ordinary two-finger pans on the memmove path.
         if (!zoomUnlocked && change >= 42.0f) zoomUnlocked = true;
         if (!zoomUnlocked) distance = initialSpan;
@@ -1982,6 +2044,7 @@ private:
     }
 
     void cancelPreview() {
+        grayInk = {};
         clearMiniMap();
         RectI dirty;
         if (mode == Mode::Ink) {
@@ -2000,13 +2063,14 @@ private:
         if (!dirty.empty()) {
             canvas.render(surface, dirty);
             if (!ui.hidden || !ui.hint.empty()) overlay();
-            pending.merge(RefreshKind::Fast, dirty);
+            pending.merge(RefreshKind::Partial, dirty);
         }
         setBadgeHidden(false);
     }
 
     void finish(bool released = false) {
         Mode done = mode;
+        if (done == Mode::Ink) flushGrayInk(lastInput);
         mode = Mode::Idle;
         clearMiniMap();
         if (done == Mode::DragItem || done == Mode::ResizeItem) {
@@ -2108,7 +2172,11 @@ private:
             canvas.finishErasure(erasure);
         }
         if (done == Mode::Ink || done == Mode::Shape) {
-            if (!stroke.points.empty()) canvas.addStroke(std::move(stroke));
+            if (!stroke.points.empty()) {
+                if (!canvas.strokeCount() && canvas.items.empty())
+                    deferredUi.include(whisperBand());
+                canvas.addStroke(std::move(stroke));
+            }
             snapped = false;
             if (done == Mode::Shape) ui.tool = art::Pen;
         }

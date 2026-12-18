@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <optional>
 
 namespace inkcanvas {
 
@@ -21,7 +22,7 @@ struct RasterizationStats {
 };
 
 // A tap on an integer coordinate must reach a pixel center even at minimum zoom.
-inline constexpr float kMinDotRadius = 0.707107f;
+inline constexpr float kMinDotRadius = 0.708f;
 
 inline float strokePointRadius(const Stroke& s, const StrokePoint& p, float zoom) {
     float w = s.base_width;
@@ -39,10 +40,103 @@ inline float strokePointRadius(const Stroke& s, const StrokePoint& p, float zoom
     return std::max(0.65f, 0.5f * w * zoom);
 }
 
+inline bool validInkPoint(Vec2 p) {
+    constexpr float maxScreen = 2 * Stroke::coordinateLimit * Camera::kMaxZoom;
+    return std::abs(p.x) <= maxScreen && std::abs(p.y) <= maxScreen;
+}
+
+inline RefreshKind inkRefresh(const Stroke& s) {
+    return s.gray || s.tool == ToolType::Highlighter || s.tool == ToolType::Pencil
+        ? RefreshKind::Partial : RefreshKind::Handwrite;
+}
+
+inline RectI inkBounds(const Stroke& s, const Camera& cam, size_t start = 0) {
+    RectI result;
+    if (!(cam.zoom > 0 && cam.zoom <= Camera::kMaxZoom) ||
+        !(s.base_width > 0 && s.base_width <= Stroke::maxWidth)) return {};
+    for (size_t i = start; i < s.points.size(); ++i) {
+        const auto& pt = s.points[i];
+        Vec2 p = cam.worldToScreen(pt.x, pt.y);
+        if (!validInkPoint(p)) return {};
+        int pad = int(std::ceil(strokePointRadius(s, pt, cam.zoom))) + 2;
+        result.include({int(p.x)-pad, int(p.y)-pad, int(p.x)+pad+1, int(p.y)+pad+1});
+    }
+    return result;
+}
+
+inline RectI rasterizeInk(Surface8& surf, const Stroke& s, const Camera& cam,
+                          const RectI* clip, const std::vector<uint32_t>& samples,
+                          size_t firstSegment = 1) {
+    RectI dirty;
+    const bool highlight = s.tool == ToolType::Highlighter;
+    const bool pencil = s.tool == ToolType::Pencil;
+    const size_t count = samples.empty() ? s.points.size() : samples.size();
+    bool drewSegment = false;
+    Vec2 a{};
+    float ra = 0;
+    const size_t start = firstSegment - 1;
+    for (size_t i = start; i < count; ++i) {
+        const auto& pt = s.points[samples.empty() ? i : samples[i]];
+        Vec2 b = cam.worldToScreen(pt.x, pt.y);
+        if (!validInkPoint(b)) return dirty;
+        float rb = strokePointRadius(s, pt, cam.zoom);
+        if (i == start) { a = b; ra = rb; continue; }
+        if (a.x == b.x && a.y == b.y) continue;
+        dirty.include(surf.drawCapsule(a.x, a.y, ra, b.x, b.y, rb,
+            highlight ? 195 : s.gray, highlight, clip, pencil));
+        drewSegment = true;
+        a = b;
+        ra = rb;
+    }
+    if (!drewSegment && count) {
+        ra = std::max(kMinDotRadius, ra);
+        dirty = surf.drawCapsule(a.x, a.y, ra, a.x, a.y, ra,
+            highlight ? 195 : s.gray, highlight, clip, pencil);
+    }
+    return dirty;
+}
+
+// During navigation collapse short, nearly straight runs in screen space.
+// Preserve corners, reversals and endpoints. The saved path is never changed.
+inline RectI rasterizeNavigationInk(Surface8& surf, const Stroke& s, const Camera& cam,
+                                    const RectI* clip, const std::vector<uint32_t>& samples) {
+    const size_t count = samples.empty() ? s.points.size() : samples.size();
+    if (count < 3) return rasterizeInk(surf, s, cam, clip, samples);
+    auto point = [&](size_t i) -> const StrokePoint& {
+        return s.points[samples.empty() ? i : samples[i]];
+    };
+    auto screen = [&](size_t i) { return cam.worldToScreen(point(i).x, point(i).y); };
+    const bool highlight = s.tool == ToolType::Highlighter;
+    const auto shade = highlight ? 195 : s.gray;
+    const float radius = strokePointRadius(s, point(0), cam.zoom);
+    RectI dirty;
+    Vec2 a = screen(0), b = screen(1);
+    if (!validInkPoint(a) || !validInkPoint(b)) return {};
+    auto emit = [&] {
+        dirty.include(surf.drawCapsule(a.x, a.y, radius, b.x, b.y, radius, shade, highlight, clip));
+        a = b;
+    };
+    for (size_t i = 2; i < count; ++i) {
+        Vec2 c = screen(i);
+        if (!validInkPoint(c)) return {};
+        const Vec2 u = b - a, v = c - b;
+        const float cross = u.x*v.y - u.y*v.x;
+        if (u.lengthSq() > 12*12 || u.x*v.x + u.y*v.y < 0 ||
+            cross*cross > 0.64f * (c-a).lengthSq()) emit();
+        b = c;
+    }
+    emit();
+    return dirty;
+}
+
 inline RectI rasterizeStroke(Surface8& surf, const Stroke& s, const Camera& cam,
                              const RectI* clip = nullptr, bool fastDraft = false) {
     RectI dirty;
     if (s.points.empty()) return dirty;
+    if (s.polyline && fastDraft) return rasterizeNavigationInk(surf, s, cam, clip, s.samples);
+    if (s.polyline) return rasterizeInk(surf, s, cam, clip, s.samples);
+    for (const auto& p : s.points)
+        if (!validInkPoint(cam.worldToScreen(p.x, p.y))) return {};
     const bool mult = (s.tool == ToolType::Highlighter);
     const bool textured = (s.tool == ToolType::Pencil) && !fastDraft;
     const uint8_t gray = mult ? 195 : s.gray;
@@ -221,6 +315,19 @@ inline RectI rasterizeStrokeBounded(Surface8& surf, const Stroke& s, const Camer
     if (stats) *stats = {0, 0, s.points.size(), false};
 
     const size_t sourcePoints = s.points.size();
+    if (!(cam.zoom > 0 && cam.zoom <= Camera::kMaxZoom) ||
+        !(s.base_width > 0 && s.base_width <= Stroke::maxWidth) ||
+        (clip && clip->clipped(surf.width, surf.height).empty())) return {};
+    const size_t targetPoints = std::min(limits.maxSegments + 1, limits.maxInputPoints);
+    if (s.polyline && sourcePoints > targetPoints) {
+        std::vector<uint32_t> temporary;
+        const bool cached = targetPoints == Stroke::pointBudget && !s.samples.empty();
+        if (!cached) s.prepareSamples(temporary, targetPoints);
+        const auto& indices = cached ? s.samples : temporary;
+        if (stats) *stats = {indices.size(), indices.size()-1, sourcePoints, true};
+        if (fastDraft) return rasterizeNavigationInk(surf, s, cam, clip, indices);
+        return rasterizeInk(surf, s, cam, clip, indices);
+    }
     if (sourcePoints <= limits.maxInputPoints &&
         (sourcePoints == 0 || sourcePoints - 1 <= limits.maxSegments)) {
         if (stats) {
@@ -231,10 +338,10 @@ inline RectI rasterizeStrokeBounded(Surface8& surf, const Stroke& s, const Camer
     }
     if (sourcePoints == 0) return {};
 
-    const size_t targetPoints = std::min(limits.maxSegments + 1, limits.maxInputPoints);
     const size_t step = std::max<size_t>(1,
         (sourcePoints - 1 + targetPoints - 2) / (targetPoints - 1));
     Stroke bounded;
+    bounded.polyline = false;
     bounded.id = s.id;
     bounded.layer_id = s.layer_id;
     bounded.tool = s.tool;

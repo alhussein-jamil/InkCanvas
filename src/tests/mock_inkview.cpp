@@ -19,6 +19,9 @@ static int g_handwrite_calls = 0;
 static int g_fast_calls = 0;
 static int g_async_a2_calls = 0;
 static int g_partial_calls = 0;
+static int g_pending_events = 0;
+static bool panelBusy = false;
+static long long g_a2_pixels = 0;
 static int g_full_calls = 0;
 static int g_orient = 0;
 static int edgeFlags[2] = {1, 3};
@@ -56,9 +59,16 @@ void PartialUpdateHandwrite(int, int, int, int) { ++g_handwrite_calls; g_inA2 = 
 void DynamicUpdateA2(int, int, int, int) { ++g_fast_calls; g_inA2 = true; }
 void DynamicUpdateBW(int, int, int, int) { ++g_fast_calls; g_inA2 = false; }
 void DynamicUpdate(int, int, int, int) { ++g_fast_calls; g_inA2 = false; }
-void PartialUpdate(int, int, int, int) { ++g_partial_calls; g_inA2 = false; }
+static int missingX = -1, missingY = -1;
+static bool restoredPixel = false;
+void PartialUpdate(int x, int y, int w, int h) {
+    ++g_partial_calls;
+    g_inA2 = false;
+    if (missingX >= x && missingX < x+w && missingY >= y && missingY < y+h)
+        restoredPixel = g_fb_mem[missingY*stride+missingX] == 0;
+}
 void FullUpdate() { ++g_full_calls; g_inA2 = false; }
-void UpdateEx(int, int, int, int, int flags) {
+void UpdateEx(int, int, int width, int height, int flags) {
     if (flags == (1 << 24)) {
         ++g_handwrite_calls;
         g_inA2 = false;
@@ -67,10 +77,13 @@ void UpdateEx(int, int, int, int, int flags) {
     assert(flags == ((1 << 18) | (g_inA2 ? 4 : 6)));
     ++g_fast_calls;
     ++g_async_a2_calls;
+    g_a2_pixels += static_cast<long long>(width) * height;
     g_inA2 = true;
 }
 void ExitUpdateA2() { if (g_inA2) FullUpdate(); }
 int IsInA2Update() { return g_inA2; }
+int IsUpdateInProcess() { return panelBusy; }
+int PendingHwEventsCount() { return g_pending_events; }
 
 unsigned int GetTouchContainerLength(unsigned int) { return g_batchedDown ? 2 : 1; }
 IvPointer* GetTouchSection(unsigned int, unsigned int section) {
@@ -97,7 +110,13 @@ void InkViewMain(IvHandler handler) {
     assert(handler != nullptr);
     handler(kEvtInit, 0, 0);
     handler(kEvtShow, 0, 0);
-    assert(g_full_calls >= 1);
+    assert(g_full_calls == 1 && g_partial_calls == 0);
+    handler(kEvtRepaint, 0, 0);
+    assert(g_full_calls == 1 && g_partial_calls == 0);
+    g_fb_mem[42 * stride + 50] ^= 255;
+    handler(kEvtRepaint, 0, 0);
+    assert(g_full_calls == 1 && g_partial_calls == 1);
+    assert(g_fb_mem[42 * stride + 50] == 255);
     assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
 
     // A reset may arrive as a non-empty inactive single-pointer frame.  A
@@ -195,6 +214,30 @@ void InkViewMain(IvHandler handler) {
             if (g_fb_mem[y * stride + x] < 50) ++palm_ink;
     assert(ink_pixels > 50 && palm_ink == 0);
 
+    // Simulate a missed panel transition. The task framebuffer still holds
+    // black ink, so only a new update covering this pixel can restore it.
+    for (int y = 475; y < 515 && missingX < 0; ++y)
+        for (int x = 480; x < 580; ++x)
+            if (g_fb_mem[y*stride+x] == 0) { missingX = x; missingY = y; break; }
+    assert(missingX >= 0);
+    for (int x : {610, 645}) {
+        auto& next = g_mt_frame[0];
+        next.active = true;
+        next.x = x;
+        next.y = 540;
+        next.devtype = 2;
+        next.tools = 1;
+        next.pressure = 2000;
+        handler(kEvtMtSync, 0, 0);
+    }
+    g_mt_frame[0] = {};
+    handler(kEvtMtSync, 0, 0);
+    assert(!restoredPixel);
+    usleep(240000);
+    g_timer();
+    assert(restoredPixel);
+    std::puts("[QEMU-ARM PASS] Earlier black ink refreshed after a second stroke");
+
     // Tap the tool button on the right edge.
     int updatesBeforeTap = g_fast_calls + g_partial_calls;
     std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
@@ -253,7 +296,47 @@ void InkViewMain(IvHandler handler) {
         swipe(2, 200, true);
         swipe(kH - 2, kH - 200, false);
     }
-    handler(kEvtKeyPress, 23, 0);
+    // Select pencil, retrace the same line and let the display settle.
+    finger(0, kW - 57, penSlotY);
+    handler(kEvtMtSync, 0, 0);
+    lift();
+    finger(0, 635, 810);
+    handler(kEvtMtSync, 0, 0);
+    lift();
+    const int beforePencil = g_partial_calls;
+    const int beforeInk = g_handwrite_calls;
+    for (int x : {400, 550, 700, 550, 400}) {
+        auto& pen = g_mt_frame[0];
+        pen.active = true;
+        pen.devtype = 2;
+        pen.tools = 1;
+        pen.pressure = 3000;
+        pen.x = x;
+        pen.y = 250;
+        usleep(10000);
+        handler(kEvtMtSync, 0, 0);
+        assert(g_partial_calls == beforePencil && !g_inA2);
+    }
+    assert(g_handwrite_calls > beforeInk);
+    // Inspect the old pen button and brush controls before lift, while DU is active.
+    for (int y : {penSlotY, 810}) {
+        int begin = y == penSlotY ? kW - 80 : 380;
+        int end = y == penSlotY ? kW - 30 : 890;
+        for (int x = begin; x < end; ++x)
+            assert(g_fb_mem[y * stride + x] == 255);
+    }
+    lift();
+    int afterLift = g_partial_calls;
+    usleep(500000);
+    g_timer();
+    assert(g_partial_calls == afterLift + 1);
+    int gray = 0;
+    for (int x = 405; x < 695; ++x) {
+        auto value = g_fb_mem[250 * stride + x];
+        gray += value > 0 && value < 255;
+    }
+    assert(gray > 0);
+    std::printf("[QEMU-ARM PASS] Pencil retrace, no grayscale calls during motion, %d gray pixels after idle\n", gray);
 
     // Two-finger pan must use nonblocking A2 for entry and subsequent frames.
     const int asyncBeforePan = g_async_a2_calls;
@@ -262,10 +345,25 @@ void InkViewMain(IvHandler handler) {
         finger(0, 500 + i * 20, 900);
         finger(1, 800 + i * 20, 900);
         assert(handler(kEvtMtSync, 0, 0) == 0);
-        if (i == 3) usleep(85 * 1000);
+        if (i == 3) {
+            g_pending_events = 5;
+            usleep(30 * 1000);
+        }
+        if (i == 4) {
+            assert(g_async_a2_calls == asyncBeforePan + 1);
+            g_pending_events = 0;
+            panelBusy = true;
+        }
+        if (i == 5) {
+            assert(g_async_a2_calls == asyncBeforePan + 1);
+            panelBusy = false;
+        }
     }
     assert(g_async_a2_calls >= asyncBeforePan + 2 && g_inA2);
     assert(g_fast_calls - fastBeforePan == g_async_a2_calls - asyncBeforePan);
+    assert(g_a2_pixels < static_cast<long long>(kW) * kH * g_async_a2_calls);
+    std::printf("[QEMU-ARM PASS] Pan preview area %lld of %lld pixels\n", g_a2_pixels,
+                static_cast<long long>(kW) * kH * g_async_a2_calls);
     const int partialBeforeLift = g_partial_calls;
     lift();
     assert(g_partial_calls > partialBeforeLift && !g_inA2);
@@ -304,6 +402,7 @@ void InkViewMain(IvHandler handler) {
         swipe(kH - 2, kH - 200, false);
     }
 
+    assert(g_full_calls == 1);
     handler(kEvtExit, 0, 0);
     assert(attachments == 0 && edgeFlags[0] == 1 && edgeFlags[1] == 3);
 

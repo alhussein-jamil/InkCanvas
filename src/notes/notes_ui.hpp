@@ -69,6 +69,8 @@ public:
         DocumentToggleLayerVisible,
         DocumentToggleLayerLocked,
         DocumentOpen,
+        DocumentLayerPrev,
+        DocumentLayerNext,
         // Leave room between action ranges for rows from long lists.
         File = 200,
         Note = 1000,
@@ -94,6 +96,8 @@ public:
     };
 
     Panel panel = Panel::None;
+    size_t pageNumber = 1, pageCount = 1, layerNumber = 1, layerCount = 1;
+    bool layerVisible = true, layerLocked = false;
 
     struct NoteRow {
         std::string id, title, meta;
@@ -215,6 +219,8 @@ public:
             case DocumentAddLayer:  return "Add layer";
             case DocumentToggleLayerVisible: return "Toggle active layer visibility";
             case DocumentToggleLayerLocked: return "Toggle active layer lock";
+            case DocumentLayerPrev: return "Previous layer";
+            case DocumentLayerNext: return "Next layer";
             case DocumentOpen:      return "Pages and layers";
             default:                return nullptr;
         }
@@ -268,7 +274,7 @@ public:
             case Panel::Menu:        return {486, notesDepth()};
             case Panel::Images:      return {500, imagesDepth()};
             case Panel::ConfirmExit: return {320, 204};
-            case Panel::Document:    return {520, 124};
+            case Panel::Document:    return {470, 302};
             default:                 return {};
         }
     }
@@ -300,6 +306,7 @@ public:
     }
 
     bool overChrome(const RectI& r) const {
+        if (!hint.empty() && !r.empty() && r.y0 < hintBandHeight()) return true;
         RectI c = chromeRect(panel);
         return !r.empty() && !c.empty() && r.x0 < c.x1 && c.x0 < r.x1 && r.y0 < c.y1 && c.y0 < r.y1;
     }
@@ -354,14 +361,24 @@ public:
     }
 
     RectI miniMapRect() const {
-        return layout.topRect({layout.span - 168, 28, layout.span - 24, 212}).expanded(8);
+        return layout.topRect({layout.span - 168, 28, layout.span - 24, 256}).expanded(8);
     }
 
-    void drawMiniMap(Surface8& s, const RectF& content, const RectF& view) const {
+    void drawMiniMap(Surface8& s, const RectF& content, const Camera& camera) const {
+        const auto view = camera.visibleWorld(s.width, s.height);
         RectI mr = layout.topRect({layout.span - 164, 32, layout.span - 28, 208});
         if (mr.empty()) return;
         s.fillRect(mr.x0, mr.y0, mr.x1, mr.y1, 255);
         s.strokeRect(mr.x0, mr.y0, mr.x1, mr.y1, std::max(1, layout.px(2)), 60);
+
+        const auto percent = std::to_string(int(std::round(camera.zoom * 100))) + "%";
+        s.fillRect(mr.x0, mr.y1, mr.x1, layout.topY(252), 0);
+        int xLabel = layout.span - 96 - measure(percent) / 2;
+        for (char ch : percent) {
+            const int i = glyph(ch);
+            letters.draw(s, layout.x(xLabel), layout.topY(214), i, true);
+            xLabel += art::advance[i];
+        }
 
         RectF world = view;
         if (!content.empty()) world.include(content);
@@ -685,17 +702,22 @@ private:
 
         } else if (panel == Panel::Document) {
             int c = w / 2;
-            floatingCard(s, {c - 520, cardBottom - 124, c + 520, cardBottom});
-            int cy = cardBottom - 62;
-            const int actions[6] = {
-                DocumentPagePrev, DocumentAddPage, DocumentPageNext,
-                DocumentAddLayer, DocumentToggleLayerVisible, DocumentToggleLayerLocked
+            floatingCard(s, {c - 470, cardBottom - 302, c + 470, cardBottom});
+            auto row = [&](int y, const std::string& title, size_t index, size_t count,
+                           int prev, int next, int add) {
+                button(s, c - 384, y, 120, prev, "<");
+                label(s, c - 134, y, title + " " + std::to_string(index) + " / " + std::to_string(count));
+                button(s, c + 108, y, 120, next, ">");
+                button(s, c + 312, y, 258, add, "Add " + title);
             };
-            const char* labels[6] = {"< Page", "Add page", "Page >", "Add layer", "Visible", "Locked"};
-            for (int i = 0; i < 6; ++i) {
-                int bx = c - 450 + i * 180;
-                button(s, bx, cy, 158, actions[i], labels[i]);
-            }
+            row(cardBottom - 248, "Page", pageNumber, pageCount,
+                DocumentPagePrev, DocumentPageNext, DocumentAddPage);
+            row(cardBottom - 152, "Layer", layerNumber, layerCount,
+                DocumentLayerPrev, DocumentLayerNext, DocumentAddLayer);
+            button(s, c - 222, cardBottom - 56, 430, DocumentToggleLayerVisible,
+                   layerVisible ? "Hide layer" : "Show layer", !layerVisible);
+            button(s, c + 222, cardBottom - 56, 430, DocumentToggleLayerLocked,
+                   layerLocked ? "Unlock layer" : "Lock layer", layerLocked);
 
         } else if (panel == Panel::Insert) {
             int c = w / 2;

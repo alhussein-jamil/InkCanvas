@@ -101,8 +101,10 @@ struct InkViewAPI {
     void (*UpdateEx)(int, int, int, int, int) = nullptr;
     void (*ExitUpdateA2)() = nullptr;
     int  (*IsInA2Update)() = nullptr;
+    int  (*IsUpdateInProcess)() = nullptr;
 
     // Touch and stylus
+    int (*PendingHwEventsCount)() = nullptr;
     IvPointer* (*GetTouchInfoI)(unsigned int) = nullptr;
     unsigned int (*GetTouchContainerLength)(unsigned int) = nullptr;
     IvPointer* (*GetTouchSection)(unsigned int, unsigned int) = nullptr;
@@ -152,7 +154,9 @@ struct InkViewAPI {
         sym(UpdateEx, "UpdateEx");
         sym(ExitUpdateA2, "ExitUpdateA2");
         sym(IsInA2Update, "IsInA2Update");
+        sym(IsUpdateInProcess, "IsUpdateInProcess");
 
+        sym(PendingHwEventsCount, "PendingHwEventsCount");
         sym(GetTouchInfoI, "GetTouchInfoI");
         sym(GetTouchContainerLength, "GetTouchContainerLength");
         sym(GetTouchSection, "GetTouchSection");
@@ -204,7 +208,7 @@ struct InkViewAPI {
         if (w <= 0 || h <= 0) return;
         if (UpdateEx && DynamicUpdateA2 && IsInA2Update) {
             // DynamicUpdateA2 is UpdateEx(UPD_NOREFRESH | UPD_WAIT_BEFORE | A2/A2IN) in
-            // SDK 6.11. Skip UPD_WAIT_BEFORE so a full-screen pan frame never blocks input.
+            // SDK 6.11. Omit UPD_WAIT_BEFORE and pace previews in ScreenUpdates.
             constexpr int a2 = 4, enterA2 = 6, kUpdNoRefresh = 0x40000;
             UpdateEx(x, y, w, h, kUpdNoRefresh | (inA2() ? a2 : enterA2));
         } else if (DynamicUpdateA2) {
