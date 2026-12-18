@@ -7,55 +7,26 @@
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace inkcanvas {
 
-enum class SupportedImportKind : uint8_t {
-    Unknown = 0,
-    ImagePng = 1,
-    ImageJpeg = 2,
-    ImageBmp = 3,
-    InkCanvasNote = 4,
-    InkCanvasDocument = 5,
-    PdfForAnnotation = 6,
-};
+enum class ImportKind { Unknown, Image, Page, Notebook, PdfReference };
 
-struct SupportedImportProbe {
-    SupportedImportKind kind = SupportedImportKind::Unknown;
-    std::string extension;
-    bool supported = false;
-    bool layoutImport = false;
-};
-
-inline SupportedImportProbe probeSupportedImport(const std::string& path) {
-    SupportedImportProbe result;
+inline ImportKind classifyImport(std::string_view path) {
     auto dot = path.rfind('.');
-    if (dot == std::string::npos) return result;
-    result.extension = path.substr(dot + 1);
-    std::transform(result.extension.begin(), result.extension.end(), result.extension.begin(),
+    if (dot == std::string_view::npos || path.find('/', dot) != std::string_view::npos)
+        return ImportKind::Unknown;
+    std::string extension(path.substr(dot + 1));
+    std::transform(extension.begin(), extension.end(), extension.begin(),
                    [](unsigned char c) { return char(std::tolower(c)); });
-    if (result.extension == "png") {
-        result.kind = SupportedImportKind::ImagePng;
-        result.supported = true;
-    } else if (result.extension == "jpg" || result.extension == "jpeg") {
-        result.kind = SupportedImportKind::ImageJpeg;
-        result.supported = true;
-    } else if (result.extension == "bmp") {
-        result.kind = SupportedImportKind::ImageBmp;
-        result.supported = true;
-    } else if (result.extension == "inkc") {
-        result.kind = SupportedImportKind::InkCanvasNote;
-        result.supported = true;
-    } else if (result.extension == "indb") {
-        result.kind = SupportedImportKind::InkCanvasDocument;
-        result.supported = true;
-    } else if (result.extension == "pdf") {
-        result.kind = SupportedImportKind::PdfForAnnotation;
-        result.supported = true;
-        result.layoutImport = false;
-    }
-    return result;
+    if (extension == "png" || extension == "jpg" || extension == "jpeg" || extension == "bmp")
+        return ImportKind::Image;
+    if (extension == "inkc") return ImportKind::Page;
+    if (extension == "indb") return ImportKind::Notebook;
+    if (extension == "pdf") return ImportKind::PdfReference;
+    return ImportKind::Unknown;
 }
 
 struct PDFAnnotationLink {

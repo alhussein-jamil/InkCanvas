@@ -25,6 +25,12 @@ struct TestDirectory {
     ~TestDirectory() { std::filesystem::remove_all(path); }
 };
 
+static Canvas loadSavedCanvas(const std::string& dir) {
+    NotebookDocument document;
+    assert(Storage::loadDocument(dir + "/notebook_1.indb", document));
+    return std::move(document.activePage()->canvas);
+}
+
 static void testSpatialIndexAndPerf() {
     Canvas c;
     auto t0 = std::chrono::steady_clock::now();
@@ -114,8 +120,7 @@ static void testDenseNavigationAtWorldEdges() {
         const float step = (fine.screenToWorld(701, 0).x - fine.screenToWorld(700, 0).x) * Camera::kMaxZoom;
         assert(std::abs(step - 1) < 0.25f);
         assert(app.forceSave());
-        Canvas saved;
-        assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", saved));
+        auto saved = loadSavedCanvas(dir.path);
         assert(saved.camera.x == cam.x && saved.findStroke(wideID));
         pan(to);
         assert(pan(from).kind == RefreshKind::Fast);
@@ -264,8 +269,7 @@ static void testLassoToolbar() {
         assert(app.canvas.items.size() == 1 && app.canvas.items.front().bitmap == backdrop);
         assert(app.canvas.findStroke(outsideId));
         assert(app.forceSave());
-        Canvas saved;
-        assert(Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
+        auto saved = loadSavedCanvas(dir);
         assert(!saved.findStroke(selectedId) && saved.findStroke(outsideId));
         assert(app.canvas.undo() && app.canvas.findStroke(selectedId));
         assert(app.canvas.items.size() == 3);
@@ -338,7 +342,8 @@ static void testLassoToolbar() {
         assert(app.canvas.items[1].scale == 1.0f);
         assert(app.canvas.findStroke(selectedId)->points.back().x == moved.points.back().x);
         assert(app.canvas.redo() && app.canvas.findStroke(selectedId)->points.back().x == scaled.points.back().x);
-        assert(app.forceSave() && Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
+        assert(app.forceSave());
+        saved = loadSavedCanvas(dir);
         assert(saved.findStroke(selectedId)->base_width == scaled.base_width);
         assert(std::abs(saved.items[1].scale - scale) < 0.001f);
         assert(saved.items[2].text == "Note" && std::abs(saved.items[2].scale - scale) < 0.001f);
@@ -485,8 +490,7 @@ static void testCancellationInvariantAndErasureRollback() {
     suspended.onPointerFrame({finger(0, {400, 500}, 170), finger(1, {600, 500}, 170)}, 170);
     suspended.onPointerFrame({finger(0, {350, 540}, 190), finger(1, {550, 540}, 190)}, 190);
     suspended.suspend();
-    Canvas savedAfterSuspend;
-    assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", savedAfterSuspend));
+    auto savedAfterSuspend = loadSavedCanvas(dir.path);
     assert(savedAfterSuspend.camera.x == savedCamera.x && savedAfterSuspend.camera.y == savedCamera.y &&
            savedAfterSuspend.camera.zoom == savedCamera.zoom);
 
@@ -504,13 +508,9 @@ static void testCancellationInvariantAndErasureRollback() {
            continuous.canvas.camera.zoom == continuousStart.zoom &&
            !continuous.canvas.dirty_flag);
     continuous.suspend();
-    Canvas continuousNotebook;
-    assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", continuousNotebook));
     NotebookDocument continuousDocument;
     assert(Storage::loadDocument(std::string(dir.path) + "/notebook_1.indb", continuousDocument));
-    assert(continuousNotebook.camera.x == continuousStart.x &&
-           continuousNotebook.camera.y == continuousStart.y &&
-           continuousDocument.activePage()->canvas.camera.x == continuousStart.x &&
+    assert(continuousDocument.activePage()->canvas.camera.x == continuousStart.x &&
            continuousDocument.activePage()->canvas.camera.y == continuousStart.y);
 
     InkCanvasApp draftApp;
@@ -967,8 +967,7 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     app.init(1404, 1872, dir);
     app.canvas.changeItem(0, &dc.item);
     app.forceSave();
-    Canvas loaded;
-    assert(Storage::loadNotebook(dir + "/notebook_1.inkc", loaded));
+    auto loaded = loadSavedCanvas(dir);
     assert(loaded.items.size() == 1);
     assert(Storage::exportSVG(dir + "/out.svg", loaded));
     assert(Storage::exportPNG(dir + "/out.png", app.surface));
@@ -993,8 +992,6 @@ static void testAppShellAndStylusClassifier() {
     shell.init(1404, 1872, dir);
     shell.consumeRefresh();
 
-    assert(shell.activeWorkspace() != nullptr);
-    assert(std::string(shell.activeWorkspace()->id()) == "notes");
     assert(shell.surface() != nullptr && shell.surface()->width == 1404 && shell.surface()->height == 1872);
     assert(shell.idle());
 
@@ -1101,8 +1098,8 @@ static void testNotesFlowAndCleanList() {
     assert(app.ui.notes.size() == 2);
 
     // With no readable note left, delete must start fresh without recreating the old file.
-    std::ofstream(dir + "/notebook_1.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
-    std::ofstream(dir + "/notebook_2.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
+    std::ofstream(dir + "/notebook_1.indb", std::ios::binary | std::ios::trunc).write("bad", 3);
+    std::ofstream(dir + "/notebook_2.indb", std::ios::binary | std::ios::trunc).write("bad", 3);
     if (app.ui.panel != Controls::Panel::Menu)
         assert(tapAction(art::Menu, 1550));
     int currentRow = -1;
@@ -1116,8 +1113,8 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(Controls::DeleteRow + currentRow, 1600));
     assert(tapAction(Controls::DeleteRow + currentRow, 1620));
     assert(app.forceSave());
-    assert(!std::filesystem::exists(dir + "/notebook_3.inkc"));
-    assert(std::filesystem::exists(dir + "/notebook_4.inkc"));
+    assert(!std::filesystem::exists(dir + "/notebook_3.indb"));
+    assert(std::filesystem::exists(dir + "/notebook_4.indb"));
 
     // Opening an unreadable note reports the error instead of claiming it opened.
     if (app.ui.panel != Controls::Panel::Menu)
@@ -1256,7 +1253,8 @@ static void testRobustnessAndStress() {
         a.onTick(t + 3000);
         assert(!a.ui.showWhisper);
         a.forceSave();
-        assert(fs::exists(dir + "/e2e/notebook_1.inkc"));
+        assert(fs::exists(dir + "/e2e/notebook_1.indb"));
+        assert(!fs::exists(dir + "/e2e/notebook_1.inkc"));
         assert(fs::exists(dir + "/e2e/notebook_1.thumb"));
 
         // Loop around the snapped line at y = 400.
@@ -1343,8 +1341,7 @@ static void testFailedAsyncSaveRetry() {
     assert(std::filesystem::remove(dir));
     assert(std::filesystem::create_directory(dir));
     assert(app.forceSave());
-    Canvas loaded;
-    assert(Storage::loadNotebook(dir + "/notebook_1.inkc", loaded));
+    auto loaded = loadSavedCanvas(dir);
     assert(loaded.strokeCount() == 1);
     std::puts("[PASS] Failed background save remains dirty and can be retried");
 }
@@ -1469,13 +1466,13 @@ static void testStylusTimestampRasterAndDocumentMVP() {
     NotebookDocument rejected;
     assert(!Storage::loadDocument(dir + "/corrupt.indb", rejected));
 
-    assert(probeSupportedImport("diagram.png").kind == SupportedImportKind::ImagePng);
-    assert(probeSupportedImport("diagram.JPEG").kind == SupportedImportKind::ImageJpeg);
-    assert(probeSupportedImport("scan.bmp").kind == SupportedImportKind::ImageBmp);
-    assert(probeSupportedImport("note.inkc").kind == SupportedImportKind::InkCanvasNote);
-    assert(probeSupportedImport("book.indb").kind == SupportedImportKind::InkCanvasDocument);
-    assert(probeSupportedImport("paper.pdf").kind == SupportedImportKind::PdfForAnnotation);
-    assert(!probeSupportedImport("archive.zip").supported);
+    for (auto file : {"diagram.png", "diagram.JPEG", "scan.bmp"})
+        assert(classifyImport(file) == ImportKind::Image);
+    assert(classifyImport("note.inkc") == ImportKind::Page);
+    assert(classifyImport("folder/book.indb") == ImportKind::Notebook);
+    assert(classifyImport("paper.pdf") == ImportKind::PdfReference);
+    assert(classifyImport("archive.zip") == ImportKind::Unknown);
+    assert(classifyImport("folder.pdf/README") == ImportKind::Unknown);
 
     std::puts("[PASS] Stylus timestamps/tilt/tool classification, bounded rasterization and notebook MVP");
 }
@@ -1512,10 +1509,11 @@ static void testAuditInvariants() {
     // Don't write new metadata if the note couldn't be saved.
     {
         AsyncSaver saver;
-        Storage::NotebookSnapshot invalid;
-        invalid.valid = false;
+        Storage::DocumentSnapshot invalid;
+        invalid.pages.push_back({1, "Page 1", {}});
+        invalid.pages.front().note.valid = false;
         std::string marker = std::string(temp.path) + "/should_not_exist";
-        saver.enqueue(std::string(temp.path) + "/bad.inkc", invalid, "", {{marker, "1"}});
+        saver.enqueue(std::string(temp.path) + "/bad.indb", std::move(invalid), "", {{marker, "1"}});
         saver.flush();
         assert(saver.takeFailure());
         assert(!std::filesystem::exists(marker));
@@ -1811,12 +1809,24 @@ static void testStableInkShade() {
     auto upgraded = Storage::serializeSnapshot(Storage::snapshot(loaded));
     assert(upgraded[4] == 5 && Storage::parseNotebook(upgraded, loaded, true));
 
-    Canvas legacy;
-    line.polyline = false;
-    legacy.addStroke(line);
-    legacy.addStroke(line);
-    auto old = Storage::serializeSnapshot(Storage::snapshot(legacy));
-    assert(old[4] == 1 && Storage::parseNotebook(old, loaded, true));
+    std::string old = "INKC";
+    auto put = [&](const auto& value) {
+        old.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    put(uint32_t{1});
+    put(0.0f); put(0.0f); put(1.0f);
+    put(uint8_t(TemplateType::Blank));
+    put(uint32_t{0}); // Bookmarks.
+    put(uint32_t{2}); // Strokes.
+    for (uint32_t id : {1u, 2u}) {
+        put(id);
+        put(uint8_t(line.tool)); put(line.gray); put(line.base_width);
+        put(uint32_t(line.points.size()));
+        for (const auto& p : line.points) {
+            put(p.x); put(p.y); put(p.pressure); put(p.dt_ms);
+        }
+    }
+    assert(Storage::parseNotebook(old, loaded, true));
     loaded.render(image, full);
     assert(pixel(80, 60) == 160);
     loaded.addStroke(cross);
@@ -1824,6 +1834,16 @@ static void testStableInkShade() {
     assert(Storage::parseNotebook(mixed, loaded, true));
     loaded.render(image, full);
     assert(pixel(80, 60) == 160 && !loaded.findStroke(1)->polyline);
+
+    old[4] = 2;
+    put(uint32_t{1}); // Items.
+    put(100.0f); put(100.0f); put(1.0f);
+    put(uint32_t{7});
+    old += "[S]text";
+    assert(Storage::parseNotebook(old, loaded, true) && loaded.items.front().text == "text");
+    loaded.items.front().text = "[S]text";
+    const auto current = Storage::serializeSnapshot(Storage::snapshot(loaded));
+    assert(Storage::parseNotebook(current, loaded, true) && loaded.items.front().text == "[S]text");
 
     Canvas cuts;
     cross.layer_id = cuts.addLayer("Upper");
@@ -2005,11 +2025,44 @@ static void testNotebookWorkspace() {
     assert(persisted.pages[0].canvas.strokeCount() == 1);
     assert(persisted.pages[1].canvas.layerLocked(2));
 
-    // A readable single-page mirror cannot replace a damaged multi-page file.
+    // An older active-page copy must not replace a damaged multi-page file.
+    assert(Storage::saveNotebook(dir+"/notebook_1.inkc", persisted.pages[0].canvas));
     std::ofstream(dir+"/notebook_1.indb", std::ios::trunc) << "damaged";
     assert(!Storage::openBoard(dir+"/notebook_1", persisted));
     assert(persisted.pageCount() == 3);
     std::puts("[PASS] Notebook panel, layer visibility, board switching and empty-page persistence");
+}
+
+static void testStandaloneMigration() {
+    namespace fs = std::filesystem;
+    TestDirectory temp;
+    const std::string base = std::string(temp.path) + "/notebook_1";
+    Canvas page;
+    Stroke line;
+    line.points = {{5, 5}, {20, 20}};
+    page.addStroke(line);
+    assert(Storage::saveNotebook(base + ".inkc", page));
+    std::string original;
+    assert(Storage::readFile(base + ".inkc", original, 4096));
+    InkCanvasApp app;
+    app.init(1404, 1872, temp.path);
+    assert(app.canvas.strokeCount() == 1);
+    app.canvas.addStroke(line);
+    assert(app.forceSave() && loadSavedCanvas(temp.path).strokeCount() == 2);
+    std::string remaining;
+    assert(Storage::readFile(base + ".inkc", remaining, 4096) && remaining == original);
+    assert(Storage::listNotebooks(temp.path) == std::vector<std::string>{"notebook_1"});
+
+    fs::remove(base + ".inkc");
+    fs::create_directory(base + ".inkc");
+    std::ofstream(base + ".inkc/blocked") << "leave alone";
+    assert(!Storage::deleteNotebook(temp.path, "notebook_1") && fs::exists(base + ".indb"));
+    fs::remove(base + ".inkc/blocked");
+    fs::remove(base + ".inkc");
+    assert(Storage::saveNotebook(base + ".inkc", page));
+    assert(Storage::deleteNotebook(temp.path, "notebook_1"));
+    assert(Storage::listNotebooks(temp.path).empty());
+    std::puts("[PASS] Standalone note migration, original bytes and safe deletion");
 }
 
 static void testDocumentHistoryAndFailure() {
@@ -2298,6 +2351,7 @@ int main() {
     testDamageAndInkTail();
     testNotebookWorkspace();
     testDocumentHistoryAndFailure();
+    testStandaloneMigration();
     testStableInkShade();
     testLiveInk();
     testSpatialIndexAndPerf();

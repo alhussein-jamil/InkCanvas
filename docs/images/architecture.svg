@@ -39,6 +39,6 @@
 
   <rect x="28" y="194" width="904" height="44" rx="8" fill="#ffffff" stroke="#cccccc" stroke-width="1.5"/>
   <text x="480" y="221" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#333333">
-    Atomic saves (.inkc v1/v2) · Vector PDF and SVG, grayscale PNG · Loads libinkview.so on startup with dlopen
+    Atomic notebook saves (.indb) · Vector PDF and SVG, grayscale PNG · Loads libinkview.so with dlopen
   </text>
 </svg>

@@ -44,7 +44,6 @@ constexpr int kEvtMtSync       = 39;
 constexpr int kEvtRepaint      = 43;
 constexpr int kEvtPointerDrag  = 44;
 constexpr int kEvtPointerCancel = 45;
-constexpr int kEvtPointer      = 61;
 constexpr int kEvtControlPanelAboutToOpen = 94;
 constexpr int kEvtForeground   = 151;
 constexpr int kEvtBackground   = 152;
@@ -57,7 +56,6 @@ using IvTimerProc = void (*)();
 struct InkViewCapabilities {
     bool multiTouch = false;
     bool touchSections = false;
-    bool singlePointerFallback = false;
     bool pressure = false;
     bool tilt = false;
     bool hardwareTimestampField = false;
@@ -85,8 +83,6 @@ struct InkViewAPI {
     void (*CloseApp)() = nullptr;
     int  (*ScreenWidth)() = nullptr;
     int  (*ScreenHeight)() = nullptr;
-    int  (*GetOrientation)() = nullptr;
-    void (*SetOrientation)(int) = nullptr;
     int  (*GetCurrentTask)() = nullptr;
     IvCanvas* (*GetTaskFramebuffer)(int) = nullptr;
     void (*ReleaseTaskFramebuffer)(IvCanvas*) = nullptr;
@@ -109,10 +105,7 @@ struct InkViewAPI {
     unsigned int (*GetTouchContainerLength)(unsigned int) = nullptr;
     IvPointer* (*GetTouchSection)(unsigned int, unsigned int) = nullptr;
 
-    // Timers & power
-    void (*SetHardTimer)(const char*, IvTimerProc, int) = nullptr;
     void (*SetWeakTimer)(const char*, IvTimerProc, int) = nullptr;
-    int  (*TouchScreenEnable)(bool) = nullptr;
 
     bool load() {
         handle = dlopen("libinkview.so", RTLD_LAZY | RTLD_GLOBAL);
@@ -139,8 +132,6 @@ struct InkViewAPI {
         sym(CloseApp, "CloseApp");
         sym(ScreenWidth, "ScreenWidth");
         sym(ScreenHeight, "ScreenHeight");
-        sym(GetOrientation, "GetOrientation");
-        sym(SetOrientation, "SetOrientation");
         sym(GetCurrentTask, "GetCurrentTask");
         sym(GetTaskFramebuffer, "GetTaskFramebuffer");
         sym(ReleaseTaskFramebuffer, "ReleaseTaskFramebuffer");
@@ -161,18 +152,11 @@ struct InkViewAPI {
         sym(GetTouchContainerLength, "GetTouchContainerLength");
         sym(GetTouchSection, "GetTouchSection");
 
-        sym(SetHardTimer, "SetHardTimer");
         sym(SetWeakTimer, "SetWeakTimer");
-        sym(TouchScreenEnable, "TouchScreenEnable");
 
         capabilities.touchSections = GetTouchContainerLength != nullptr && GetTouchSection != nullptr;
-        capabilities.multiTouch = GetTouchContainerLength != nullptr ||
-                                  GetTouchInfoI != nullptr;
-        capabilities.singlePointerFallback = GetTouchInfoI != nullptr ||
-                                            (GetTouchContainerLength != nullptr &&
-                                             GetTouchSection != nullptr);
-        capabilities.pressure = GetTouchContainerLength != nullptr ||
-                                GetTouchInfoI != nullptr;
+        capabilities.multiTouch = capabilities.touchSections || GetTouchInfoI != nullptr;
+        capabilities.pressure = capabilities.multiTouch;
         capabilities.tilt = capabilities.pressure;
         capabilities.hardwareTimestampField = capabilities.pressure;
         capabilities.handwriteUpdate = PartialUpdateHandwrite != nullptr ||

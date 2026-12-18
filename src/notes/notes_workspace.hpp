@@ -32,15 +32,12 @@ public:
     Surface8 surface;
     Controls ui;
 
-    const char* id() const override { return "notes"; }
-
     void setNativeTextAvailable(bool available) override {
         ui.nativeText = available;
     }
 
     const Surface8& framebuffer() const override { return surface; }
     const std::vector<NativeLabel>& nativeLabels() const override { return ui.nativeLabels; }
-    int uiPx(int units) const override { return ui.layout.px(units); }
 
     void onTextInput(int prompt_id, const std::string& value, bool accepted) override {
         if (prompt_id == PromptCanvasLabel) {
@@ -269,7 +266,7 @@ public:
         }
     }
 
-    void rebuildFull(RefreshKind kind = RefreshKind::Partial) override {
+    void rebuildFull(RefreshKind kind = RefreshKind::Partial) {
         if (mode == Mode::LassoDrag) {
             lasso.cached = false;
             lasso.painted = {};
@@ -686,7 +683,6 @@ private:
         }
     } lasso;
 
-    std::string path() const { return data + "/" + current + ".inkc"; }
     std::string thumbPath() const { return data + "/" + current + ".thumb"; }
     std::string documentPath() const { return data + "/" + current + ".indb"; }
     bool placing() const { return ui.panel == Controls::Panel::Place && draft.active; }
@@ -718,8 +714,7 @@ private:
             texts.push_back({data + "/digitizer", "1"});
             rememberPen = false;
         }
-        saver.enqueueDocument(documentPath(), path(), withDocument(Storage::snapshotDocument),
-                              thumbPath(), std::move(texts));
+        saver.enqueue(documentPath(), withDocument(Storage::snapshotDocument), thumbPath(), std::move(texts));
         saved = true;
         canvas.dirty_flag = document.dirty = false;
     }
@@ -969,7 +964,7 @@ private:
         }
         NotebookDocument next;
         next.activePage()->canvas.bg_template = canvas.bg_template;
-        if (!Storage::saveNotebook(data + "/" + name + ".inkc", next.activePage()->canvas)) {
+        if (!Storage::saveDocument(data + "/" + name + ".indb", next)) {
             ui.hint = "Could not create note.";
             return false;
         }
@@ -1002,7 +997,7 @@ private:
             for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
                 if (ui.files.size() >= 1000) break;
                 auto p = it->path();
-                if (!probeSupportedImport(p.string()).supported) continue;
+                if (classifyImport(p.native()) == ImportKind::Unknown) continue;
                 std::error_code err;
                 if (it->is_regular_file(err))
                     ui.files.push_back({dir.filename().string() + " / " + p.filename().string(), p.string()});
@@ -1233,14 +1228,12 @@ private:
                     rebuildFull(RefreshKind::Fast);
                     flushNow();
                 }
-                SupportedImportProbe probe = probeSupportedImport(ui.files[idx].path);
-                if (probe.kind == SupportedImportKind::ImagePng ||
-                    probe.kind == SupportedImportKind::ImageJpeg ||
-                    probe.kind == SupportedImportKind::ImageBmp) {
+                const auto kind = classifyImport(ui.files[idx].path);
+                if (kind == ImportKind::Image) {
                     auto img = importImage(ui.files[idx].path);
                     if (img) startDraft({{}, 1.0f, {}, img}, canvas.items.size());
                     else ui.hint = "Could not open the image. Try a smaller PNG, JPG or BMP.";
-                } else if (probe.kind == SupportedImportKind::InkCanvasNote) {
+                } else if (kind == ImportKind::Page) {
                     Canvas imported;
                     if (Storage::loadNotebook(ui.files[idx].path, imported)) {
                         std::string name = ui.files[idx].name;
@@ -1253,7 +1246,7 @@ private:
                     } else {
                         ui.hint = "Could not read the .inkc note.";
                     }
-                } else if (probe.kind == SupportedImportKind::InkCanvasDocument) {
+                } else if (kind == ImportKind::Notebook) {
                     NotebookDocument imported;
                     if (Storage::loadDocument(ui.files[idx].path, imported)) {
                         if (!forceSave()) return;
@@ -1263,7 +1256,7 @@ private:
                     } else {
                         ui.hint = "Could not read the .indb document.";
                     }
-                } else if (probe.kind == SupportedImportKind::PdfForAnnotation) {
+                } else if (kind == ImportKind::PdfReference) {
                     if (withDocument([&](auto& doc) {
                             return doc.addPDFAnnotation(ui.files[idx].path, 0, doc.active + 1);
                         })) {
@@ -1296,8 +1289,10 @@ private:
                 ui.confirmDeleteId.clear();
                 bool deletingCurrent = (targetId == current);
                 saver.flush(); // Drain queued saves before deleting the file.
-                Storage::deleteNotebook(data, targetId);
-                if (deletingCurrent) openNextValidOrFallback();
+                if (!Storage::deleteNotebook(data, targetId))
+                    ui.hint = "Could not delete note.";
+                else if (deletingCurrent)
+                    openNextValidOrFallback();
                 listNotes();
                 ui.panel = Panel::Menu;
             }

@@ -556,53 +556,8 @@ public:
         return r;
     }
 
-    bool undo() {
-        if (undo_stack_.empty()) return false;
-        HistoryAction act = std::move(undo_stack_.back());
-        undo_stack_.pop_back();
-        swapHistoryItems(act);
-        if (act.kind == HistoryAction::Kind::DocumentMetadata) {
-            std::swap(layers, act.layers);
-            uint32_t currentActive = activeLayerId;
-            activeLayerId = act.activeLayer;
-            act.activeLayer = currentActive;
-            swapLayerAssignments(act);
-        } else if (act.kind == HistoryAction::Kind::AddStrokes) {
-            for (const auto& s : act.strokes) removeStrokeInternal(s.id);
-        } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
-            for (const auto& s : act.fragments) removeStrokeInternal(s.id);
-            for (const auto& s : act.strokes) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::TransformStrokes) {
-            swapTransformedStrokes(act.strokes);
-        }
-        redo_stack_.push_back(std::move(act));
-        dirty_flag = true;
-        return true;
-    }
-
-    bool redo() {
-        if (redo_stack_.empty()) return false;
-        HistoryAction act = std::move(redo_stack_.back());
-        redo_stack_.pop_back();
-        swapHistoryItems(act);
-        if (act.kind == HistoryAction::Kind::DocumentMetadata) {
-            std::swap(layers, act.layers);
-            uint32_t currentActive = activeLayerId;
-            activeLayerId = act.activeLayer;
-            act.activeLayer = currentActive;
-            swapLayerAssignments(act);
-        } else if (act.kind == HistoryAction::Kind::AddStrokes) {
-            for (const auto& s : act.strokes) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
-            for (const auto& s : act.strokes) removeStrokeInternal(s.id);
-            for (const auto& s : act.fragments) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::TransformStrokes) {
-            swapTransformedStrokes(act.strokes);
-        }
-        undo_stack_.push_back(std::move(act));
-        dirty_flag = true;
-        return true;
-    }
+    bool undo() { return replayHistory(false); }
+    bool redo() { return replayHistory(true); }
 
     RectF contentBounds() const {
         if (strokeBoundsDirty_) {
@@ -717,6 +672,40 @@ public:
     }
 
 private:
+    bool replayHistory(bool redo) {
+        auto& from = redo ? redo_stack_ : undo_stack_;
+        auto& to = redo ? undo_stack_ : redo_stack_;
+        if (from.empty()) return false;
+        HistoryAction act = std::move(from.back());
+        from.pop_back();
+        swapHistoryItems(act);
+        switch (act.kind) {
+        case HistoryAction::Kind::DocumentMetadata:
+            layers.swap(act.layers);
+            std::swap(activeLayerId, act.activeLayer);
+            swapLayerAssignments(act);
+            break;
+        case HistoryAction::Kind::AddStrokes:
+            for (const auto& s : act.strokes) {
+                if (redo) restoreStrokeInternal(s);
+                else removeStrokeInternal(s.id);
+            }
+            break;
+        case HistoryAction::Kind::RemoveStrokes:
+            for (const auto& s : (redo ? act.strokes : act.fragments)) removeStrokeInternal(s.id);
+            for (const auto& s : (redo ? act.fragments : act.strokes)) restoreStrokeInternal(s);
+            break;
+        case HistoryAction::Kind::TransformStrokes:
+            swapTransformedStrokes(act.strokes);
+            break;
+        case HistoryAction::Kind::Items:
+            break;
+        }
+        to.push_back(std::move(act));
+        dirty_flag = true;
+        return true;
+    }
+
     void sortForPainting(std::vector<const Stroke*>& ink, const Stroke* active_stroke) const {
         // Highlighter stays below ordinary ink within each layer.
         auto key = [&](const Stroke* st) {

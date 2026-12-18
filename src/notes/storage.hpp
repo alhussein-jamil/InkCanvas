@@ -32,6 +32,19 @@ namespace inkcanvas {
 
 // Note files and standalone PDF, SVG and PNG exports.
 class Storage {
+    struct LegacyStrokePoint {
+        float x, y;
+        uint16_t pressure, dt_ms;
+    };
+    static_assert(sizeof(LegacyStrokePoint) == 12);
+    static_assert(sizeof(StrokePoint) == 24);
+
+    static bool validPoint(const StrokePoint& p) {
+        return saneCoord(p.x) && saneCoord(p.y) && p.pressure <= 4095 &&
+               p.tilt_x >= -9000 && p.tilt_x <= 9000 &&
+               p.tilt_y >= -9000 && p.tilt_y <= 9000 && p.timestamp_us >= 0;
+    }
+
 public:
     static constexpr uint32_t kMagic = 0x434B4E49u; // "INKC"
     static constexpr uint32_t kVersion = 5;
@@ -183,8 +196,8 @@ public:
             std::sort(ordered_ids.begin(), ordered_ids.end());
 
         size_t points = 0;
-        uint32_t validStrokes = 0;
-        bool needsV5 = false;
+        std::vector<const Stroke*> strokes;
+        strokes.reserve(ordered_ids.size());
         for (uint32_t id : ordered_ids) {
             const Stroke* s = canvas.findStroke(id);
             if (!s) continue;
@@ -195,45 +208,21 @@ public:
                 snap.valid = false;
                 return snap;
             }
-            for (const auto& pt : s->points) {
-                if (!saneCoord(pt.x) || !saneCoord(pt.y) ||
-                    pt.pressure > 4095 ||
-                    pt.tilt_x < -9000 || pt.tilt_x > 9000 ||
-                    pt.tilt_y < -9000 || pt.tilt_y > 9000 ||
-                    pt.timestamp_us < 0) {
-                    snap.valid = false;
-                    return snap;
-                }
+            if (s->points.size() > kMaxFileBytes / sizeof(StrokePoint) - points ||
+                !std::all_of(s->points.begin(), s->points.end(), validPoint)) {
+                snap.valid = false;
+                return snap;
             }
             points += s->points.size();
-            if (s->polyline || s->order != s->id) needsV5 = true;
-            ++validStrokes;
+            strokes.push_back(s);
         }
 
         std::string& out = snap.head;
-        out.reserve(64 + size_t(validStrokes) * 14 + points * sizeof(StrokePoint));
+        out.reserve(64 + strokes.size() * 23 + points * sizeof(StrokePoint));
         auto put = [&](const auto& v) { out.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
 
-        bool needsV3 = canvas.layers.size() != 1 || canvas.activeLayerId != 1;
-        if (canvas.layers.size() == 1) {
-            const auto& layer = canvas.layers.front();
-            if (layer.id != 1 || layer.name != "Ink" || !layer.visible || layer.locked)
-                needsV3 = true;
-        }
-        for (const auto& item : canvas.items)
-            if (item.layer_id != 1) needsV3 = true;
-        for (uint32_t id : ordered_ids) {
-            const Stroke* s = canvas.findStroke(id);
-            if (!s) continue;
-            if (s->layer_id != 1) needsV3 = true;
-            for (const auto& pt : s->points)
-                if (pt.tilt_x != 0 || pt.tilt_y != 0 || pt.timestamp_us != 0)
-                    needsV3 = true;
-        }
-        uint32_t outVersion = needsV5 ? kVersion : needsV3 ? 3u : (canvas.items.empty() ? 1u : 2u);
-
         put(kMagic);
-        put(outVersion);
+        put(kVersion);
         put(canvas.camera.x);
         put(canvas.camera.y);
         put(canvas.camera.zoom);
@@ -246,43 +235,27 @@ public:
             put(bm.cam_y);
             put(bm.zoom);
         }
-        if (outVersion >= 3) {
-            put(canvas.activeLayerId);
-            put(static_cast<uint32_t>(canvas.layers.size()));
-            for (const auto& layer : canvas.layers) {
-                put(layer.id);
-                put(static_cast<uint32_t>(layer.name.size()));
-                out += layer.name;
-                put(static_cast<uint8_t>(layer.visible ? 1 : 0));
-                put(static_cast<uint8_t>(layer.locked ? 1 : 0));
-            }
+        put(canvas.activeLayerId);
+        put(static_cast<uint32_t>(canvas.layers.size()));
+        for (const auto& layer : canvas.layers) {
+            put(layer.id);
+            put(static_cast<uint32_t>(layer.name.size()));
+            out += layer.name;
+            put(uint8_t(layer.visible));
+            put(uint8_t(layer.locked));
         }
 
-        put(validStrokes);
-        for (uint32_t id : ordered_ids) {
-            const Stroke* s = canvas.findStroke(id);
-            if (!s) continue;
+        put(static_cast<uint32_t>(strokes.size()));
+        for (const Stroke* s : strokes) {
             put(s->id);
             put(static_cast<uint8_t>(s->tool));
             put(s->gray);
             put(s->base_width);
-            if (outVersion >= 3) put(s->layer_id);
-            if (outVersion >= 4) put(uint8_t(s->polyline));
-            if (outVersion >= 5) put(s->order);
+            put(s->layer_id);
+            put(uint8_t(s->polyline));
+            put(s->order);
             put(static_cast<uint32_t>(s->points.size()));
-            if (outVersion >= 3) {
-                out.append(reinterpret_cast<const char*>(s->points.data()), s->points.size() * sizeof(StrokePoint));
-            } else {
-                struct LegacyStrokePoint {
-                    float x, y;
-                    uint16_t pressure, dt_ms;
-                };
-                static_assert(sizeof(LegacyStrokePoint) == 12);
-                for (const auto& pt : s->points) {
-                    LegacyStrokePoint legacy{pt.x, pt.y, pt.pressure, pt.dt_ms};
-                    out.append(reinterpret_cast<const char*>(&legacy), sizeof(legacy));
-                }
-            }
+            out.append(reinterpret_cast<const char*>(s->points.data()), s->points.size() * sizeof(StrokePoint));
         }
         return snap;
     }
@@ -290,32 +263,22 @@ public:
     static std::string serializeSnapshot(const NotebookSnapshot& snap) {
         if (!snap.valid) return {};
         std::string bytes = snap.head;
-        // Embed image pixels so the source file can go away.
-        uint32_t headVersion = 0;
-        if (snap.head.size() >= 8)
-            std::memcpy(&headVersion, snap.head.data() + 4, sizeof(headVersion));
-        if (!snap.items.empty() || headVersion >= 3) {
-            std::string meta;
-            auto put = [&](const auto& v) { meta.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
-            put(uint32_t(snap.items.size()));
-            for (const auto& item : snap.items) {
-                put(item.origin.x);
-                put(item.origin.y);
-                put(item.scale);
-                if (headVersion >= 3) put(item.layer_id);
-                put(uint32_t(item.text.size()));
-                if (!item.text.empty()) {
-                    meta += item.text;
-                    continue;
-                }
+        auto put = [&](const auto& v) { bytes.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+        put(uint32_t(snap.items.size()));
+        for (const auto& item : snap.items) {
+            put(item.origin.x);
+            put(item.origin.y);
+            put(item.scale);
+            put(item.layer_id);
+            put(uint32_t(item.text.size()));
+            if (!item.text.empty()) {
+                bytes += item.text;
+            } else {
                 put(uint32_t(item.bitmap->width));
                 put(uint32_t(item.bitmap->height));
-                bytes += meta;
-                meta.clear();
                 bytes.append(reinterpret_cast<const char*>(item.bitmap->pixels.data()),
                              item.bitmap->pixels.size());
             }
-            bytes += meta;
         }
         return bytes;
     }
@@ -324,8 +287,7 @@ public:
         std::string bytes = serializeSnapshot(snap);
         if (bytes.empty() || bytes.size() > kMaxFileBytes) return false;
         AtomicFile out(path);
-        if (!out.write(bytes) ) return false;
-        return out.commit();
+        return out.write(bytes) && out.commit();
     }
 
     static bool saveNotebook(const std::string& path, const Canvas& canvas) {
@@ -427,15 +389,14 @@ public:
         return out.commit();
     }
 
-    // The complete document is authoritative. The .inkc is a compatibility
-    // copy of the active page and must never replace a damaged document.
+    // An older standalone page must never replace a damaged notebook.
     static bool openBoard(const std::string& base, NotebookDocument& result) {
         std::error_code ec;
         if (std::filesystem::exists(base + ".indb", ec))
             return loadDocument(base + ".indb", result);
-        NotebookDocument legacy;
-        if (ec || !loadNotebook(base + ".inkc", legacy.pages.front().canvas)) return false;
-        result = std::move(legacy);
+        NotebookDocument standalone;
+        if (ec || !loadNotebook(base + ".inkc", standalone.pages.front().canvas)) return false;
+        result = std::move(standalone);
         return true;
     }
 
@@ -602,38 +563,21 @@ public:
             if (version >= 3) {
                 if (size_t(pcount) * sizeof(StrokePoint) > left()) return false;
                 if (!canvas.findLayer(s.layer_id)) return false;
-            } else {
-                struct LegacyStrokePoint {
-                    float x, y;
-                    uint16_t pressure, dt_ms;
-                };
-                static_assert(sizeof(LegacyStrokePoint) == 12);
-                if (size_t(pcount) * sizeof(LegacyStrokePoint) > left()) return false;
-            }
+            } else if (pcount > left() / sizeof(LegacyStrokePoint)) return false;
             s.base_width = std::clamp(s.base_width, Stroke::minWidth, Stroke::maxWidth);
             s.tool = static_cast<ToolType>(tool);
             if (s.id == 0 || s.id == UINT32_MAX || !seen_ids.insert(s.id).second) return false;
             s.points.resize(pcount);
             if (version >= 3) {
-                read(s.points.data(), size_t(pcount) * sizeof(StrokePoint));
+                if (!read(s.points.data(), size_t(pcount) * sizeof(StrokePoint))) return false;
             } else {
-                struct LegacyStrokePoint {
-                    float x, y;
-                    uint16_t pressure, dt_ms;
-                };
-                for (uint32_t j = 0; j < pcount; ++j) {
+                for (auto& point : s.points) {
                     LegacyStrokePoint legacy{};
-                    if (!read(&legacy, sizeof(legacy))) return false;
-                    s.points[j] = {legacy.x, legacy.y, legacy.pressure, legacy.dt_ms};
+                    if (!readPod(legacy)) return false;
+                    point = {legacy.x, legacy.y, legacy.pressure, legacy.dt_ms};
                 }
             }
-            for (const auto& pt : s.points) {
-                if (!sane(pt.x) || !sane(pt.y) ||
-                    pt.pressure > 4095 ||
-                    pt.tilt_x < -9000 || pt.tilt_x > 9000 ||
-                    pt.tilt_y < -9000 || pt.tilt_y > 9000 ||
-                    pt.timestamp_us < 0) return false;
-            }
+            if (!std::all_of(s.points.begin(), s.points.end(), validPoint)) return false;
             canvas.addStroke(std::move(s), false);
         }
         if (version >= 2 && withItems) {
@@ -652,7 +596,7 @@ public:
                     if (nbytes > left()) return false;
                     item.text.assign(bytes.data() + pos, nbytes);
                     pos += nbytes;
-                    if (item.text.rfind("[S]", 0) == 0) item.text = item.text.substr(3);
+                    if (version == 2 && item.text.starts_with("[S]")) item.text.erase(0, 3);
                     item.bitmap = labelBitmap(item.text);
                     if (!item.bitmap) return false;
                     pixels += item.bitmap->pixels.size();
@@ -890,11 +834,18 @@ public:
     static bool deleteNotebook(const std::string& dir, const std::string& id) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        bool removed = fs::remove(dir + "/" + id + ".inkc", ec);
-        fs::remove(dir + "/" + id + ".title", ec);
-        fs::remove(dir + "/" + id + ".thumb", ec);
-        removed |= fs::remove(dir + "/" + id + ".indb", ec);
-        return removed;
+        const auto base = dir + "/" + id;
+        // Remove the old page first so deleting a notebook cannot expose a stale copy.
+        fs::remove(base + ".inkc", ec);
+        if (ec) return false;
+        fs::remove(base + ".indb", ec);
+        if (ec) return false;
+        for (auto extension : {".title", ".thumb"}) {
+            const auto path = base + extension;
+            fs::remove(path, ec);
+            if (ec) std::fprintf(stderr, "InkCanvas: could not delete %s: %s\n", path.c_str(), ec.message().c_str());
+        }
+        return true;
     }
 
     // Fit all content into a 180 by 240 thumbnail.
@@ -1103,15 +1054,8 @@ public:
     }
 
     // Write metadata after the note. For each path, keep the newest value.
-    void enqueue(std::string inkcPath, Storage::NotebookSnapshot snapshot, std::string thumbPath = "",
-                 TextFiles texts = {}) {
-        Storage::DocumentSnapshot doc;
-        doc.pages.push_back({1, "Page 1", std::move(snapshot)});
-        enqueueDocument({}, std::move(inkcPath), std::move(doc), std::move(thumbPath), std::move(texts));
-    }
-
-    void enqueueDocument(std::string documentPath, std::string inkcPath,
-                         Storage::DocumentSnapshot document, std::string thumbPath, TextFiles texts) {
+    void enqueue(std::string documentPath, Storage::DocumentSnapshot document,
+                 std::string thumbPath, TextFiles texts) {
         std::unique_lock<std::mutex> lk(mu_);
         if (!worker_.joinable()) {
             stop_ = false;
@@ -1126,11 +1070,7 @@ public:
         }
         // Release the lock before freeing old payloads.
         Job old = std::move(pending_);
-        pending_.inkcPath = std::move(inkcPath);
-        pending_.documentPath = std::move(documentPath);
-        pending_.document = std::move(document);
-        pending_.thumbPath = std::move(thumbPath);
-        pending_.texts = std::move(texts);
+        pending_ = {std::move(documentPath), std::move(document), std::move(thumbPath), std::move(texts)};
         has_pending_ = true;
         lk.unlock();
         cv_.notify_one();
@@ -1150,7 +1090,6 @@ public:
 
 private:
     struct Job {
-        std::string inkcPath;
         std::string documentPath;
         Storage::DocumentSnapshot document;
         std::string thumbPath;
@@ -1176,15 +1115,9 @@ private:
                 in_flight_ = true;
             }
             auto& doc = job.document;
-            bool failed = doc.active >= doc.pages.size() ||
-                          (!job.documentPath.empty() && !Storage::writeDocument(job.documentPath, doc));
-            const auto& failedPath = failed ? job.documentPath : job.inkcPath;
-            if (!failed) {
-                const auto& note = doc.pages[doc.active].note;
-                failed = !note.valid || (!job.inkcPath.empty() && !Storage::writeSnapshot(job.inkcPath, note));
-            }
+            const bool failed = !Storage::writeDocument(job.documentPath, doc);
             if (failed) {
-                std::fprintf(stderr, "InkCanvas: background note save failed: %s\n", failedPath.c_str());
+                std::fprintf(stderr, "InkCanvas: background note save failed: %s\n", job.documentPath.c_str());
             } else {
                 if (!job.thumbPath.empty()) {
                     Canvas view;

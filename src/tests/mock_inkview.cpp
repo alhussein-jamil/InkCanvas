@@ -24,7 +24,6 @@ static int g_pending_events = 0;
 static bool panelBusy = false;
 static long long g_a2_pixels = 0;
 static int g_full_calls = 0;
-static int g_orient = 0;
 static int edgeFlags[2] = {1, 3};
 static int attachments = 0;
 static int keyboardCalls = 0;
@@ -51,8 +50,6 @@ void OpenScreen() {
 void CloseApp() {}
 int ScreenWidth() { return kW; }
 int ScreenHeight() { return kH; }
-int GetOrientation() { return g_orient; }
-void SetOrientation(int n) { g_orient = n; }
 int GetCurrentTask() { return 1; }
 IvCanvas* GetTaskFramebuffer(int) { ++attachments; return &g_fb; }
 void ReleaseTaskFramebuffer(IvCanvas*) { if (attachments > 0) --attachments; }
@@ -105,9 +102,7 @@ IvPointer* GetTouchSection(unsigned int, unsigned int section) {
     return g_mt_frame;
 }
 IvPointer* GetTouchInfoI(unsigned int) { return g_mt_frame; }
-void SetHardTimer(const char*, IvTimerProc, int) {}
 void SetWeakTimer(const char*, IvTimerProc proc, int) { g_timer = proc; }
-int TouchScreenEnable(bool) { return 0; }
 void SetPanelType(int) {}
 int iv_global_gesture_get_current_flags(int area, int) { return (area >= 0 && area < 2) ? edgeFlags[area] : 0; }
 void OpenKeyboard(const char*, char* buf, int maxlen, int, void (*h)(char*)) {

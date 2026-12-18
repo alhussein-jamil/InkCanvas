@@ -18,7 +18,6 @@
     <img src="docs/images/notes.png" width="32%" alt="Notes grid and drawing toolbar">
   </p>
 
-  *The test suite renders these previews from the app framebuffer.*
 </div>
 
 ## Highlights
@@ -42,8 +41,6 @@
 2. Connect the reader over USB and extract the archive at the root of its storage. It contains only `applications/InkCanvas.app`, `applications/inkcanvas/` and `applications/icons/`.
 3. Eject the reader safely. InkCanvas appears under **Applications**.
 
-Use the same archive on any PB1030.
-
 ### From source, with a home-screen tile
 
 With the reader mounted (for example at `/run/media/$USER/PB1030`):
@@ -63,11 +60,11 @@ Delete `applications/InkCanvas.app`, `applications/InkCanvas Rescue.app`, `appli
 
 | | |
 |---|---|
-| Tested device | PocketBook InkPad One (PB1030), firmware 6.11 |
+| Target | PocketBook InkPad One (PB1030), InkView 6.11 |
 | Binary | ARMv7 hard-float with NEON, C++ runtime linked statically |
 | System dependencies | `libinkview.so`, loaded at run time; glibc (the build reports the highest version it needs) |
 
-Other PocketBook models are not compatibility claims. InkCanvas probes InkView functions at startup and falls back when optional APIs are absent. Supported features depend on the result of that probe and on real-device measurement. Use the [real-device matrix and runbook](docs/real-device-verification.md) before reporting a model as compatible.
+InkCanvas detects optional InkView functions at startup. Other PocketBook models are not supported targets.
 
 ## Using InkCanvas
 
@@ -95,20 +92,17 @@ Swipe from the top edge for notifications or from the bottom edge to go home at 
 
 ## Performance
 
-InkCanvas keeps app-side pen-down timings in memory and reports a summary on hide or exit. The log separates `PartialUpdateHandwrite`/fallback submission cost from panel-visible latency; it does not claim that the panel has updated. A PB1030 result is meaningful only after the external camera procedure in [pen-down verification](docs/pen-down-verification.md) is run and the handwrite update path is recorded.
+InkCanvas logs app-side pen-down update submission timings on hide or exit. This measures when the app submits a refresh, not when ink appears on the screen.
 
 - **First contact.** InkCanvas submits the first pen sample before processing the rest of the batch. On the PB1030’s 8-bit framebuffer, all freehand brushes use `PartialUpdateHandwrite`. The tool button hides as soon as the pen lands, but its erase goes out as a second update right after the first ink update. A grayscale repaint follows when the pen lifts.
 - **Drawing.** New strokes on an unobstructed top layer go directly onto the canvas. When a brush needs to replace its initial dot, InkCanvas redraws that area. When another layer or tool overlaps it, InkCanvas redraws the affected region in order. Gray motion updates can share an 8 ms interval. Pen-down and lift bypass this delay.
 - **Gray preview.** While writing, the reader displays gray ink as a fixed pattern of black dots. Retracing a line only sends a handwriting update if the pattern changes. After 180 ms of inactivity, the next timer tick refreshes the affected area, including solid black ink. This restores strokes even when the panel missed a handwriting update. The canvas, saved notes and exports retain full grayscale throughout. Readers without an 8-bit framebuffer or idle timer use grayscale updates directly.
-- **Variable-width brushes.** Fountain, pencil and highlighter strokes use bounded rasterization (4096 input samples and 4096 emitted segments per stroke). Dense page and highlighter cases run in `make bench`.
-- **Redraws.** For long strokes the renderer keeps a bounded set of samples, prioritizing reversals over straight runs. The note retains all recorded points.
+- **Long strokes.** The renderer bounds the number of samples and segments per stroke, prioritizing reversals over straight runs. The note retains all recorded points.
 - **Tool button drag.** The button is black and white, so it moves with the same `Handwrite` (DU) updates as ink, at most once every 40 ms at the latest finger position. Dropping it repaints the trail in grayscale.
 - **Lasso.** While you drag, only an outline moves over a cached copy of the page. The selection is redrawn once, on lift.
 - **Refresh.** On 8-bit screens, InkCanvas compares large redraws with the task framebuffer and skips unchanged regions. Returning from another app restores the page in grayscale. Use **Refresh** for a full clearing pass.
 - **Panning.** On sparse pages only the marks and map need repainting. The grid stays still during a drag and returns to its canvas position on lift. Dense pages shift the existing image and redraw newly exposed strips. Pinch previews simplify short runs of points and restore the original detail on lift. When input events queue up, InkCanvas prioritizes the latest position over intermediate previews. When you lift, a grayscale redraw shows the final position. A spatial index finds the strokes in the exposed strip, even on large notes.
-- **Saving.** After 2 s of inactivity, the UI captures page snapshots. A background worker writes the complete notebook, the active-page copy and the thumbnail in that order.
-
-`make bench` replays drawing, shapes, panning and erasing on a page with about 1,800 strokes. Use the host timings to catch regressions, not to estimate device speed.
+- **Saving.** After 2 s of inactivity, the UI captures page snapshots. A background worker writes the notebook, then its thumbnail.
 
 ## Reliability and data safety
 
@@ -125,8 +119,8 @@ InkCanvas keeps its data in `InkCanvas/` on the reader (`/mnt/ext1/InkCanvas`):
 
 | File | Contents |
 |---|---|
-| `<note>.inkc` | Strokes, items and view. `INKC` v5 stores stroke geometry and original drawing order. Versions 1–4 remain readable. Version 4 uses stroke IDs for drawing order. |
-| `<note>.indb` | Complete notebook with pages, layers and PDF annotation links. InkCanvas opens this file whenever present and uses the `.inkc` copy only for standalone notes. |
+| `<note>.indb` | Complete notebook with pages, layers and PDF annotation links. New saves use this file. |
+| `<note>.inkc` | Standalone page format. Reads versions 1–5. Existing standalone notes open normally and save to `.indb` when edited. |
 | `<note>.thumb`, `<note>.title` | Grid thumbnail and title |
 | `<note>.pdf`, `.svg`, `.png` | Exports |
 | `last-board`, `ink-width`, `finger-draws`, `brush-eraser`, `digitizer` | Settings |
@@ -141,7 +135,7 @@ Rendering, input and platform code are separate from notes, so another workspace
 
 ```text
 src/
-├── gfx/        Geometry, camera, 8-bit surface with NEON blits, refresh requests
+├── gfx/        Geometry, camera, 8-bit surface with NEON drawing, refresh requests
 ├── input/      Pointer samples and stylus/finger classification
 ├── ui/         E Ink UI layout, chrome and the icon atlas
 ├── app/        AppShell, WorkspaceView interface and PlatformHost callbacks
@@ -151,7 +145,7 @@ src/
 ```
 
 - **`platform/`** is the only layer that talks to InkView. It turns events into pointer frames, copies changed rectangles to the task framebuffer and picks the waveform for each refresh. It loads InkView with `dlopen`, so the binary links only to the system C and math libraries.
-- **`app/`** defines `WorkspaceView`: input in, refresh requests out. The notes workspace is one implementation; a reader or annotation workspace could be another.
+- **`app/`** routes input and refresh requests between the platform and the notes workspace.
 - **`notes/`** contains the note logic. It doesn't need InkView, so the whole layer can be tested on the host.
 
 ## Development
@@ -169,14 +163,10 @@ sudo apt-get install g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf qe
 | `python3 src/tests/test_launcher.py` | Checks deployment and home-screen registration in a temporary directory |
 | `make bench` | Deterministic host benchmark |
 | `make icons` | Regenerates the icon atlas and launcher icons; requires `python3-cairosvg`, `python3-pil`, and `fonts-lato` |
-| `./scripts/build_pb1030.sh` | Host tests, ARM build and QEMU test, launcher and icon checks, and an ABI report |
+| `./scripts/build_pb1030.sh` | Host tests, ARM build and QEMU test, launcher and icon checks, and an ABI report. `--dist` also packages the tested binary. |
 | `make dist` | Reproducible release archive and checksum in `build/dist/` |
 
-Every push runs the same checks in [CI](.github/workflows/ci.yml). Push a `v*` tag to run the checks again and publish the archive via the [release workflow](.github/workflows/release.yml). InkCanvas writes its build version to `launch.log` on startup.
-
-Before a release, run the [pen-down camera procedure](docs/pen-down-verification.md) and the [real-device matrix](docs/real-device-verification.md). The emulator cannot verify panel-visible latency, stylus feel or firmware behavior.
-
-Issues and pull requests are welcome. Run `./scripts/build_pb1030.sh` before submitting.
+[CI](.github/workflows/ci.yml) runs the build and benchmark. The [release workflow](.github/workflows/release.yml) packages tagged builds. InkCanvas logs its build version on startup.
 
 ## License
 
