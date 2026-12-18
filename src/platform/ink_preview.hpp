@@ -66,12 +66,7 @@ public:
             r.x1 >= pending.x1 && r.y1 >= pending.y1) pending = {};
     }
 
-    RectI takeDue(int64_t now) {
-        if (now < settleAt) return {};
-        RectI result = pending;
-        pending = {};
-        return result;
-    }
+    RectI due(int64_t now) const { return now >= settleAt ? pending : RectI{}; }
 };
 
 } // namespace inkcanvas

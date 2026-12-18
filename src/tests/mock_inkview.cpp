@@ -1,5 +1,6 @@
 #include <chrono>
 // Stand-in for the reader's libinkview.so in the ARM QEMU test.
+#include "../gfx/geometry.hpp"
 #include "../platform/inkview_bridge.hpp"
 
 #include <cassert>
@@ -30,6 +31,7 @@ static int keyboardCalls = 0;
 
 // Like libinkview: DynamicUpdateA2 enters A2 mode and any other update leaves it.
 static bool g_inA2 = false;
+static RectI g_a2_damage;
 static IvTimerProc g_timer = nullptr;
 
 static IvPointer g_mt_frame[kMtSectionLen]{};
@@ -56,7 +58,11 @@ IvCanvas* GetTaskFramebuffer(int) { ++attachments; return &g_fb; }
 void ReleaseTaskFramebuffer(IvCanvas*) { if (attachments > 0) --attachments; }
 
 void PartialUpdateHandwrite(int, int, int, int) { ++g_handwrite_calls; g_inA2 = false; }
-void DynamicUpdateA2(int, int, int, int) { ++g_fast_calls; g_inA2 = true; }
+void DynamicUpdateA2(int x, int y, int w, int h) {
+    ++g_fast_calls;
+    g_inA2 = true;
+    g_a2_damage.include({x, y, x+w, y+h});
+}
 void DynamicUpdateBW(int, int, int, int) { ++g_fast_calls; g_inA2 = false; }
 void DynamicUpdate(int, int, int, int) { ++g_fast_calls; g_inA2 = false; }
 static int missingX = -1, missingY = -1;
@@ -64,21 +70,25 @@ static bool restoredPixel = false;
 void PartialUpdate(int x, int y, int w, int h) {
     ++g_partial_calls;
     g_inA2 = false;
+    if (!g_a2_damage.empty()) {
+        assert(x <= g_a2_damage.x0 && y <= g_a2_damage.y0 &&
+               x+w >= g_a2_damage.x1 && y+h >= g_a2_damage.y1);
+        g_a2_damage = {};
+    }
     if (missingX >= x && missingX < x+w && missingY >= y && missingY < y+h)
         restoredPixel = g_fb_mem[missingY*stride+missingX] == 0;
 }
-void FullUpdate() { ++g_full_calls; g_inA2 = false; }
-void UpdateEx(int, int, int width, int height, int flags) {
+void FullUpdate() { ++g_full_calls; g_inA2 = false; g_a2_damage = {}; }
+void UpdateEx(int x, int y, int width, int height, int flags) {
     if (flags == (1 << 24)) {
         ++g_handwrite_calls;
         g_inA2 = false;
         return;
     }
     assert(flags == ((1 << 18) | (g_inA2 ? 4 : 6)));
-    ++g_fast_calls;
+    DynamicUpdateA2(x, y, width, height);
     ++g_async_a2_calls;
     g_a2_pixels += static_cast<long long>(width) * height;
-    g_inA2 = true;
 }
 void ExitUpdateA2() { if (g_inA2) FullUpdate(); }
 int IsInA2Update() { return g_inA2; }
@@ -328,6 +338,10 @@ void InkViewMain(IvHandler handler) {
     lift();
     int afterLift = g_partial_calls;
     usleep(500000);
+    g_fb.addr = nullptr;
+    g_timer();
+    assert(g_partial_calls == afterLift);
+    g_fb.addr = g_fb_mem.data();
     g_timer();
     assert(g_partial_calls == afterLift + 1);
     int gray = 0;
@@ -369,6 +383,21 @@ void InkViewMain(IvHandler handler) {
     assert(g_partial_calls > partialBeforeLift && !g_inA2);
     swipe(2, 200, true);
     swipe(kH - 2, kH - 200, false);
+
+    // A palm can start a pan just before the pen arrives. The old view must
+    // settle while the pen and palm are both still on the screen.
+    for (int i = 0; i < 5; ++i) {
+        finger(0, 500 + i * 25, 900);
+        finger(1, 800 + i * 25, 900);
+        handler(kEvtMtSync, 0, 0);
+    }
+    assert(g_inA2 && !g_a2_damage.empty());
+    const int partialBeforePen = g_partial_calls;
+    g_mt_frame[0] = {true, 400, 1200, 3000, 0, 0, 2, 1, 0};
+    handler(kEvtMtSync, 0, 0);
+    assert(g_partial_calls > partialBeforePen && !g_inA2 && g_a2_damage.empty());
+    lift();
+    usleep(250 * 1000);
 
     // Hold the tool button, drag it to the left edge, then swipe.
     if (g_timer) {

@@ -569,6 +569,53 @@ static void testPointerCancelDiscardsActiveGesture() {
     std::puts("[PASS] Pointer cancellation discards partial gestures");
 }
 
+static void testPenHandoffPreservesCanvasRefresh() {
+    auto finger = [](int slot, float x, float y, int64_t now) {
+        return PointerSample{slot, true, x, y, 0, 0, 0, InputDevKind::Capacitive, 0, now};
+    };
+    auto pen = [](int64_t now) {
+        return PointerSample{0, true, 600, 700, 3000, 0, 0, InputDevKind::Digitizer, kToolPen, now};
+    };
+    for (int64_t handoff : {150, 350}) {
+        TestDirectory dir;
+        InkCanvasApp app;
+        app.init(1404, 1872, dir.path);
+        app.ui.fingerDraws = false;
+        const auto start = app.canvas.camera;
+        app.consumeRefresh();
+        app.onPointerFrame({finger(0, 400, 500, 100), finger(1, 700, 500, 100)}, 100);
+        app.onPointerFrame({finger(0, 460, 500, 130), finger(1, 760, 500, 130)}, 130);
+        assert(app.consumeRefresh().kind == RefreshKind::Fast);
+        const auto moved = app.canvas.camera;
+        assert(moved.x != start.x);
+        app.onPointerFrame({pen(handoff), finger(1, 760, 500, handoff)}, handoff);
+        assert(app.consumeRefresh().kind == RefreshKind::Partial);
+        assert(app.canvas.camera.x == (handoff == 150 ? start.x : moved.x));
+    }
+
+    TestDirectory dir;
+    InkCanvasApp app;
+    app.init(1404, 1872, dir.path);
+    app.ui.fingerDraws = true;
+    Stroke gray;
+    gray.points = {{250, 400}, {450, 400}};
+    gray.base_width = 12;
+    gray.gray = 128;
+    app.canvas.addStroke(gray);
+    app.rebuildFull();
+    app.consumeRefresh();
+    auto pixel = [&] { return app.surface.pixels[400*app.surface.width+350]; };
+    const auto original = pixel();
+    assert(original > 0 && original < 255);
+    app.onPointerFrame({finger(1, 350, 400, 100)}, 100);
+    assert(app.consumeRefresh().kind == RefreshKind::Handwrite && pixel() < original);
+    app.onPointerFrame({pen(130), finger(1, 350, 400, 130)}, 130);
+    const auto refresh = app.consumeRefresh();
+    assert(refresh.kind == RefreshKind::Partial && refresh.rect.contains(350, 400) &&
+           refresh.rect.contains(600, 700) && pixel() == original);
+    std::puts("[PASS] Pen handoff settles a pan or canceled finger ink without waiting for lift");
+}
+
 static void testAllFiveBrushesAndSixShapes() {
     TestDirectory temp;
     std::string dir = temp.path;
@@ -2120,17 +2167,20 @@ static void testInkPreview() {
     preview.postpone(400);
     assert(!preview.paint(surface, fb.data(), stride, clip).empty());
     for (size_t i = 0; i < fb.size(); ++i) assert(fb[i] <= first[i]);
-    assert(preview.takeDue(579).empty());
-    auto settle = preview.takeDue(580);
+    assert(preview.due(579).empty());
+    auto settle = preview.due(580);
     assert(settle.x0 == 4 && settle.x1 == 36 && settle.y0 == 8 && settle.y1 == 24);
     surface.blitToFramebuffer(fb.data(), 64, 32, stride, 8, settle);
     assert(surface.changedBounds(fb.data(), stride, {0, 0, 64, 32}).empty());
-    assert(preview.takeDue(1000).empty());
+    preview.coveredBy(settle);
+    assert(preview.due(1000).empty());
     surface.fillRect(4, 8, 36, 24, 0);
     assert(!preview.paint(surface, fb.data(), stride, clip).empty());
     assert(preview.paint(surface, fb.data(), stride, clip).empty());
-    auto black = preview.takeDue(2000);
-    assert(black.contains(10, 10) && preview.takeDue(2001).empty());
+    auto black = preview.due(2000);
+    assert(black.contains(10, 10));
+    preview.coveredBy(black);
+    assert(preview.due(2001).empty());
     std::puts("[PASS] Stable handwriting preview, unchanged retraces and exact idle shades");
 }
 
@@ -2258,6 +2308,7 @@ int main() {
     testLayerHistoryAndMetadataRoundTrips();
     testCancellationInvariantAndErasureRollback();
     testPointerCancelDiscardsActiveGesture();
+    testPenHandoffPreservesCanvasRefresh();
     testAllFiveBrushesAndSixShapes();
     testUnifiedGesturesAndPalmRejection();
     testRotatedPalmContacts(false);

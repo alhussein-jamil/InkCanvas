@@ -96,32 +96,41 @@ struct PenDownStats {
     }
 } g_penDown;
 
-// InkView's top and bottom swipe recognizers only arm on a pointer-down while the
-// screen is not in A2 mode (global_gesture.c checks IsInA2Update()). A2 is therefore
-// used only while a contact is down; once every contact lifts, the A2 area gets one
-// grayscale partial update, which ends A2 mode and clears its ghosting.
-struct ScreenUpdates {
+// InkView's system swipes only arm outside A2 mode. Settle A2 in grayscale
+// when the last contact lifts, or sooner if a grayscale redraw is requested.
+class ScreenUpdates {
     InkPreview ink;
-    RectI a2; // Painted in A2 since the last grayscale update of that area.
+    RectI fastDamage;
 
     int64_t lastPreviewEnd = 0;
     int64_t previewGap = 8;
 
-    // Leave the latest camera position pending while the panel or the input
-    // queue is busy. Bound the wait on firmware with stale status reports.
-    bool navigationReady() const {
-        if (a2.empty()) return true;
-        const int64_t elapsed = nowMs() - lastPreviewEnd;
-        if (elapsed < previewGap) return false;
-        if (elapsed < 120 && g_iv.IsUpdateInProcess && g_iv.IsUpdateInProcess()) return false;
-        return elapsed >= 64 || !g_iv.PendingHwEventsCount || g_iv.PendingHwEventsCount() <= 1;
-    }
-
-    void present(RefreshKind kind, RectI r) {
+    void submit(RefreshKind kind, RectI r) {
         const int64_t start = nowUs();
-        submit(kind, r);
+        switch (kind) {
+        case RefreshKind::Handwrite:
+            g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
+            break;
+        case RefreshKind::Fast:
+            g_iv.updateFast(r.x0, r.y0, r.width(), r.height());
+            fastDamage.include(r);
+            break;
+        case RefreshKind::Partial:
+            g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
+            fastDamage = {};
+            ink.coveredBy(r);
+            break;
+        case RefreshKind::Full:
+            g_iv.updateFull();
+            fastDamage = {};
+            ink = {};
+            break;
+        default:
+            return;
+        }
+
         const int64_t waitedMs = (nowUs() - start) / 1000;
-        if (kind == RefreshKind::Fast && contactDown) {
+        if (kind == RefreshKind::Fast) {
             lastPreviewEnd = nowMs();
             // Some readers block even without UPD_WAIT_BEFORE. Back off
             // after a stall, then recover gradually on quick submissions.
@@ -134,49 +143,39 @@ struct ScreenUpdates {
                          r.height(), static_cast<long long>(waitedMs));
     }
 
-    void submit(RefreshKind kind, RectI r) {
-        switch (kind) {
-        case RefreshKind::Handwrite:
-            g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
-            break;
-        case RefreshKind::Fast:
-            if (contactDown) {
-                g_iv.updateFast(r.x0, r.y0, r.width(), r.height());
-                a2.include(r);
-                break;
-            }
-            [[fallthrough]];
-        case RefreshKind::Partial:
-            r.include(a2);
-            a2 = {};
-            g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
-            ink.coveredBy(r);
-            break;
-        case RefreshKind::Full:
-            a2 = {};
-            ink = {};
-            g_iv.updateFull();
-            break;
-        default:
-            break;
-        }
+public:
+    // Leave the latest camera position pending while the panel or the input
+    // queue is busy. Bound the wait on firmware with stale status reports.
+    bool navigationReady() const {
+        if (fastDamage.empty()) return true;
+        const int64_t elapsed = nowMs() - lastPreviewEnd;
+        if (elapsed < previewGap) return false;
+        if (elapsed < 120 && g_iv.IsUpdateInProcess && g_iv.IsUpdateInProcess()) return false;
+        return elapsed >= 64 || !g_iv.PendingHwEventsCount || g_iv.PendingHwEventsCount() <= 1;
     }
+
+    void present(const RefreshRequest& req, bool forceRefresh = false);
 
     void settle() {
         if (contactDown) return;
-        if (!a2.empty()) {
-            RectI r = a2;
-            a2 = {};
-            g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
-        }
-        if (g_iv.inA2() && g_iv.ExitUpdateA2) {
+        if (!fastDamage.empty()) present({RefreshKind::Partial, fastDamage}, true);
+        if (fastDamage.empty() && g_iv.inA2() && g_iv.ExitUpdateA2) {
             std::fprintf(stderr, "InkCanvas: A2 mode left on with no contact; exiting it\n");
             g_iv.ExitUpdateA2();
         }
     }
-} g_screen;
 
-void presentRequest(const RefreshRequest& req, bool restore = false);
+    void settleInk(int64_t now, bool workspaceIdle) {
+        if (!workspaceIdle) {
+            ink.postpone(now);
+        } else if (const auto area = ink.due(now); !area.empty()) {
+            // A resting palm can keep contactDown true after the pen lifts.
+            present({RefreshKind::Partial, area.expanded(4)}, true);
+        }
+    }
+
+    int tickDelay() const { return fastDamage.empty() ? 80 : 20; }
+} g_screen;
 
 void flushToScreen() {
     if (promptQueued && g_shell.idle()) {
@@ -192,55 +191,54 @@ void flushToScreen() {
         RefreshRequest req = g_shell.consumeRefresh();
         if (req.kind == RefreshKind::None || req.rect.empty())
             break;
-        presentRequest(req, restoreAfterOverlay && req.kind == RefreshKind::Partial);
+        g_screen.present(req, restoreAfterOverlay && req.kind == RefreshKind::Partial);
         if (req.kind == RefreshKind::Full || !contactDown) restoreAfterOverlay = false;
     }
     g_screen.settle();
 }
 
-void presentRequest(const RefreshRequest& req, bool restore) {
+void ScreenUpdates::present(const RefreshRequest& req, bool forceRefresh) {
     const Surface8* surf = g_shell.surface();
-    if (!surf || !g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
-        return;
-
     IvCanvas* fb = acquireFramebuffer();
-    if (!fb || !fb->addr)
+    if (!surf || !fb || !fb->addr) {
+        std::fprintf(stderr, "InkCanvas: cannot present screen update; framebuffer unavailable\n");
         return;
+    }
 
     RectI r = req.rect.clipped(fb->width, fb->height);
     if (r.empty())
         return;
 
     const auto& labels = g_shell.nativeLabels();
-    if (req.handwrite == HandwriteMode::Restore && req.kind == RefreshKind::Handwrite &&
-        fb->depth == 8 && labels.empty()) {
-        InkPreview::restore(*surf, fb->addr, fb->scanline, r);
-        g_screen.present(RefreshKind::Handwrite, r);
-        return;
-    }
-    if (req.handwrite == HandwriteMode::Ink && req.kind == RefreshKind::Handwrite) {
-        if (fb->depth == 8 && g_iv.SetWeakTimer && labels.empty()) {
-            g_screen.ink.postpone(nowMs());
-            r = g_screen.ink.paint(*surf, fb->addr, fb->scanline, r);
-            if (!r.empty()) g_screen.present(RefreshKind::Handwrite, r);
+    auto kind = req.kind;
+    if (kind == RefreshKind::Handwrite && req.handwrite != HandwriteMode::Direct) {
+        const bool drawing = req.handwrite == HandwriteMode::Ink;
+        if (fb->depth == 8 && labels.empty() && (!drawing || g_iv.SetWeakTimer)) {
+            if (drawing) {
+                ink.postpone(nowMs());
+                r = ink.paint(*surf, fb->addr, fb->scanline, r);
+            } else {
+                InkPreview::restore(*surf, fb->addr, fb->scanline, r);
+            }
+            if (!r.empty()) submit(kind, r);
             return;
         }
-        // Without an idle timer we must present final shades immediately.
-        presentRequest({RefreshKind::Partial, r}, restore);
-        return;
+        kind = RefreshKind::Partial;
     }
+    if (kind == RefreshKind::Fast && !contactDown) kind = RefreshKind::Partial;
+
     // Never elide explicit refreshes, OS restores or the grayscale pass
     // following A2. A matching framebuffer does not imply a settled panel.
     const bool page = r.width() == surf->width && r.height() == surf->height;
-    const bool comparePage = page && req.kind == RefreshKind::Partial && !contactDown;
-    if (!restore && fb->depth == 8 && labels.empty() &&
+    const bool comparePage = page && kind == RefreshKind::Partial && !contactDown;
+    if (!forceRefresh && fb->depth == 8 && labels.empty() &&
         (req.kind == RefreshKind::Fast || comparePage)) {
         r = surf->changedBounds(fb->addr, fb->scanline, r);
-        if (r.empty()) {
-            if (comparePage) g_screen.settle();
-            return;
-        }
     }
+    // Recopy the entire fast-update footprint before settling it, including matching
+    // framebuffer pixels whose on-panel shades can still be wrong.
+    if (kind == RefreshKind::Partial) r.include(fastDamage.clipped(fb->width, fb->height));
+    if (r.empty()) return;
     surf->blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
 
     if (noteFont && !labels.empty()) {
@@ -257,7 +255,7 @@ void presentRequest(const RefreshRequest& req, bool restore) {
             g_iv.SetFont(oldFont, 0);
     }
 
-    g_screen.present(req.kind, r);
+    submit(kind, r);
 }
 
 void onTimerTick() {
@@ -267,16 +265,10 @@ void onTimerTick() {
         const auto now = nowMs();
         g_shell.onTick(now);
         flushToScreen();
-        if (!g_shell.idle()) {
-            g_screen.ink.postpone(now);
-        } else if (auto area = g_screen.ink.takeDue(now); !area.empty()) {
-            // A resting palm can keep contactDown true after the pen lifts.
-            // Reissue even if the task framebuffer already matches the canvas.
-            presentRequest({RefreshKind::Partial, area.expanded(4)}, true);
-        }
+        g_screen.settleInk(now, g_shell.idle());
     }
     if (g_iv.SetWeakTimer) {
-        g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, g_screen.a2.empty() ? 80 : 20);
+        g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, g_screen.tickDelay());
     }
 }
 
@@ -384,7 +376,7 @@ int mainHandler(int type, int par1, int par2) {
             // arrive back-to-back with an unchanged shared buffer.
             bool restore = returning || restoreAfterOverlay || type == kEvtOrientation;
             restoreAfterOverlay = false;
-            presentRequest({RefreshKind::Partial, {0, 0, surface->width, surface->height}}, restore);
+            g_screen.present({RefreshKind::Partial, {0, 0, surface->width, surface->height}}, restore);
             g_screen.settle();
         }
         break;
@@ -394,11 +386,11 @@ int mainHandler(int type, int par1, int par2) {
         // The reader is taking the screen; drop any contact it started.
         std::fprintf(stderr, "InkCanvas: control panel opening\n");
         const bool awaitClear = contactDown;
+        contactDown = false;
         if (g_initialized && visible) {
             g_shell.onPointerCancel(awaitClear);
             flushToScreen();
         }
-        contactDown = false;
         restoreAfterOverlay = true;
         break;
     }

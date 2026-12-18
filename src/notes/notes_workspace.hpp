@@ -345,11 +345,6 @@ public:
                     rememberPen = seenPen = true;
                     if (!fingerPrefSet) ui.fingerDraws = false;
                 }
-                // Keep the first ink update small; queued UI repaints follow it.
-                if (pending.kind != RefreshKind::Full) {
-                    deferredUi.include(pending.rect);
-                    pending.clear();
-                }
             }
             contact(*pen, true);
             return;
