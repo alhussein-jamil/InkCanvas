@@ -112,8 +112,20 @@ inline RectI rasterizeNavigationInk(Surface8& surf, const Stroke& s, const Camer
     RectI dirty;
     Vec2 a = screen(0), b = screen(1);
     if (!validInkPoint(a) || !validInkPoint(b)) return {};
+    const RectI viewport = clip ? clip->clipped(surf.width, surf.height)
+                                : RectI{0, 0, surf.width, surf.height};
     auto emit = [&] {
-        dirty.include(surf.drawCapsule(a.x, a.y, radius, b.x, b.y, radius, shade, highlight, clip));
+        // At thumbnail scale a one-pixel centerline stays connected. Use the
+        // clipped rasterizer for boundary crossings and wider brush marks.
+        if (!highlight && radius <= 0.8f &&
+            a.x >= viewport.x0 && a.x < viewport.x1 && a.y >= viewport.y0 && a.y < viewport.y1 &&
+            b.x >= viewport.x0 && b.x < viewport.x1 && b.y >= viewport.y0 && b.y < viewport.y1) {
+            surf.drawLineBresenham(int(a.x), int(a.y), int(b.x), int(b.y), shade);
+            dirty.include(int(a.x), int(a.y));
+            dirty.include(int(b.x), int(b.y));
+        } else {
+            dirty.include(surf.drawCapsule(a.x, a.y, radius, b.x, b.y, radius, shade, highlight, clip));
+        }
         a = b;
     };
     for (size_t i = 2; i < count; ++i) {

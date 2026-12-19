@@ -29,6 +29,7 @@ public:
 
     virtual bool idle() const = 0;
     virtual bool activeStylus() const { return false; }
+    virtual void reconcileDisplay() {}
     virtual RefreshRequest consumeRefresh() = 0;
 
     virtual const Surface8& framebuffer() const = 0;

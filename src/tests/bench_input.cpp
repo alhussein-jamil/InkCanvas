@@ -53,6 +53,10 @@ int main() {
         bool brush = tool == art::Brush;
         a.ui.brushErase = brush;
         a.ui.tool = brush ? art::Erase : tool;
+        if (tool == art::Line || tool == art::Circle) {
+            a.ui.tool = art::Line;
+            a.ui.activeShape = tool == art::Circle ? ShapeKind::Circle : ShapeKind::Line;
+        }
         for (int i = 0; i < 1800; ++i) {
             Stroke s;
             float x = i * 37 % 1300, y = i * 43 % 1750;

@@ -17,6 +17,8 @@ struct IvCanvas {
     uint8_t* addr;
 };
 
+struct IvControlPanel { int flags; };
+
 struct IvPointer {
     bool active;
     int x;
@@ -78,6 +80,8 @@ struct InkViewAPI {
     // InkView 6.11 inkview/global_gesture.h (area, flags).
     int (*GetGestureFlags)(int, int) = nullptr;
     void (*SetGestureState)(int, int) = nullptr;
+    void (*OpenControlPanel)(IvControlPanel*) = nullptr;
+    void (*OpenMainMenu)() = nullptr;
     void (*SetPanelType)(int)=nullptr;
     void (*OpenKeyboard)(const char*,char*,int,int,void(*)(char*))=nullptr;
     void (*OpenScreen)() = nullptr;
@@ -128,6 +132,8 @@ struct InkViewAPI {
         sym(DrawTextRect,"DrawTextRect");
         sym(GetGestureFlags, "iv_global_gesture_get_current_flags");
         sym(SetGestureState, "iv_global_gesture_set_state");
+        sym(OpenControlPanel, "OpenControlPanel");
+        sym(OpenMainMenu, "OpenMainMenu");
         sym(SetPanelType,"SetPanelType");
         sym(OpenKeyboard,"OpenKeyboard");
         sym(OpenScreen, "OpenScreen");
@@ -167,7 +173,7 @@ struct InkViewAPI {
                                        DynamicUpdateBW != nullptr ||
                                        DynamicUpdate != nullptr ||
                                        PartialUpdate != nullptr;
-        capabilities.edgeGestureApi = GetGestureFlags != nullptr;
+        capabilities.edgeGestureApi = GetGestureFlags && SetGestureState;
         capabilities.keyboardApi = OpenKeyboard != nullptr;
 
         return InkViewMain != nullptr && OpenScreen != nullptr;
@@ -193,10 +199,9 @@ struct InkViewAPI {
     void updateFast(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
         if (UpdateEx && DynamicUpdateA2 && IsInA2Update) {
-            // DynamicUpdateA2 is UpdateEx(UPD_NOREFRESH | UPD_WAIT_BEFORE | A2/A2IN) in
-            // SDK 6.11. Omit UPD_WAIT_BEFORE and pace previews in ScreenUpdates.
-            constexpr int a2 = 4, enterA2 = 6, kUpdNoRefresh = 0x40000;
-            UpdateEx(x, y, w, h, kUpdNoRefresh | (inA2() ? a2 : enterA2));
+            // Leave collision recovery enabled. ScreenUpdates paces submissions.
+            constexpr int a2 = 4, enterA2 = 6;
+            UpdateEx(x, y, w, h, inA2() ? a2 : enterA2);
         } else if (DynamicUpdateA2) {
             DynamicUpdateA2(x, y, w, h);
         } else if (DynamicUpdateBW) {

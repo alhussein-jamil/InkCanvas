@@ -688,11 +688,15 @@ static void testAllFiveBrushesAndSixShapes() {
     }
     assert(app.canvas.strokeCount() >= 5);
 
+    Surface8 replay;
+    replay.resize(app.surface.width, app.surface.height);
     ShapeKind shapes[] = {ShapeKind::Line, ShapeKind::Arrow, ShapeKind::Rect, ShapeKind::Circle, ShapeKind::Triangle, ShapeKind::Axes};
     for (int i = 0; i < 6; ++i) {
         app.ui.activeShape = shapes[i];
         app.ui.tool = art::Line;
         drawPen(650 + (i % 2) * 320, 200 + (i / 2) * 260, 880 + (i % 2) * 320, 380 + (i / 2) * 260);
+        app.canvas.render(replay, {0, 0, replay.width, replay.height});
+        assert(replay.pixels == app.surface.pixels);
     }
     assert(app.canvas.strokeCount() >= 11);
 
@@ -2094,6 +2098,60 @@ static void testDocumentHistoryAndFailure() {
     std::puts("[PASS] Page history, annotation renumbering and failed document write retry");
 }
 
+static void testClippedReplay() {
+    constexpr int w = 257, h = 193;
+    Surface8 full, patch;
+    full.resize(w,h);
+    patch.resize(w,h);
+    for (auto paper : {TemplateType::Blank, TemplateType::DotGrid, TemplateType::Ruled,
+                       TemplateType::SquareGrid, TemplateType::Isometric}) {
+        for (float zoom : {Camera::kMinZoom, 0.75f, 1.37f, Camera::kMaxZoom}) {
+            Canvas c;
+            c.camera = {-73.125f, -39.5f, zoom};
+            c.bg_template = paper;
+            int n = 0;
+            for (auto tool : {ToolType::Pencil, ToolType::Marker, ToolType::Highlighter,
+                              ToolType::Fineliner, ToolType::Fountain}) {
+                Stroke line;
+                line.tool = tool;
+                line.base_width = 3 + n++;
+                for (int i = 0; i < 13; ++i) {
+                    auto p = c.camera.screenToWorld(i * 24 - 12, (i * 73 + n * 59) % 234 - 20);
+                    line.points.push_back({p.x,p.y,uint16_t(i * 317)});
+                }
+                c.addStroke(line);
+            }
+            c.render(full,{0,0,w,h});
+            patch.clear(17);
+            const RectI narrow{19, 13, 20, h};
+            c.render(patch, narrow);
+            for (int y = 0; y < h; ++y)
+                for (int x = 0; x < w; ++x)
+                    assert(patch.pixels[y*w+x] == (narrow.contains(x,y) ? full.pixels[y*w+x] : 17));
+            for (int y = -4; y < h; y += 31)
+                for (int x = -7; x < w; x += 33)
+                    c.render(patch,{x,y,x+33,y+31});
+            assert(full.pixels == patch.pixels);
+            for (int bytes : {1,3,4}) {
+                const int stride = w * bytes + 7;
+                std::vector<uint8_t> fb(stride*h,17);
+                RectI clip{-2,11,w-1,h+1};
+                full.blitToFramebuffer(fb.data(),w,h,w*bytes-1,bytes*8,clip);
+                assert(std::all_of(fb.begin(), fb.end(), [](auto v) { return v == 17; }));
+                full.blitToFramebuffer(fb.data(),w,h,stride,bytes*8,clip);
+                for (int y = 0; y < h; ++y)
+                    for (int x = 0; x < stride; ++x) {
+                        int expected = 17;
+                        if (clip.contains(x/bytes,y))
+                            expected = x%bytes == 3 ? 255 : full.pixels[y*w+x/bytes];
+                        assert(fb[y*stride+x] == expected);
+                    }
+            }
+        }
+    }
+    std::puts("[PASS] Tiled replay and padded framebuffer clipping across templates and zooms");
+}
+
 static void testDamageAndInkTail() {
     Surface8 live, fresh;
     live.resize(256, 192);
@@ -2222,18 +2280,32 @@ static void testInkPreview() {
     for (size_t i = 0; i < fb.size(); ++i) assert(fb[i] <= first[i]);
     assert(preview.due(579).empty());
     auto settle = preview.due(580);
-    assert(settle.x0 == 4 && settle.x1 == 36 && settle.y0 == 8 && settle.y1 == 24);
-    surface.blitToFramebuffer(fb.data(), 64, 32, stride, 8, settle);
+    assert(settle.size() == 1);
+    assert(settle[0].x0 == 4 && settle[0].x1 == 36 && settle[0].y0 == 8 && settle[0].y1 == 24);
+    surface.blitToFramebuffer(fb.data(), 64, 32, stride, 8, settle[0]);
     assert(surface.changedBounds(fb.data(), stride, {0, 0, 64, 32}).empty());
-    preview.coveredBy(settle);
+    preview.coveredBy(settle[0]);
     assert(preview.due(1000).empty());
     surface.fillRect(4, 8, 36, 24, 0);
     assert(!preview.paint(surface, fb.data(), stride, clip).empty());
     assert(preview.paint(surface, fb.data(), stride, clip).empty());
     auto black = preview.due(2000);
-    assert(black.contains(10, 10));
-    preview.coveredBy(black);
+    assert(black.size() == 1 && black[0].contains(10, 10));
+    preview.coveredBy(black[0]);
     assert(preview.due(2001).empty());
+
+    Surface8 distant;
+    distant.resize(160, 32);
+    std::vector<uint8_t> distantFb(160 * 32, 255);
+    InkPreview separated;
+    distant.fillRect(4, 8, 12, 20, 0);
+    distant.fillRect(140, 8, 148, 20, 0);
+    separated.postpone(3000);
+    separated.paint(distant, distantFb.data(), 160, {0, 0, 160, 32});
+    auto regions = separated.due(3180);
+    assert(regions.size() == 2);
+    assert(regions[0].x1 < regions[1].x0 || regions[1].x1 < regions[0].x0);
+    std::puts("[PASS] Distant handwriting patches settle independently");
     std::puts("[PASS] Stable handwriting preview, unchanged retraces and exact idle shades");
 }
 
@@ -2348,6 +2420,7 @@ int main() {
     testDrawingDismissesTools();
     testInkPreview();
     testGrayRefreshPacing();
+    testClippedReplay();
     testDamageAndInkTail();
     testNotebookWorkspace();
     testDocumentHistoryAndFailure();
