@@ -392,7 +392,9 @@ public:
         RectI r = dirty.clipped(std::min(width, fb_w), std::min(height, fb_h));
         if (r.empty()) return;
 
+        if (fb_depth != 8 && fb_depth != 24 && fb_depth != 32) return;
         int bpp = fb_depth >> 3;
+        if (fb_scanline < int64_t(fb_w) * bpp) return;
         int rw = r.width();
         if (bpp == 1) {
             if (rw == width && fb_scanline == width) {
@@ -401,14 +403,14 @@ public:
                 return;
             }
             for (int y = r.y0; y < r.y1; ++y) {
-                std::memcpy(fb_addr + y * fb_scanline + r.x0,
+                std::memcpy(fb_addr + size_t(y) * fb_scanline + r.x0,
                             pixels.data() + static_cast<size_t>(y) * width + r.x0,
                             static_cast<size_t>(rw));
             }
         } else if (bpp == 3) {
             for (int y = r.y0; y < r.y1; ++y) {
                 const uint8_t* src = pixels.data() + static_cast<size_t>(y) * width + r.x0;
-                uint8_t* dst = fb_addr + y * fb_scanline + r.x0 * 3;
+                uint8_t* dst = fb_addr + size_t(y) * fb_scanline + r.x0 * 3;
                 for (int i = 0; i < rw; ++i) {
                     uint8_t v = src[i];
                     dst[0] = v; dst[1] = v; dst[2] = v;
@@ -418,7 +420,7 @@ public:
         } else if (bpp == 4) {
             for (int y = r.y0; y < r.y1; ++y) {
                 const uint8_t* src = pixels.data() + static_cast<size_t>(y) * width + r.x0;
-                uint8_t* dst = fb_addr + y * fb_scanline + r.x0 * 4;
+                uint8_t* dst = fb_addr + size_t(y) * fb_scanline + r.x0 * 4;
                 for (int i = 0; i < rw; ++i) {
                     uint8_t v = src[i];
                     dst[0] = v; dst[1] = v; dst[2] = v; dst[3] = 255;

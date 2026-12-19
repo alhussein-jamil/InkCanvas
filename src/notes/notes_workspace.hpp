@@ -1839,7 +1839,8 @@ private:
         RectI dirty = preview;
         preview = inkBounds(stroke, canvas.camera).clipped(surface.width, surface.height);
         dirty.include(preview);
-        auto kind = renderCanvas(dirty);
+        // On release the workspace is already idle, but the shape is still uncommitted.
+        auto kind = canvas.render(surface, dirty, &stroke);
         if (ui.overChrome(dirty)) overlay();
         pending.merge(livePreview ? kind : RefreshKind::Partial, dirty);
     }

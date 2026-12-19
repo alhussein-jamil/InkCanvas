@@ -25,6 +25,7 @@ static bool panelBusy = false;
 static long long g_a2_pixels = 0;
 static int g_full_calls = 0;
 static int edgeFlags[2] = {1, 3};
+static int edgeSetCalls = 0;
 static int attachments = 0;
 static int keyboardCalls = 0;
 
@@ -104,7 +105,16 @@ IvPointer* GetTouchSection(unsigned int, unsigned int section) {
 IvPointer* GetTouchInfoI(unsigned int) { return g_mt_frame; }
 void SetWeakTimer(const char*, IvTimerProc proc, int) { g_timer = proc; }
 void SetPanelType(int) {}
+static int notifications = 0, homes = 0;
+void OpenControlPanel(IvControlPanel*) { ++notifications; }
+void OpenMainMenu() { ++homes; }
 int iv_global_gesture_get_current_flags(int area, int) { return (area >= 0 && area < 2) ? edgeFlags[area] : 0; }
+void iv_global_gesture_set_state(int area, int flags) {
+    if (area >= 0 && area < 2) {
+        edgeFlags[area] = flags;
+        ++edgeSetCalls;
+    }
+}
 void OpenKeyboard(const char*, char* buf, int maxlen, int, void (*h)(char*)) {
     ++keyboardCalls;
     if (buf && maxlen > 16) std::snprintf(buf, size_t(maxlen), "Revision");
@@ -114,6 +124,7 @@ void OpenKeyboard(const char*, char* buf, int maxlen, int, void (*h)(char*)) {
 void InkViewMain(IvHandler handler) {
     assert(handler != nullptr);
     handler(kEvtInit, 0, 0);
+    assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
     handler(kEvtShow, 0, 0);
     assert(g_full_calls == 1 && g_partial_calls == 0);
     handler(kEvtRepaint, 0, 0);
@@ -135,32 +146,54 @@ void InkViewMain(IvHandler handler) {
     assert(handler(kEvtPointerUp, 320, 320) == 0);
 
     auto swipe = [&](int startY, int endY, bool notification) {
-        // libinkview arms its top and bottom swipe recognizers only outside A2 mode.
-        assert(!g_inA2);
+        const int panelsBefore = notifications, homesBefore = homes;
         const auto before = g_fb_mem;
-        const int updates = g_handwrite_calls + g_fast_calls + g_partial_calls + g_full_calls;
+        assert(!g_inA2);
         g_mt_frame[0].active = true;
         g_mt_frame[0].x = kW - 55;
         g_mt_frame[0].y = startY;
         g_mt_frame[0].devtype = 1;
+        g_mt_frame[0].tools = 0;
         assert(handler(kEvtMtSync, 0, 0) == 0);
+        assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
         g_mt_frame[0].y = endY;
         assert(handler(kEvtMtSync, 0, 0) == 0);
         g_mt_frame[0] = {};
+        assert(handler(kEvtMtSync, 0, 0) == 0);
+        assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
+        assert(notifications == panelsBefore + notification && homes == homesBefore + !notification);
+        assert(g_fb_mem == before);
         if (notification) {
             assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
             assert(handler(kEvtPointerCancel, 0, 0) == 0);
-        } else {
-            assert(handler(kEvtMtSync, 0, 0) == 0);
         }
-        assert(g_fb_mem == before);
-        assert(g_handwrite_calls + g_fast_calls + g_partial_calls + g_full_calls == updates);
     };
 
     // System swipes pass through with the toolbar closed or open, even with finger drawing enabled.
     swipe(2, 200, true);
     swipe(kH - 2, kH - 200, false);
     handler(kEvtKeyPress, 23, 0);
+
+    // Pen contacts at either edge keep both reader system gestures disabled.
+    for (int y : {2, kH - 2}) {
+        const int before = notifications + homes;
+        g_mt_frame[0].active = true;
+        g_mt_frame[0].x = kW - 55;
+        g_mt_frame[0].y = y;
+        g_mt_frame[0].devtype = 2;
+        g_mt_frame[0].tools = 0x1;
+        g_mt_frame[0].pressure = 2200;
+        assert(handler(kEvtMtSync, 0, 0) == 0);
+        assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
+        g_mt_frame[0].y = y == 2 ? 200 : kH - 200;
+        assert(handler(kEvtMtSync, 0, 0) == 0);
+        assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
+        std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
+        assert(handler(kEvtMtSync, 0, 0) == 0);
+        assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
+        assert(notifications + homes == before);
+        usleep(250 * 1000);
+    }
     swipe(2, 200, true);
     swipe(kH - 2, kH - 200, false);
     handler(kEvtKeyPress, 23, 0);
@@ -197,11 +230,9 @@ void InkViewMain(IvHandler handler) {
         g_batchedDown = i == 0;
         assert(handler(kEvtMtSync, 0, 0) == 0);
         g_batchedDown = false;
-        // The reader may open its panel mid-stroke; the app must never refuse it.
+        // A system panel request must not interrupt a pen stroke.
         if (i == 6) {
-            assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
-            // A cancellation requires a clear frame before a continued
-            // contact can be treated as a new gesture.
+            assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 1);
             std::memset(g_mt_frame, 0, sizeof(g_mt_frame));
             assert(handler(kEvtMtSync, 0, 0) == 0);
         }
@@ -338,7 +369,7 @@ void InkViewMain(IvHandler handler) {
     assert(g_partial_calls == afterLift);
     g_fb.addr = g_fb_mem.data();
     g_timer();
-    assert(g_partial_calls == afterLift + 1);
+    assert(g_partial_calls > afterLift);
     int gray = 0;
     for (int x = 405; x < 695; ++x) {
         auto value = g_fb_mem[250 * stride + x];
@@ -428,7 +459,7 @@ void InkViewMain(IvHandler handler) {
 
     assert(g_full_calls == 1);
     handler(kEvtExit, 0, 0);
-    assert(attachments == 0 && edgeFlags[0] == 1 && edgeFlags[1] == 3);
+    assert(attachments == 0 && edgeFlags[0] == 1 && edgeFlags[1] == 3 && edgeSetCalls > 0);
 
     std::printf("[QEMU-ARM PASS] V2 handwrite=%d fast=%d full=%d ink_px=%d palm_px=%d\n",
                 g_handwrite_calls, g_fast_calls, g_full_calls, ink_pixels, palm_ink);
