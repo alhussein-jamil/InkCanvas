@@ -1,36 +1,12 @@
 """Bake icons and type into masks so the reader doesn't need a font or SVG engine."""
 from io import BytesIO
+import json
 from pathlib import Path
 import cairosvg
 from PIL import Image, ImageFont, ImageDraw
 
 root = Path(__file__).resolve().parents[1]
-paths = {
-    'Pen': 'M4 20l1-5L17 3Q19 1 21 4Q22 5 20 7L9 19Z M15 5l4 4 M5 15l4 4',
-    'Brush': 'M9 13Q10 10 19 3Q23 1 21 5Q15 14 12 15 M12 16Q12 21 2 21Q5 19 5 16C5 11 12 11 12 16Z',
-    'Erase': 'M10 20H7L2 15L14 3L22 11L13 20H21 M7 10L15 18',
-    'Line': 'M5 19L19 5 M6 19a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0 M21 5a1.5 1.5 0 1 1-3 0a1.5 1.5 0 1 1 3 0',
-    'Circle': 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0',
-    'Move': 'M12 2V22M2 12H22M9 5l3-3 3 3M5 9l-3 3 3 3M19 9l3 3-3 3M9 19l3 3 3-3',
-    'Fit': 'M3 9V3H9 M15 3H21V9 M3 15V21H9 M15 21H21V15 M9 9H15V15H9Z',
-    'Zoom': 'M17 10a7 7 0 1 1-14 0a7 7 0 1 1 14 0 M15 15L21 21 M7 10h6M10 7v6',
-    'Undo': 'M9 4L3 10L9 16 M4 10H14Q21 10 21 19',
-    'Redo': 'M15 4L21 10L15 16 M20 10H10Q3 10 3 19',
-    'Menu': 'M6 3H20V21H6Z M3 7H8 M3 12H8 M3 17H8 M11 8H16 M11 12H16',
-    'Gear': 'M10 2H14L15 5L17 6L20 5L22 9L19.5 11V13L22 15L20 19L17 18L15 19L14 22H10L9 19L7 18L4 19L2 15L4.5 13V11L2 9L4 5L7 6L9 5Z M15.5 12a3.5 3.5 0 1 1-7 0a3.5 3.5 0 1 1 7 0',
-    'Down': 'M4 8L12 16L20 8',
-    'Save': 'M12 2V15M7 10L12 15L17 10 M3 14V21H21V14',
-    'Refresh': 'M20 5V11H14 M20 11A8 8 0 1 0 19 16',
-    'Help': 'M21 12a9 9 0 1 1-18 0a9 9 0 1 1 18 0 M9 9C9 5 16 5 15 9C15 11 12 11 12 14 M12 17v.2',
-    'Exit': 'M10 3H4V21H10 M9 12H22 M16 6L22 12L16 18',
-    'Plus': 'M4 12H20M12 4V20',
-    'Text': 'M4 7V4H20V7M12 4V20M8 20H16',
-    'Picture': 'M3 3H21V21H3ZM3 17L9 11L13 15L16 12L21 17M15 7a1 1 0 1 1 2 0a1 1 0 1 1-2 0',
-    'Select': 'M3 10V3H10M14 3H21V10M3 14V21H10M11 10L21 15L17 16L15 21Z',
-    'Check': 'M3 13L9 19L21 5',
-    'Trash': 'M3 6H21M9 6V3H15V6M6 6L7 21H17L18 6M10 10V17M14 10V17',
-    'Close': 'M5 5L19 19M5 19L19 5',
-}
+paths = json.loads((root / 'assets/icons.json').read_text(encoding='utf-8'))
 
 
 def render(body, w, h):

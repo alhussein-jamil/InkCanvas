@@ -52,8 +52,10 @@ qemu-test: pb1030
 
 icons:
 	python3 scripts/gen_icons.py
+	python3 scripts/icon_reference.py
 
 check-icons:
+	python3 scripts/icon_reference.py --check
 	file assets/desktop_app_inkcanvas.bmp assets/desktop_app_inkcanvas_f.bmp
 
 # Unpack at the root of the reader's USB storage.
