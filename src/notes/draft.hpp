@@ -37,7 +37,7 @@ public:
     Corner activeCorner = Corner::None;
     Vec2 dragOffset{};
     Vec2 anchorWorld{};       // The corner opposite the one being dragged stays put.
-    RectI lastPainted{};
+    RectI lastPainted{}, wireBox{};
 
     void reset() {
         item = {};
@@ -48,7 +48,7 @@ public:
         dirty = false;
         nextPaintMs = 0;
         activeCorner = Corner::None;
-        lastPainted = {};
+        lastPainted = wireBox = {};
     }
 
     void begin(BoardItem nextItem, size_t idx, size_t existingCount,
@@ -188,25 +188,38 @@ public:
         activeCorner = Corner::None;
     }
 
-    static void drawHandles(Surface8& surface, const RectI& box, int maxY, bool wireframeOnly) {
+    static void drawHandles(Surface8& surface, const RectI& box, int maxY, bool wireframeOnly,
+                            const Surface8* restore = nullptr) {
+        if (box.empty()) return;
+        // The same spans draw and remove the outline. Its interior is untouched.
+        auto fill = [&](int x0, int y0, int x1, int y1, uint8_t gray) {
+            if (restore)
+                restore->blitToFramebuffer(surface.pixels.data(), surface.width, surface.height,
+                                           surface.width, 8, {x0,y0,x1,y1});
+            else surface.fillRect(x0,y0,x1,y1,gray);
+        };
         RectI border = box.expanded(kBorderPad);
         int clipH = std::min(surface.height, maxY);
         auto drawClippedBox = [&](int x0, int y0, int x1, int y1, int thick, uint8_t color) {
             RectI r = RectI{x0, y0, x1, y1}.clipped(surface.width, clipH);
-            if (!r.empty()) surface.strokeRect(r.x0, r.y0, r.x1, r.y1, thick, color);
+            if (r.empty()) return;
+            fill(r.x0, r.y0, r.x1, std::min(r.y1,r.y0+thick), color);
+            fill(r.x0, std::max(r.y0,r.y1-thick), r.x1, r.y1, color);
+            fill(r.x0, r.y0, std::min(r.x1,r.x0+thick), r.y1, color);
+            fill(std::max(r.x0,r.x1-thick), r.y0, r.x1, r.y1, color);
         };
 
         // A white halo keeps the black outline visible over dark photos.
         drawClippedBox(border.x0 - 1, border.y0 - 1, border.x1 + 1, border.y1 + 1, 5, 255);
-        drawClippedBox(border.x0, border.y0, border.x1, border.y1, wireframeOnly ? 3 : 2, 0);
+        if (!restore) drawClippedBox(border.x0, border.y0, border.x1, border.y1, wireframeOnly ? 3 : 2, 0);
 
         if (wireframeOnly) {
             // Mark the center so the outline is easier to line up.
             int cx = (box.x0 + box.x1) / 2;
             int cy = (box.y0 + box.y1) / 2;
             if (cy >= 12 && cy < clipH - 12 && cx >= 12 && cx < surface.width - 12) {
-                surface.fillRect(cx - 10, cy - 1, cx + 11, cy + 2, 0);
-                surface.fillRect(cx - 1, cy - 10, cx + 2, cy + 11, 0);
+                fill(cx - 10, cy - 1, cx + 11, cy + 2, 0);
+                fill(cx - 1, cy - 10, cx + 2, cy + 11, 0);
             }
         }
 
@@ -217,8 +230,8 @@ public:
                             cx[i] + kHandleHalf + 1, cy[i] + kHandleHalf + 1}
                           .clipped(surface.width, clipH);
             if (h.empty()) continue;
-            surface.fillRect(h.x0, h.y0, h.x1, h.y1, 255);
-            surface.strokeRect(h.x0, h.y0, h.x1, h.y1, 3, 0);
+            fill(h.x0, h.y0, h.x1, h.y1, 255);
+            if (!restore) drawClippedBox(h.x0, h.y0, h.x1, h.y1, 3, 0);
         }
     }
 
@@ -231,7 +244,9 @@ public:
         RectI curDirty = box.expanded(kWireRefreshPad).clipped(surface.width, canvasH);
 
         // Restore the old area so the draft doesn't leave a trail.
-        if (!lastPainted.empty()) {
+        if (!lastPainted.empty() && !wireBox.empty()) {
+            drawHandles(surface, wireBox, canvasH, true, &background);
+        } else if (!lastPainted.empty()) {
             background.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height,
                                          surface.width, 8, lastPainted);
         }
@@ -243,6 +258,7 @@ public:
 
         RectI changed = curDirty;
         changed.include(lastPainted);
+        wireBox = wireframeMode ? box : RectI{};
         lastPainted = curDirty;
         nextPaintMs = nowMs + (wireframeMode ? 24 : 40);
         dirty = false;

@@ -162,14 +162,7 @@ public:
     bool activeStylus() const override { return penDown; }
 
     RefreshRequest consumeRefresh() override {
-        if (placing() && draft.dirty && lastInput >= draft.nextPaintMs)
-            paintDraft(draft.interacting);
-        paintLasso(lastInput);
-        previewShape(lastInput);
-        if (mode == Mode::Erase && lastInput >= nextErase)
-            paintErasure();
-        previewNavigation(lastInput);
-        paintBadgeMove(lastInput);
+        paintPending(lastInput);
         auto result = pending;
         pending.clear();
         if (result.rect.empty() && !hintRefresh.empty()) {
@@ -199,14 +192,7 @@ public:
     void onTick(int64_t now) override {
         if (historyAction >= 0 && now >= historyDue) applyHistoryTap();
         if (now >= nextGrayFrame) flushGrayInk(now);
-        if (placing() && draft.dirty && now >= draft.nextPaintMs)
-            paintDraft(draft.interacting);
-        paintLasso(now);
-        previewShape(now);
-        if (mode == Mode::Erase && now >= nextErase)
-            paintErasure();
-        previewNavigation(now);
-        paintBadgeMove(now);
+        paintPending(now);
 
         // Snap a freehand stroke after a 350 ms pause.
         if (mode == Mode::Ink && !snapped && stroke.points.size() >= 8 && (now - holdStart) >= 350) {
@@ -269,7 +255,7 @@ public:
     void rebuildFull(RefreshKind kind = RefreshKind::Partial) {
         if (mode == Mode::LassoDrag) {
             lasso.cached = false;
-            lasso.painted = {};
+            lasso.painted = lasso.wireBox = {};
             lasso.nextPaint = 0;
             lasso.dirty = true;
         }
@@ -502,7 +488,6 @@ public:
                 if (interactionDraftValid) draft.item = interactionDraft;
                 draft.dirty = false;
                 draft.lastPainted = {};
-                draft.endInteraction();
                 interactionDraftValid = false;
             }
             mode = Mode::Idle;
@@ -671,7 +656,7 @@ private:
         RectF bounds;
         Vec2 anchor, diagonal, delta;
         float scale = 1.0f;
-        RectI painted, swept;
+        RectI painted, swept, wireBox;
         int64_t nextPaint = 0;
         bool cached = false, dirty = false;
 
@@ -1069,8 +1054,8 @@ private:
         }
         auto box = selectionBox(lasso.transformed());
         auto dirty = box.expanded(DraftController::kWireRefreshPad).clipped(surface.width, surface.height);
-        background.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height,
-                                     surface.width, 8, lasso.painted);
+        DraftController::drawHandles(surface, lasso.wireBox, surface.height, true, &background);
+        lasso.wireBox = box;
         DraftController::drawHandles(surface, box, surface.height, true);
         changed.include(lasso.painted);
         changed.include(dirty);
@@ -1813,6 +1798,17 @@ private:
             background.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height, surface.width, 8, preview);
     }
 
+    void paintPending(int64_t now) {
+        if (placing() && draft.dirty && now >= draft.nextPaintMs)
+            paintDraft(draft.interacting);
+        paintLasso(now);
+        previewShape(now);
+        if (mode == Mode::Erase && !eraseCenters.empty() && now >= nextErase)
+            paintErasure();
+        previewNavigation(now);
+        paintBadgeMove(now);
+    }
+
     void previewShape(int64_t now) {
         if (mode != Mode::Shape || !shapePending || now < nextPreview) return;
         if (preview.empty() && (last - origin).lengthSq() < 9.0f) return;
@@ -1836,11 +1832,23 @@ private:
 
     void shape(Vec2 pos, bool livePreview = false) {
         ShapeBuilder::build(ui.activeShape, origin, pos, canvas.camera, livePreview, stroke.points);
-        RectI dirty = preview;
+        const RectI previous = preview;
+        RectI dirty = previous;
         preview = inkBounds(stroke, canvas.camera).clipped(surface.width, surface.height);
         dirty.include(preview);
-        // On release the workspace is already idle, but the shape is still uncommitted.
-        auto kind = canvas.render(surface, dirty, &stroke);
+        // The snapshot already contains the page below a top-layer preview.
+        // On release always composite the exact shape in layer order.
+        RefreshKind kind;
+        if (livePreview && ui.hidden && ui.hint.empty() && !canvas.layers.empty() &&
+            stroke.layer_id == canvas.layers.back().id && background.width == surface.width &&
+            background.height == surface.height) {
+            background.blitToFramebuffer(surface.pixels.data(), surface.width, surface.height,
+                                         surface.width, 8, previous);
+            rasterizeStrokeBounded(surface, stroke, canvas.camera, &preview);
+            kind = inkRefresh(stroke);
+        } else {
+            kind = canvas.render(surface, dirty, &stroke);
+        }
         if (ui.overChrome(dirty)) overlay();
         pending.merge(livePreview ? kind : RefreshKind::Partial, dirty);
     }
@@ -2004,12 +2012,14 @@ private:
                                                   navContentBounds.height() * cam.zoom < surface.height / 2));
             }
             zoomUnlocked = false;
-            if (navigationPending) presentNavigation(lastInput);
-            renderedCamera = cam;
-            renderedFast = false;
-            nextPan = 0;
+            // Preserve the actual preview camera and pending work on pan → pinch.
+            if (!continuingNavigation) {
+                renderedCamera = cam;
+                renderedFast = false;
+                nextPan = 0;
+                moved = false;
+            }
             gestureStart = center;
-            moved = false;
             downTime = lastInput;
             initialSpan = std::max(1.0f, distance);
             initialZoom = cam.zoom;
