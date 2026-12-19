@@ -97,13 +97,26 @@ struct PenDownStats {
     }
 } g_penDown;
 
-// InkView's system swipes only arm outside A2 mode. Settle A2 in grayscale
-// when the last contact lifts, or sooner if a grayscale redraw is requested.
+// Preview damage is local. A single delayed page replay also covers panel
+// transitions lost outside the reported damage, which memory comparisons miss.
+enum class Presentation { Normal, Repaint, Force, Repair };
 class ScreenUpdates {
     InkPreview ink;
     RectI fastDamage;
     RectI retry;
     int64_t busySince = 0;
+    int64_t replayAt = 0;
+    static constexpr int64_t quietMs = 1000;
+
+    bool readyForRepair(int64_t now) {
+        if (g_iv.PendingHwEventsCount && g_iv.PendingHwEventsCount() > 0) return false;
+        if (g_iv.IsUpdateInProcess && g_iv.IsUpdateInProcess()) {
+            if (!busySince) busySince = now;
+            if (now - busySince < 250) return false;
+        }
+        busySince = 0;
+        return true;
+    }
 
     int64_t lastPreviewEnd = 0;
     int64_t previewGap = 8;
@@ -157,40 +170,42 @@ public:
         return elapsed >= 64 || !g_iv.PendingHwEventsCount || g_iv.PendingHwEventsCount() <= 1;
     }
 
-    void present(const RefreshRequest& req, bool forceRefresh = false, bool comparePage = false);
+    void present(const RefreshRequest& req, Presentation policy = Presentation::Normal);
 
     void settle() {
         if (contactDown) return;
-        if (!retry.empty()) present({RefreshKind::Partial, retry}, true);
-        if (!fastDamage.empty()) present({RefreshKind::Partial, fastDamage}, true);
+        if (!retry.empty()) present({RefreshKind::Partial, retry}, Presentation::Force);
+        if (!fastDamage.empty()) present({RefreshKind::Partial, fastDamage}, Presentation::Force);
         if (fastDamage.empty() && g_iv.inA2() && g_iv.ExitUpdateA2) {
             std::fprintf(stderr, "InkCanvas: A2 mode left on with no contact; exiting it\n");
             g_iv.ExitUpdateA2();
         }
     }
 
-    void settleInk(int64_t now, bool workspaceIdle) {
-        if (!workspaceIdle) {
+    void serviceIdle(int64_t now) {
+        if (!g_shell.idle() || g_shell.activeStylus()) {
             busySince = 0;
             ink.postpone(now);
-        } else {
-            // A resting palm can keep contactDown true after the pen lifts.
-            // Bound synchronous display work so queued pen input gets a turn.
-            const auto start = nowMs();
-            for (int i = 0; i < 4; ++i) {
-                const auto regions = ink.due(now);
-                if (regions.empty()) break;
-                const auto area = regions.back();
-                if (i && (nowMs() - start >= 12 ||
-                          (g_iv.PendingHwEventsCount && g_iv.PendingHwEventsCount() > 0))) break;
-                if (g_iv.IsUpdateInProcess && g_iv.IsUpdateInProcess()) {
-                    if (!busySince) busySince = now;
-                    if (now - busySince < 250) break;
-                }
-                busySince = 0;
-                present({RefreshKind::Partial, area.expanded(4)}, true);
-                if (!retry.empty()) break;
-            }
+            if (replayAt) replayAt = now + quietMs;
+            return;
+        }
+        if (!retry.empty() || !fastDamage.empty()) return;
+        if (replayAt && now >= replayAt) {
+            if (!readyForRepair(now)) return;
+            const auto* page = g_shell.surface();
+            if (!page) return;
+            g_shell.reconcileDisplay();
+            replayAt = 0;
+            present({RefreshKind::Partial, {0, 0, page->width, page->height}}, Presentation::Repair);
+            return;
+        }
+        // Never hold the input loop through a long series of blocking updates.
+        const auto start = nowMs();
+        for (int i = 0; i < 4; ++i) {
+            const auto regions = ink.due(now);
+            if (regions.empty() || nowMs() - start >= 12 || !readyForRepair(now)) break;
+            present({RefreshKind::Partial, regions.back().expanded(4)}, Presentation::Repair);
+            if (!retry.empty()) break;
         }
     }
 
@@ -207,17 +222,17 @@ void flushToScreen() {
     }
     // A workspace can queue more than one update, e.g. pen-down ink, then the UI it
     // held back. Each goes out as its own update, in order.
-    for (int i = 0; i < 4; ++i) {
+    for (;;) {
         RefreshRequest req = g_shell.consumeRefresh();
         if (req.kind == RefreshKind::None || req.rect.empty())
             break;
-        g_screen.present(req, restoreAfterOverlay && req.kind == RefreshKind::Partial);
+        g_screen.present(req, restoreAfterOverlay ? Presentation::Force : Presentation::Normal);
         if (req.kind == RefreshKind::Full || !contactDown) restoreAfterOverlay = false;
     }
     g_screen.settle();
 }
 
-void ScreenUpdates::present(const RefreshRequest& req, bool forceRefresh, bool comparePage) {
+void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     const Surface8* surf = g_shell.surface();
     IvCanvas* fb = acquireFramebuffer();
     if (!surf || !fb || !fb->addr || fb->width != surf->width || fb->height != surf->height ||
@@ -234,13 +249,18 @@ void ScreenUpdates::present(const RefreshRequest& req, bool forceRefresh, bool c
     if (recovering) {
         r.include(retry.clipped(fb->width, fb->height));
         retry = {};
-        forceRefresh = true;
+        policy = Presentation::Force;
     }
     if (r.empty())
         return;
 
     const auto& labels = g_shell.nativeLabels();
     auto kind = recovering && req.kind != RefreshKind::Full ? RefreshKind::Partial : req.kind;
+    if (kind == RefreshKind::Full) replayAt = 0;
+    else if (policy == Presentation::Normal || policy == Presentation::Force) {
+        // Timer-driven chrome changes must not push an existing deadline back.
+        if (!replayAt || contactDown || !g_shell.idle()) replayAt = nowMs() + quietMs;
+    }
     if (kind == RefreshKind::Handwrite && req.handwrite != HandwriteMode::Direct) {
         const bool drawing = req.handwrite == HandwriteMode::Ink;
         if (fb->depth == 8 && labels.empty() && (!drawing || g_iv.SetWeakTimer)) {
@@ -260,8 +280,8 @@ void ScreenUpdates::present(const RefreshRequest& req, bool forceRefresh, bool c
 
     // Never elide explicit refreshes, OS restores or the grayscale pass
     // following A2. A matching framebuffer does not imply a settled panel.
-    if (!forceRefresh && fb->depth == 8 && labels.empty() &&
-        (req.kind == RefreshKind::Fast || comparePage)) {
+    if (fb->depth == 8 && labels.empty() && (policy == Presentation::Repaint ||
+        (policy == Presentation::Normal && req.kind == RefreshKind::Fast))) {
         r = surf->changedBounds(fb->addr, fb->scanline, r);
     }
     // Recopy the entire fast-update footprint before settling it, including matching
@@ -294,8 +314,11 @@ void onTimerTick() {
     if (visible) {
         const auto now = nowMs();
         g_shell.onTick(now);
-        flushToScreen();
-        g_screen.settleInk(now, g_shell.idle());
+        // Keep autosave running while the reader owns the display.
+        if (!restoreAfterOverlay) {
+            flushToScreen();
+            g_screen.serviceIdle(now);
+        }
     }
     if (g_iv.SetWeakTimer) {
         g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, g_screen.tickDelay());
@@ -403,13 +426,15 @@ int mainHandler(int type, int par1, int par2) {
         g_edges.acquire(g_iv);
         releaseFramebuffer();
         if (syncScreenSize()) {
+            restoreAfterOverlay = false;
             flushToScreen();
         } else if (const auto* surface = g_shell.surface()) {
             // Init already presented the first frame. Show and repaint can
             // arrive back-to-back with an unchanged shared buffer.
             bool restore = returning || restoreAfterOverlay || type == kEvtOrientation;
             restoreAfterOverlay = false;
-            g_screen.present({RefreshKind::Partial, {0, 0, surface->width, surface->height}}, restore, !contactDown);
+            g_screen.present({RefreshKind::Partial, {0, 0, surface->width, surface->height}},
+                             restore || contactDown ? Presentation::Force : Presentation::Repaint);
             g_screen.settle();
         }
         break;
@@ -456,6 +481,7 @@ int mainHandler(int type, int par1, int par2) {
             }
             if (frame.size() > 1) normalizePointerFrame(frame, nowUs());
             contactDown = !frame.empty();
+            restoreAfterOverlay = false;
             if (contactDown && !g_edges.rejected()) {
                 if (const auto* surface = g_shell.surface()) {
                     UiLayout layout;

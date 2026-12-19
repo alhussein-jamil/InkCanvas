@@ -65,8 +65,10 @@ void DynamicUpdateBW(int, int, int, int) { ++g_fast_calls; g_inA2 = false; }
 void DynamicUpdate(int, int, int, int) { ++g_fast_calls; g_inA2 = false; }
 static int missingX = -1, missingY = -1;
 static bool restoredPixel = false;
+static int pageRepairs = 0;
 void PartialUpdate(int x, int y, int w, int h) {
     ++g_partial_calls;
+    if (x == 0 && y == 0 && w == kW && h == kH) ++pageRepairs;
     g_inA2 = false;
     if (!g_a2_damage.empty()) {
         assert(x <= g_a2_damage.x0 && y <= g_a2_damage.y0 &&
@@ -83,7 +85,7 @@ void UpdateEx(int x, int y, int width, int height, int flags) {
         g_inA2 = false;
         return;
     }
-    assert(flags == ((1 << 18) | (g_inA2 ? 4 : 6)));
+    assert(flags == (g_inA2 ? 4 : 6));
     DynamicUpdateA2(x, y, width, height);
     ++g_async_a2_calls;
     g_a2_pixels += static_cast<long long>(width) * height;
@@ -457,6 +459,29 @@ void InkViewMain(IvHandler handler) {
         swipe(kH - 2, kH - 200, false);
     }
 
+    // A lost waveform can leave a patch blank even after all regional
+    // repairs have completed. Simulate panel loss without changing RAM.
+    handler(kEvtRepaint, 0, 0);
+    usleep(300000);
+    g_timer();
+    restoredPixel = false;
+    missingX = -1;
+    for (int y = 200; y < kH - 200 && missingX < 0; ++y)
+        for (int x = 200; x < kW - 200; ++x)
+            if (g_fb_mem[y*stride+x] == 0) { missingX = x; missingY = y; break; }
+    assert(missingX >= 0);
+    const int pages = pageRepairs;
+    usleep(1100000);
+    g_pending_events = 2;
+    g_timer();
+    assert(pageRepairs == pages);
+    g_pending_events = 0;
+    g_timer();
+    assert(pageRepairs == pages + 1 && restoredPixel);
+    usleep(1100000);
+    g_timer();
+    assert(pageRepairs == pages + 1);
+    std::puts("[QEMU-ARM PASS] Idle replay covers off-stroke loss once and defers to input");
     assert(g_full_calls == 1);
     handler(kEvtExit, 0, 0);
     assert(attachments == 0 && edgeFlags[0] == 1 && edgeFlags[1] == 3 && edgeSetCalls > 0);

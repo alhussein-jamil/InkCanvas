@@ -161,6 +161,13 @@ public:
     bool idle() const override { return mode == Mode::Idle; }
     bool activeStylus() const override { return penDown; }
 
+    void reconcileDisplay() override {
+        // Preserve uncommitted placement and the two-tap shape cursor.
+        if (!idle() || placing() || awaitingEnd) return;
+        canvas.render(surface, {0, 0, surface.width, surface.height});
+        overlay();
+    }
+
     RefreshRequest consumeRefresh() override {
         paintPending(lastInput);
         auto result = pending;

@@ -71,6 +71,8 @@ public:
     bool idle() const { return !workspace_ || workspace_->idle(); }
     bool activeStylus() const { return workspace_ && workspace_->activeStylus(); }
 
+    void reconcileDisplay() { if (workspace_) workspace_->reconcileDisplay(); }
+
     RefreshRequest consumeRefresh() {
         return workspace_ ? workspace_->consumeRefresh() : RefreshRequest{};
     }

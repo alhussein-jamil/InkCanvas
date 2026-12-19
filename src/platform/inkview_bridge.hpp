@@ -199,10 +199,9 @@ struct InkViewAPI {
     void updateFast(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
         if (UpdateEx && DynamicUpdateA2 && IsInA2Update) {
-            // DynamicUpdateA2 is UpdateEx(UPD_NOREFRESH | UPD_WAIT_BEFORE | A2/A2IN) in
-            // SDK 6.11. Omit UPD_WAIT_BEFORE and pace previews in ScreenUpdates.
-            constexpr int a2 = 4, enterA2 = 6, kUpdNoRefresh = 0x40000;
-            UpdateEx(x, y, w, h, kUpdNoRefresh | (inA2() ? a2 : enterA2));
+            // Leave collision recovery enabled. ScreenUpdates paces submissions.
+            constexpr int a2 = 4, enterA2 = 6;
+            UpdateEx(x, y, w, h, inA2() ? a2 : enterA2);
         } else if (DynamicUpdateA2) {
             DynamicUpdateA2(x, y, w, h);
         } else if (DynamicUpdateBW) {
