@@ -22,11 +22,10 @@ jobs:
             g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf \
             qemu-user file python3
 
-      - name: Build and test InkCanvas
-        run: ./scripts/build_pb1030.sh
-
-      - name: Make the archive and checksum
-        run: make dist VERSION="${GITHUB_REF_NAME}"
+      - name: Build, test and package InkCanvas
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: ./scripts/build_pb1030.sh --dist
 
       - name: Publish the tagged release
         env:

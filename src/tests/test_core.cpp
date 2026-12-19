@@ -1,4 +1,5 @@
 #include "../app/shell.hpp"
+#include "../platform/ink_preview.hpp"
 #include "../notes/notes_workspace.hpp"
 
 #include <cassert>
@@ -23,6 +24,12 @@ struct TestDirectory {
 
     ~TestDirectory() { std::filesystem::remove_all(path); }
 };
+
+static Canvas loadSavedCanvas(const std::string& dir) {
+    NotebookDocument document;
+    assert(Storage::loadDocument(dir + "/notebook_1.indb", document));
+    return std::move(document.activePage()->canvas);
+}
 
 static void testSpatialIndexAndPerf() {
     Canvas c;
@@ -113,8 +120,7 @@ static void testDenseNavigationAtWorldEdges() {
         const float step = (fine.screenToWorld(701, 0).x - fine.screenToWorld(700, 0).x) * Camera::kMaxZoom;
         assert(std::abs(step - 1) < 0.25f);
         assert(app.forceSave());
-        Canvas saved;
-        assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", saved));
+        auto saved = loadSavedCanvas(dir.path);
         assert(saved.camera.x == cam.x && saved.findStroke(wideID));
         pan(to);
         assert(pan(from).kind == RefreshKind::Fast);
@@ -136,7 +142,7 @@ static void testDenseNavigationAtWorldEdges() {
     app.onTick(t + 100);
     assert(app.consumeRefresh().kind == RefreshKind::Fast);
     assert(move(740, t + 105).rect.empty());
-    assert(move(720, t + 120).rect.empty());
+    assert(move(720, t + 120).kind == RefreshKind::Fast);
     const Camera finalCamera = app.canvas.camera;
     app.onPointerFrame({}, t + 125);
     assert(app.consumeRefresh().kind == RefreshKind::Partial);
@@ -263,8 +269,7 @@ static void testLassoToolbar() {
         assert(app.canvas.items.size() == 1 && app.canvas.items.front().bitmap == backdrop);
         assert(app.canvas.findStroke(outsideId));
         assert(app.forceSave());
-        Canvas saved;
-        assert(Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
+        auto saved = loadSavedCanvas(dir);
         assert(!saved.findStroke(selectedId) && saved.findStroke(outsideId));
         assert(app.canvas.undo() && app.canvas.findStroke(selectedId));
         assert(app.canvas.items.size() == 3);
@@ -337,7 +342,8 @@ static void testLassoToolbar() {
         assert(app.canvas.items[1].scale == 1.0f);
         assert(app.canvas.findStroke(selectedId)->points.back().x == moved.points.back().x);
         assert(app.canvas.redo() && app.canvas.findStroke(selectedId)->points.back().x == scaled.points.back().x);
-        assert(app.forceSave() && Storage::loadNotebook(std::string(dir) + "/notebook_1.inkc", saved));
+        assert(app.forceSave());
+        saved = loadSavedCanvas(dir);
         assert(saved.findStroke(selectedId)->base_width == scaled.base_width);
         assert(std::abs(saved.items[1].scale - scale) < 0.001f);
         assert(saved.items[2].text == "Note" && std::abs(saved.items[2].scale - scale) < 0.001f);
@@ -484,8 +490,7 @@ static void testCancellationInvariantAndErasureRollback() {
     suspended.onPointerFrame({finger(0, {400, 500}, 170), finger(1, {600, 500}, 170)}, 170);
     suspended.onPointerFrame({finger(0, {350, 540}, 190), finger(1, {550, 540}, 190)}, 190);
     suspended.suspend();
-    Canvas savedAfterSuspend;
-    assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", savedAfterSuspend));
+    auto savedAfterSuspend = loadSavedCanvas(dir.path);
     assert(savedAfterSuspend.camera.x == savedCamera.x && savedAfterSuspend.camera.y == savedCamera.y &&
            savedAfterSuspend.camera.zoom == savedCamera.zoom);
 
@@ -503,13 +508,9 @@ static void testCancellationInvariantAndErasureRollback() {
            continuous.canvas.camera.zoom == continuousStart.zoom &&
            !continuous.canvas.dirty_flag);
     continuous.suspend();
-    Canvas continuousNotebook;
-    assert(Storage::loadNotebook(std::string(dir.path) + "/notebook_1.inkc", continuousNotebook));
     NotebookDocument continuousDocument;
     assert(Storage::loadDocument(std::string(dir.path) + "/notebook_1.indb", continuousDocument));
-    assert(continuousNotebook.camera.x == continuousStart.x &&
-           continuousNotebook.camera.y == continuousStart.y &&
-           continuousDocument.activePage()->canvas.camera.x == continuousStart.x &&
+    assert(continuousDocument.activePage()->canvas.camera.x == continuousStart.x &&
            continuousDocument.activePage()->canvas.camera.y == continuousStart.y);
 
     InkCanvasApp draftApp;
@@ -566,6 +567,53 @@ static void testPointerCancelDiscardsActiveGesture() {
     app.onPointerFrame({}, 220);
     assert(app.canvas.strokeCount() == 1);
     std::puts("[PASS] Pointer cancellation discards partial gestures");
+}
+
+static void testPenHandoffPreservesCanvasRefresh() {
+    auto finger = [](int slot, float x, float y, int64_t now) {
+        return PointerSample{slot, true, x, y, 0, 0, 0, InputDevKind::Capacitive, 0, now};
+    };
+    auto pen = [](int64_t now) {
+        return PointerSample{0, true, 600, 700, 3000, 0, 0, InputDevKind::Digitizer, kToolPen, now};
+    };
+    for (int64_t handoff : {150, 350}) {
+        TestDirectory dir;
+        InkCanvasApp app;
+        app.init(1404, 1872, dir.path);
+        app.ui.fingerDraws = false;
+        const auto start = app.canvas.camera;
+        app.consumeRefresh();
+        app.onPointerFrame({finger(0, 400, 500, 100), finger(1, 700, 500, 100)}, 100);
+        app.onPointerFrame({finger(0, 460, 500, 130), finger(1, 760, 500, 130)}, 130);
+        assert(app.consumeRefresh().kind == RefreshKind::Fast);
+        const auto moved = app.canvas.camera;
+        assert(moved.x != start.x);
+        app.onPointerFrame({pen(handoff), finger(1, 760, 500, handoff)}, handoff);
+        assert(app.consumeRefresh().kind == RefreshKind::Partial);
+        assert(app.canvas.camera.x == (handoff == 150 ? start.x : moved.x));
+    }
+
+    TestDirectory dir;
+    InkCanvasApp app;
+    app.init(1404, 1872, dir.path);
+    app.ui.fingerDraws = true;
+    Stroke gray;
+    gray.points = {{250, 400}, {450, 400}};
+    gray.base_width = 12;
+    gray.gray = 128;
+    app.canvas.addStroke(gray);
+    app.rebuildFull();
+    app.consumeRefresh();
+    auto pixel = [&] { return app.surface.pixels[400*app.surface.width+350]; };
+    const auto original = pixel();
+    assert(original > 0 && original < 255);
+    app.onPointerFrame({finger(1, 350, 400, 100)}, 100);
+    assert(app.consumeRefresh().kind == RefreshKind::Handwrite && pixel() < original);
+    app.onPointerFrame({pen(130), finger(1, 350, 400, 130)}, 130);
+    const auto refresh = app.consumeRefresh();
+    assert(refresh.kind == RefreshKind::Partial && refresh.rect.contains(350, 400) &&
+           refresh.rect.contains(600, 700) && pixel() == original);
+    std::puts("[PASS] Pen handoff settles a pan or canceled finger ink without waiting for lift");
 }
 
 static void testAllFiveBrushesAndSixShapes() {
@@ -671,6 +719,122 @@ static void testAllFiveBrushesAndSixShapes() {
     std::puts("[PASS] Corner badge, five brushes and six shapes");
 }
 
+static void testRotatedPalmContacts(bool fingerDrawing) {
+    for (int turn = 0; turn < 4; ++turn) {
+        TestDirectory temp;
+        InkCanvasApp app;
+        const int w = turn % 2 ? 1872 : 1404, h = turn % 2 ? 1404 : 1872;
+        Storage::writeTextAtomic(std::string(temp.path) + "/finger-draws", fingerDrawing ? "1" : "0");
+        app.init(w, h, temp.path);
+        app.ui.hint.clear();
+        int64_t t = 500;
+        auto at = [&](int slot, float x, float y) {
+            for (int i = 0; i < turn; ++i) {
+                float old = x;
+                x = -y;
+                y = old;
+            }
+            return PointerSample{slot, true, w/2+x, h/2+y, 0, 0, 0, InputDevKind::Capacitive, 0, t};
+        };
+        auto pen = at(0, -250, -300);
+        pen.dev = InputDevKind::Digitizer;
+        pen.tools = kToolPen;
+        pen.pressure = 2000;
+        auto pair = [&](int elapsed, float x, float y) {
+            app.onPointerFrame({at(1, x, 0), at(2, y, 0)}, t + elapsed);
+        };
+        auto release = [&](int elapsed) {
+            app.onPointerFrame({}, t + elapsed);
+            app.onTick(t + elapsed + 100);
+            t += elapsed + 400;
+        };
+        app.onPointerFrame({pen}, t);
+        release(40);
+        assert(app.ui.fingerDraws == fingerDrawing);
+        pair(0, 0, 45);                         // Split contact
+        pair(60, 30, 230);
+        release(100);
+        pair(0, 0, 205);                        // Brief contact
+        release(14);
+        pair(0, 0, 205);                        // One contact drifts
+        pair(45, 80, 207);
+        release(100);
+        app.onPointerFrame({at(1, 0, 0)}, t);   // Late second contact
+        pair(200, 0, 205);
+        release(235);
+        pair(0, 0, 205);                        // Recycled slot
+        app.onPointerFrame({at(2, 205, 0)}, t + 45);
+        pair(55, 0, 205);
+        release(90);
+        pair(0, 0, 205);                        // Hand lifts just before writing
+        app.onPointerFrame({}, t + 65);
+        app.onPointerFrame({pen}, t + 95);
+        release(130);
+        assert(app.canvas.strokeCount() == 2);
+        pair(0, 0, 205);
+        pair(45, 70, 275);
+        assert(app.consumeRefresh().kind != RefreshKind::None);
+        app.onPointerFrame({pen, at(1, 70, 0), at(2, 275, 0)}, t + 95);
+        release(125);
+        assert(app.canvas.strokeCount() == 3);
+        assert(app.canvas.camera.x == 0 && app.canvas.camera.y == 0 && app.canvas.camera.zoom == 1);
+        pair(0, 0, 205);
+        release(85);
+        assert(app.canvas.strokeCount() == 2);
+        app.onPointerFrame({at(1, 0, 0), at(2, 150, 0), at(3, 300, 0)}, t);
+        release(85);
+        assert(app.canvas.strokeCount() == 3);
+        app.consumeRefresh();
+        pair(0, 0, 205);
+        pair(40, -60, 265);
+        assert(app.consumeRefresh().kind == RefreshKind::Fast);
+        assert(app.canvas.camera.zoom > 1.5f);
+        auto map = app.ui.miniMapRect();
+        int white = 0, black = 0;
+        for (int y = app.ui.layout.topY(214); y < app.ui.layout.topY(246); ++y)
+            for (int x = map.x0 + 20; x < map.x1 - 20; ++x) {
+                auto gray = app.surface.pixels[y*w+x];
+                white += gray == 255;
+                black += gray == 0;
+            }
+        assert(white > 10 && black > 100);
+        release(100);
+        app.consumeRefresh();
+        auto final = app.surface.pixels;
+        app.rebuildFull();
+        assert(app.surface.pixels == final);
+        assert(app.canvas.strokeCount() == 3);
+        // A wide start must allow zoom-out even with a short thumb stroke.
+        float before = app.canvas.camera.zoom;
+        pair(0, -475, 475);
+        pair(45, -465, 250);
+        release(110);
+        assert(std::abs(app.canvas.camera.zoom - before * 715/950) < 0.001f);
+        before = app.canvas.camera.zoom;
+        app.onPointerFrame({at(1, -100, 0)}, t);
+        pair(170, -100, 100);
+        pair(215, -85, 85);
+        release(280);
+        assert(std::abs(app.canvas.camera.zoom - before * 0.85f) < 0.001f);
+        before = app.canvas.camera.zoom;
+        pair(0, -200, 200);
+        pair(30, -200, 165);
+        pair(60, -200, 120);
+        assert(app.canvas.camera.zoom == before);
+        pair(90, -200, 80);
+        release(140);
+        assert(std::abs(app.canvas.camera.zoom - before * 0.7f) < 0.001f);
+        pair(0, -460, 460);
+        release(80);
+        assert(app.canvas.strokeCount() == 3);
+        pair(0, 0, 205);
+        app.resize(h, w);
+        release(90);
+        assert(app.canvas.strokeCount() == 3);
+    }
+    std::puts("[PASS] Palm rejection, finger drawing, history and zoom display in four rotations");
+}
+
 static void testUnifiedGesturesAndPalmRejection() {
     TestDirectory temp;
     std::string dir = temp.path;
@@ -705,6 +869,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     }, t);
     t += 80;
     app.onPointerFrame({}, t);
+    app.onTick(t + 80);
     assert(app.canvas.strokeCount() == 0);
 
     // Tap with three fingers to redo.
@@ -716,6 +881,7 @@ static void testUnifiedGesturesAndPalmRejection() {
     }, t);
     t += 80;
     app.onPointerFrame({}, t);
+    app.onTick(t + 80);
     assert(app.canvas.strokeCount() == 1);
 
     // Pinch with two fingers to zoom.
@@ -801,8 +967,7 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     app.init(1404, 1872, dir);
     app.canvas.changeItem(0, &dc.item);
     app.forceSave();
-    Canvas loaded;
-    assert(Storage::loadNotebook(dir + "/notebook_1.inkc", loaded));
+    auto loaded = loadSavedCanvas(dir);
     assert(loaded.items.size() == 1);
     assert(Storage::exportSVG(dir + "/out.svg", loaded));
     assert(Storage::exportPNG(dir + "/out.png", app.surface));
@@ -827,8 +992,6 @@ static void testAppShellAndStylusClassifier() {
     shell.init(1404, 1872, dir);
     shell.consumeRefresh();
 
-    assert(shell.activeWorkspace() != nullptr);
-    assert(std::string(shell.activeWorkspace()->id()) == "notes");
     assert(shell.surface() != nullptr && shell.surface()->width == 1404 && shell.surface()->height == 1872);
     assert(shell.idle());
 
@@ -935,8 +1098,8 @@ static void testNotesFlowAndCleanList() {
     assert(app.ui.notes.size() == 2);
 
     // With no readable note left, delete must start fresh without recreating the old file.
-    std::ofstream(dir + "/notebook_1.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
-    std::ofstream(dir + "/notebook_2.inkc", std::ios::binary | std::ios::trunc).write("bad", 3);
+    std::ofstream(dir + "/notebook_1.indb", std::ios::binary | std::ios::trunc).write("bad", 3);
+    std::ofstream(dir + "/notebook_2.indb", std::ios::binary | std::ios::trunc).write("bad", 3);
     if (app.ui.panel != Controls::Panel::Menu)
         assert(tapAction(art::Menu, 1550));
     int currentRow = -1;
@@ -950,8 +1113,8 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(Controls::DeleteRow + currentRow, 1600));
     assert(tapAction(Controls::DeleteRow + currentRow, 1620));
     assert(app.forceSave());
-    assert(!std::filesystem::exists(dir + "/notebook_3.inkc"));
-    assert(std::filesystem::exists(dir + "/notebook_4.inkc"));
+    assert(!std::filesystem::exists(dir + "/notebook_3.indb"));
+    assert(std::filesystem::exists(dir + "/notebook_4.indb"));
 
     // Opening an unreadable note reports the error instead of claiming it opened.
     if (app.ui.panel != Controls::Panel::Menu)
@@ -1090,7 +1253,8 @@ static void testRobustnessAndStress() {
         a.onTick(t + 3000);
         assert(!a.ui.showWhisper);
         a.forceSave();
-        assert(fs::exists(dir + "/e2e/notebook_1.inkc"));
+        assert(fs::exists(dir + "/e2e/notebook_1.indb"));
+        assert(!fs::exists(dir + "/e2e/notebook_1.inkc"));
         assert(fs::exists(dir + "/e2e/notebook_1.thumb"));
 
         // Loop around the snapped line at y = 400.
@@ -1129,6 +1293,7 @@ static void testRobustnessAndStress() {
         a.onPointerFrame({f0, f1}, lt + 520);
         a.onPointerFrame({f1}, lt + 590);
         a.onPointerFrame({}, lt + 610);
+        a.onTick(lt + 690);
         assert(a.canvas.strokeCount() == 0);
 
         // The same stagger with three fingers should redo.
@@ -1141,6 +1306,7 @@ static void testRobustnessAndStress() {
         a.onPointerFrame({t1, t2}, lt + 800);
         a.onPointerFrame({t2}, lt + 820);
         a.onPointerFrame({}, lt + 840);
+        a.onTick(lt + 920);
         assert(a.canvas.strokeCount() == 1);
 
         // Pan away and jump back to the pinned view.
@@ -1175,8 +1341,7 @@ static void testFailedAsyncSaveRetry() {
     assert(std::filesystem::remove(dir));
     assert(std::filesystem::create_directory(dir));
     assert(app.forceSave());
-    Canvas loaded;
-    assert(Storage::loadNotebook(dir + "/notebook_1.inkc", loaded));
+    auto loaded = loadSavedCanvas(dir);
     assert(loaded.strokeCount() == 1);
     std::puts("[PASS] Failed background save remains dirty and can be retried");
 }
@@ -1286,10 +1451,12 @@ static void testStylusTimestampRasterAndDocumentMVP() {
     assert(loaded.pages[0].canvas.layers.size() == 2);
 
     std::string pdf = dir + "/roadmap.pdf";
+    loaded.pages[1].canvas.items.push_back({{100, 100}, 1, "Note", labelBitmap("Note")});
     assert(Storage::exportDocumentPDF(pdf, loaded));
     std::ifstream pdfIn(pdf, std::ios::binary);
     std::string pdfText((std::istreambuf_iterator<char>(pdfIn)), {});
     assert(pdfText.rfind("%PDF-1.4", 0) == 0);
+    assert(pdfText.find("/Subtype /Image") != std::string::npos);
     assert(pdfText.find("/Count 2") != std::string::npos);
     assert(pdfText.find("%%EOF") != std::string::npos);
 
@@ -1299,13 +1466,13 @@ static void testStylusTimestampRasterAndDocumentMVP() {
     NotebookDocument rejected;
     assert(!Storage::loadDocument(dir + "/corrupt.indb", rejected));
 
-    assert(probeSupportedImport("diagram.png").kind == SupportedImportKind::ImagePng);
-    assert(probeSupportedImport("diagram.JPEG").kind == SupportedImportKind::ImageJpeg);
-    assert(probeSupportedImport("scan.bmp").kind == SupportedImportKind::ImageBmp);
-    assert(probeSupportedImport("note.inkc").kind == SupportedImportKind::InkCanvasNote);
-    assert(probeSupportedImport("book.indb").kind == SupportedImportKind::InkCanvasDocument);
-    assert(probeSupportedImport("paper.pdf").kind == SupportedImportKind::PdfForAnnotation);
-    assert(!probeSupportedImport("archive.zip").supported);
+    for (auto file : {"diagram.png", "diagram.JPEG", "scan.bmp"})
+        assert(classifyImport(file) == ImportKind::Image);
+    assert(classifyImport("note.inkc") == ImportKind::Page);
+    assert(classifyImport("folder/book.indb") == ImportKind::Notebook);
+    assert(classifyImport("paper.pdf") == ImportKind::PdfReference);
+    assert(classifyImport("archive.zip") == ImportKind::Unknown);
+    assert(classifyImport("folder.pdf/README") == ImportKind::Unknown);
 
     std::puts("[PASS] Stylus timestamps/tilt/tool classification, bounded rasterization and notebook MVP");
 }
@@ -1342,10 +1509,11 @@ static void testAuditInvariants() {
     // Don't write new metadata if the note couldn't be saved.
     {
         AsyncSaver saver;
-        Storage::NotebookSnapshot invalid;
-        invalid.valid = false;
+        Storage::DocumentSnapshot invalid;
+        invalid.pages.push_back({1, "Page 1", {}});
+        invalid.pages.front().note.valid = false;
         std::string marker = std::string(temp.path) + "/should_not_exist";
-        saver.enqueue(std::string(temp.path) + "/bad.inkc", invalid, "", {{marker, "1"}});
+        saver.enqueue(std::string(temp.path) + "/bad.indb", std::move(invalid), "", {{marker, "1"}});
         saver.flush();
         assert(saver.takeFailure());
         assert(!std::filesystem::exists(marker));
@@ -1562,7 +1730,630 @@ static void testMovableBadgeAndToolbarSide() {
     std::puts("[PASS] Movable tool button, toolbar side and tap-outside dismissal");
 }
 
+static void testStableInkShade() {
+    TestDirectory temp;
+    Canvas canvas;
+    Surface8 image;
+    image.resize(240, 160);
+    RectI full{0, 0, 240, 160};
+    auto pixel = [&](int x, int y) { return image.pixels[y * image.width + x]; };
+    auto render = [&] { canvas.render(image, full); };
+    Stroke line;
+    line.gray = 160;
+    line.base_width = 6;
+    line.points = {{10, 60}, {80, 60}, {80, 60}, {220, 60}};
+    canvas.addStroke(line);
+    render();
+    assert(pixel(80, 60) == 160);
+    Stroke cross = line;
+    cross.points = {{80, 20}, {80, 100}};
+    canvas.addStroke(cross);
+    render();
+    assert(pixel(80, 60) == 160 && pixel(100, 60) == 160);
+    auto crossed = image.pixels;
+    assert(canvas.undo());
+    render();
+    assert(pixel(80, 60) == 160);
+    assert(canvas.redo());
+    render();
+    assert(image.pixels == crossed);
+    assert(canvas.undo());
+    Stroke retrace = line;
+    retrace.points = {{220, 60}, {10, 60}, {18, 60}, {10, 60}};
+    canvas.addStroke(retrace);
+    render();
+    assert(pixel(100, 60) == 160 && pixel(14, 60) == 160);
+    for (Camera view : {Camera{}, Camera{-3, -7, Camera::kMinZoom},
+                        Camera{10, 50, Camera::kMaxZoom}}) {
+        canvas.camera = view;
+        render();
+        auto expected = image.pixels;
+        image.clear(33);
+        RectI clip{-20, 2, 91, 83};
+        canvas.render(image, clip);
+        for (int y = 0; y < image.height; ++y)
+            for (int x = 0; x < image.width; ++x)
+                assert(pixel(x, y) == (clip.contains(x, y) ? expected[y*image.width+x] : 33));
+        render();
+        assert(image.pixels == expected);
+    }
+    canvas.camera = {};
+    render();
+    auto expected = image.pixels;
+    auto bytes = Storage::serializeSnapshot(Storage::snapshot(canvas));
+    Canvas loaded;
+    assert(Storage::parseNotebook(bytes, loaded, true));
+    loaded.render(image, full);
+    assert(image.pixels == expected);
+    assert(!Storage::parseNotebook(bytes + "x", loaded, true));
+    assert(!Storage::parseNotebook(bytes.substr(0, bytes.size()-1), loaded, true));
+    auto bad = bytes;
+    bad[4] = Storage::kVersion + 1;
+    assert(!Storage::parseNotebook(bad, loaded, true));
+    size_t mode = bytes.size() - 4 - retrace.points.size()*sizeof(StrokePoint) - 4 - 5;
+    bad = bytes;
+    bad[mode] = 2;
+    assert(!Storage::parseNotebook(bad, loaded, true));
+    bad = bytes;
+    std::memset(bad.data()+mode+1, 0, 4);
+    assert(!Storage::parseNotebook(bad, loaded, true));
+
+    Canvas single;
+    single.addStroke(retrace);
+    auto v4 = Storage::serializeSnapshot(Storage::snapshot(single));
+    assert(v4[4] == 5);
+    v4[4] = 4;
+    v4.erase(v4.size() - 12 - retrace.points.size()*sizeof(StrokePoint), 4);
+    assert(Storage::parseNotebook(v4, loaded, true));
+    assert(loaded.findStroke(1)->polyline && loaded.findStroke(1)->order == 1);
+    auto upgraded = Storage::serializeSnapshot(Storage::snapshot(loaded));
+    assert(upgraded[4] == 5 && Storage::parseNotebook(upgraded, loaded, true));
+
+    std::string old = "INKC";
+    auto put = [&](const auto& value) {
+        old.append(reinterpret_cast<const char*>(&value), sizeof(value));
+    };
+    put(uint32_t{1});
+    put(0.0f); put(0.0f); put(1.0f);
+    put(uint8_t(TemplateType::Blank));
+    put(uint32_t{0}); // Bookmarks.
+    put(uint32_t{2}); // Strokes.
+    for (uint32_t id : {1u, 2u}) {
+        put(id);
+        put(uint8_t(line.tool)); put(line.gray); put(line.base_width);
+        put(uint32_t(line.points.size()));
+        for (const auto& p : line.points) {
+            put(p.x); put(p.y); put(p.pressure); put(p.dt_ms);
+        }
+    }
+    assert(Storage::parseNotebook(old, loaded, true));
+    loaded.render(image, full);
+    assert(pixel(80, 60) == 160);
+    loaded.addStroke(cross);
+    auto mixed = Storage::serializeSnapshot(Storage::snapshot(loaded));
+    assert(Storage::parseNotebook(mixed, loaded, true));
+    loaded.render(image, full);
+    assert(pixel(80, 60) == 160 && !loaded.findStroke(1)->polyline);
+
+    old[4] = 2;
+    put(uint32_t{1}); // Items.
+    put(100.0f); put(100.0f); put(1.0f);
+    put(uint32_t{7});
+    old += "[S]text";
+    assert(Storage::parseNotebook(old, loaded, true) && loaded.items.front().text == "text");
+    loaded.items.front().text = "[S]text";
+    const auto current = Storage::serializeSnapshot(Storage::snapshot(loaded));
+    assert(Storage::parseNotebook(current, loaded, true) && loaded.items.front().text == "[S]text");
+
+    Canvas cuts;
+    cross.layer_id = cuts.addLayer("Upper");
+    auto parent = cuts.addStroke(cross);
+    Canvas::Erasure erase;
+    cuts.eraseBatch(erase, {{80, 60}}, 5, true);
+    cuts.finishErasure(erase);
+    assert(cuts.strokeCount() == 2);
+    for (auto id : cuts.strokeOrder()) {
+        auto piece = cuts.findStroke(id);
+        assert(piece->layer_id == cross.layer_id && piece->order == parent && piece->polyline);
+    }
+    assert(cuts.undo() && cuts.strokeCount() == 1);
+    assert(cuts.redo() && cuts.strokeCount() == 2);
+    NotebookDocument doc;
+    doc.pages.resize(1);
+    doc.pages.front().canvas = canvas;
+    auto path = std::string(temp.path) + "/overlap";
+    assert(Storage::saveFittedThumbnail(path+".thumb", canvas));
+    auto thumb = Storage::loadThumbnail(path+".thumb");
+    assert(thumb && thumb->pixels[120*thumb->width+90] == 160);
+    assert(Storage::saveDocument(path+".indb", doc));
+    NotebookDocument reopened;
+    assert(Storage::loadDocument(path+".indb", reopened));
+    reopened.pages.front().canvas.render(image, full);
+    assert(image.pixels == expected);
+    assert(Storage::exportDocumentPDF(path+".pdf", reopened));
+    assert(Storage::exportPDF(path+"-single.pdf", canvas));
+    assert(Storage::exportSVG(path+".svg", canvas));
+    assert(Storage::exportPNG(path+".png", image));
+    std::string pdf, svg;
+    assert(Storage::readFile(path+".pdf", pdf, 4000000));
+    assert(pdf.find("/Subtype /Image") == std::string::npos);
+    assert(Storage::readFile(path+".svg", svg, 4000000));
+    assert(svg.find("data:image/png;base64,") == std::string::npos);
+    assert(Storage::exportDocumentPDF(path+".pdf", reopened));
+    std::string repeated;
+    assert(Storage::readFile(path+".pdf", repeated, 4000000) && repeated == pdf);
+
+    Stroke invalid;
+    invalid.points = {{std::numeric_limits<float>::infinity(), 2}, {40, 50}};
+    assert(rasterizeStrokeBounded(image, invalid, {}).empty());
+    RectI empty{INT32_MAX, 0, INT32_MIN, 1};
+    assert(rasterizeStrokeBounded(image, cross, {}, &empty).empty());
+
+    Stroke dense;
+    dense.gray = 160;
+    for (int i = 0; i <= 8000; ++i) {
+        dense.points.push_back({10 + i/40.f, 60});
+        if (i == 4001) dense.points.push_back({105, 60});
+    }
+    image.clear();
+    RasterizationStats stats;
+    rasterizeStrokeBounded(image, dense, {}, nullptr, false, {}, &stats);
+    assert(stats.budgetApplied && stats.pointsConsidered <= 4096 && stats.segmentsEmitted <= 4096);
+    assert(pixel(108, 60) == 160 && pixel(120, 60) == 160);
+    std::puts("[PASS] Ink overlap, retraces, clips, history, layer cuts, storage and exports");
+}
+
+static void testLiveInk() {
+    for (auto tool : {ToolType::Fineliner, ToolType::Fountain, ToolType::Pencil,
+                      ToolType::Marker, ToolType::Highlighter}) {
+        TestDirectory temp;
+        InkCanvasApp app;
+        app.init(1404, 1872, temp.path);
+        app.ui.activeBrush = tool;
+        app.ui.inkShade = 128;
+        app.consumeRefresh();
+        int64_t t = 100;
+        auto pen = [&](float x, float y, int pressure) {
+            t += 20;
+            app.onPointerFrame({{0, true, x, y, pressure, 0, 0,
+                                 InputDevKind::Digitizer, kToolPen, t}}, t);
+            auto update = app.consumeRefresh();
+            assert(update.handwrite == HandwriteMode::Ink && update.kind == RefreshKind::Handwrite && update.rect.contains(int(x), int(y)));
+            assert(update.rect.width() < 400 && update.rect.height() < 400);
+            auto live = app.surface.pixels;
+            app.rebuildFull();
+            app.consumeRefresh();
+            assert(app.surface.pixels == live);
+        };
+        pen(200, 300, 0);
+        pen(420, 300, 4095);
+        pen(200, 300, 2000);
+        pen(250, 300, 2000);
+        pen(249, 300, 2000);
+        pen(250, 300, 2000);
+        auto live = app.surface.pixels;
+        app.onPointerFrame({}, t+5);
+        app.rebuildFull();
+        app.consumeRefresh();
+        assert(app.surface.pixels == live);
+        if (tool == ToolType::Pencil) {
+            int grain = 0;
+            for (int x = 210; x < 410; ++x)
+                grain += live[300*1404+x] < 255;
+            assert(grain > 0 && grain < 200);
+        }
+        pen(300, 200, 1200);
+        pen(300, 400, 1200);
+        app.onPointerCancel();
+        assert(app.canvas.strokeCount() == 1);
+        for (int y = 190; y < 410; ++y)
+            assert(std::equal(live.begin()+1404*y+190, live.begin()+1404*y+430,
+                              app.surface.pixels.begin()+1404*y+190));
+    }
+    std::puts("[PASS] Live gray ink matches redraw and cancellation across all brushes");
+}
+
+static void testNotebookWorkspace() {
+    TestDirectory temp;
+    const std::string dir = temp.path;
+    InkCanvasApp app;
+    app.init(1404, 1872, dir);
+    app.consumeRefresh();
+    int64_t now = 100;
+    auto tap = [&](int action) {
+        now += 100;
+        for (int y = 10; y < 1870; y += 10)
+            for (int x = 10; x < 1400; x += 10) {
+                if (app.ui.hit({float(x), float(y)}) != action) continue;
+                app.onPointerFrame({{0, true, float(x), float(y), 1800, 0, 0,
+                                     InputDevKind::Digitizer, kToolPen, now}}, now);
+                app.onPointerFrame({}, now + 30);
+                assert(app.consumeRefresh().kind != RefreshKind::Full);
+                return;
+            }
+        std::fprintf(stderr, "Missing notebook action %d\n", action);
+        assert(false);
+    };
+    Stroke line;
+    line.points = {{60, 300}, {200, 300}};
+    app.canvas.addStroke(line);
+    app.rebuildFull();
+    app.consumeRefresh();
+    tap(Controls::CornerToggle);
+    tap(art::Gear);
+    tap(Controls::DocumentOpen);
+    assert(app.ui.panel == Controls::Panel::Document);
+    tap(Controls::DocumentAddPage);
+    assert(app.ui.pageNumber == 2 && app.canvas.strokeCount() == 0);
+    tap(Controls::DocumentAddLayer);
+    assert(app.ui.layerNumber == 2 && app.ui.layerCount == 2);
+    line.layer_id = app.canvas.activeLayerId;
+    line.gray = 128;
+    app.canvas.addStroke(line);
+    assert(!app.canvas.contentBounds().empty());
+    tap(Controls::DocumentToggleLayerVisible);
+    assert(app.canvas.contentBounds().empty());
+    assert(app.surface.pixels[300*1404+120] == 255);
+    tap(Controls::DocumentToggleLayerVisible);
+    assert(app.surface.pixels[300*1404+120] == 128);
+    tap(Controls::DocumentToggleLayerLocked);
+    assert(app.ui.layerLocked);
+    tap(Controls::DocumentLayerPrev);
+    assert(app.ui.layerNumber == 1 && !app.ui.layerLocked);
+    tap(Controls::DocumentLayerNext);
+    assert(app.ui.layerNumber == 2 && app.ui.layerLocked);
+    tap(Controls::DocumentPagePrev);
+    assert(app.ui.pageNumber == 1 && app.canvas.strokeCount() == 1);
+    tap(Controls::DocumentPageNext);
+    assert(app.ui.pageNumber == 2 && app.ui.layerLocked);
+    tap(art::Menu);
+    tap(Controls::New);
+    tap(art::Menu);
+    auto row = std::find_if(app.ui.notes.begin(), app.ui.notes.end(),
+                            [](const auto& note) { return note.id == "notebook_1"; });
+    assert(row != app.ui.notes.end());
+    tap(Controls::Note + int(row - app.ui.notes.begin()));
+    tap(art::Gear);
+    tap(Controls::DocumentOpen);
+    assert(app.ui.pageCount == 2 && app.ui.pageNumber == 2 && app.ui.layerLocked);
+    tap(Controls::DocumentAddPage);
+    app.onTick(now + 3000);
+    assert(app.forceSave());
+    NotebookDocument persisted;
+    assert(Storage::openBoard(dir+"/notebook_1", persisted));
+    assert(persisted.pageCount() == 3 && persisted.active == 2);
+    assert(persisted.pages[0].canvas.strokeCount() == 1);
+    assert(persisted.pages[1].canvas.layerLocked(2));
+
+    // An older active-page copy must not replace a damaged multi-page file.
+    assert(Storage::saveNotebook(dir+"/notebook_1.inkc", persisted.pages[0].canvas));
+    std::ofstream(dir+"/notebook_1.indb", std::ios::trunc) << "damaged";
+    assert(!Storage::openBoard(dir+"/notebook_1", persisted));
+    assert(persisted.pageCount() == 3);
+    std::puts("[PASS] Notebook panel, layer visibility, board switching and empty-page persistence");
+}
+
+static void testStandaloneMigration() {
+    namespace fs = std::filesystem;
+    TestDirectory temp;
+    const std::string base = std::string(temp.path) + "/notebook_1";
+    Canvas page;
+    Stroke line;
+    line.points = {{5, 5}, {20, 20}};
+    page.addStroke(line);
+    assert(Storage::saveNotebook(base + ".inkc", page));
+    std::string original;
+    assert(Storage::readFile(base + ".inkc", original, 4096));
+    InkCanvasApp app;
+    app.init(1404, 1872, temp.path);
+    assert(app.canvas.strokeCount() == 1);
+    app.canvas.addStroke(line);
+    assert(app.forceSave() && loadSavedCanvas(temp.path).strokeCount() == 2);
+    std::string remaining;
+    assert(Storage::readFile(base + ".inkc", remaining, 4096) && remaining == original);
+    assert(Storage::listNotebooks(temp.path) == std::vector<std::string>{"notebook_1"});
+
+    fs::remove(base + ".inkc");
+    fs::create_directory(base + ".inkc");
+    std::ofstream(base + ".inkc/blocked") << "leave alone";
+    assert(!Storage::deleteNotebook(temp.path, "notebook_1") && fs::exists(base + ".indb"));
+    fs::remove(base + ".inkc/blocked");
+    fs::remove(base + ".inkc");
+    assert(Storage::saveNotebook(base + ".inkc", page));
+    assert(Storage::deleteNotebook(temp.path, "notebook_1"));
+    assert(Storage::listNotebooks(temp.path).empty());
+    std::puts("[PASS] Standalone note migration, original bytes and safe deletion");
+}
+
+static void testDocumentHistoryAndFailure() {
+    NotebookDocument doc;
+    assert(doc.addPage() && doc.addPage());
+    assert(doc.addPDFAnnotation("a.pdf", 0, 2));
+    assert(doc.addPDFAnnotation("b.pdf", 1, 3));
+    assert(doc.switchTo(1));
+    assert(doc.removeActive());
+    assert(doc.pdfAnnotations.size() == 1 && doc.pdfAnnotations.front().annotationPage == 2);
+    assert(doc.undo() && doc.pageCount() == 3 && doc.pdfAnnotations.size() == 2);
+    assert(doc.redo() && doc.pageCount() == 2 && doc.pdfAnnotations.size() == 1);
+    assert(doc.renameActive("Sheet") && doc.undo() && doc.activePage()->name == "Page 3");
+    assert(doc.redo() && doc.activePage()->name == "Sheet");
+
+    TestDirectory temp;
+    std::string dir = temp.path;
+    InkCanvasApp app;
+    app.init(1404, 1872, dir);
+    assert(std::filesystem::create_directory(dir+"/notebook_1.indb"));
+    Stroke stroke;
+    stroke.points = {{1,1}, {100,100}};
+    app.canvas.addStroke(stroke);
+    app.onTick(3000);
+    assert(!app.forceSave() && app.canvas.dirty_flag);
+    assert(std::filesystem::remove(dir+"/notebook_1.indb"));
+    assert(app.forceSave() && Storage::openBoard(dir+"/notebook_1", doc));
+    assert(doc.activePage()->canvas.strokeCount() == 1);
+    std::puts("[PASS] Page history, annotation renumbering and failed document write retry");
+}
+
+static void testDamageAndInkTail() {
+    Surface8 live, fresh;
+    live.resize(256, 192);
+    fresh.resize(256, 192);
+    RectI full{0, 0, 256, 192};
+    std::vector<uint8_t> fb(260*192, 255);
+    assert(live.changedBounds(fb.data(), 260, full).empty());
+    fb[70*260+186] = 0;
+    auto changed = live.changedBounds(fb.data(), 260, full);
+    assert(changed.contains(186,70) && changed.height() == 1 && changed.width() <= 64);
+    for (auto tool : {ToolType::Fountain, ToolType::Fineliner, ToolType::Marker, ToolType::Pencil, ToolType::Highlighter}) {
+        Canvas c;
+        c.camera = {-3, 5, 1.25f};
+        c.bg_template = TemplateType::DotGrid;
+        c.render(live, full);
+        Stroke s;
+        s.gray = 142;
+        s.tool = tool;
+        s.base_width = 5;
+        for (int i = 0; i < 160; ++i) {
+            StrokePoint pt{float(90+65*std::sin(i*.28)), float(68+45*std::cos(i*.18)),
+                           uint16_t(i*177%4096)};
+            c.appendInk(live, s, pt, true);
+            c.render(fresh, full, &s);
+            assert(live.pixels == fresh.pixels);
+        }
+    }
+    // A second stroke may cross several earlier marks inside its update box.
+    // Compare every committed frame with a clean replay at several scales.
+    for (float zoom : {Camera::kMinZoom, 1.f, 1.3f, 4.f}) {
+        Canvas c;
+        c.camera = {-123, 144, zoom};
+        c.render(live, full);
+        for (int n = 0; n < 30; ++n) {
+            Stroke line;
+            line.base_width = 1 + n%6;
+            for (int i = 0; i < 10; ++i) {
+                auto p = c.camera.screenToWorld(30 + i*20, 20 + (i*37 + n*13)%150);
+                c.appendInk(live, line, {p.x, p.y}, true);
+            }
+            c.addStroke(line);
+            c.render(fresh, full);
+            assert(live.pixels == fresh.pixels);
+        }
+    }
+    std::puts("[PASS] Padded framebuffer damage and incremental ink match full redraw");
+}
+
+static void testDrawingDismissesTools() {
+    using Panel = Controls::Panel;
+    for (bool left : {false, true}) {
+        for (auto panel : {Panel::None, Panel::Brushes, Panel::Eraser, Panel::Shapes,
+                           Panel::Insert, Panel::Scale, Panel::Settings, Panel::Document}) {
+            TestDirectory dir;
+            InkCanvasApp app;
+            app.init(1404, 1872, dir.path);
+            Stroke under;
+            under.gray = 128;
+            under.base_width = 12;
+            under.points = {{0, 936}, {1404, 936}};
+            app.canvas.addStroke(under);
+            app.ui.hidden = false;
+            app.ui.badgeLeft = left;
+            app.ui.panel = panel;
+            app.rebuildFull();
+            app.consumeRefresh();
+            auto fb = app.surface;
+            const auto dock = app.ui.dockRect();
+            const auto popup = app.ui.panelRect(panel);
+            const auto oldButton = app.ui.buttons.front().rect;
+            PointerSample pen{0, true, 300, 300, 2000, 0, 0, InputDevKind::Digitizer, kToolPen, 100};
+            app.onPointerFrame({pen}, 100);
+            auto ink = app.consumeRefresh();
+            assert(ink.handwrite == HandwriteMode::Ink && ink.rect.width() < 64);
+            InkPreview preview;
+            preview.paint(app.surface, fb.pixels.data(), fb.width, ink.rect);
+            assert(app.ui.hidden && app.ui.buttons.empty() && app.ui.nativeLabels.empty());
+            for (auto expected : {dock, popup}) {
+                if (expected.empty()) continue;
+                auto clear = app.consumeRefresh();
+                assert(clear.handwrite == HandwriteMode::Restore);
+                assert(clear.rect.x0 == expected.x0 && clear.rect.y0 == expected.y0 &&
+                       clear.rect.x1 == expected.x1 && clear.rect.y1 == expected.y1);
+                InkPreview::restore(app.surface, fb.pixels.data(), fb.width, clear.rect);
+            }
+            assert(app.consumeRefresh().rect.empty());
+            app.onPointerFrame({}, 110);
+            for (auto r = app.consumeRefresh(); !r.rect.empty(); r = app.consumeRefresh()) {
+                assert(r.kind == RefreshKind::Partial);
+                app.surface.blitToFramebuffer(fb.pixels.data(), fb.width, fb.height, fb.width, 8, r.rect);
+            }
+            Surface8 clean;
+            clean.resize(fb.width, fb.height);
+            app.canvas.render(clean, {0, 0, fb.width, fb.height});
+            assert(fb.pixels == clean.pixels);
+            // The next stroke starts on the former pen button before the badge returns.
+            pen.x = (oldButton.x0 + oldButton.x1) / 2;
+            pen.y = (oldButton.y0 + oldButton.y1) / 2;
+            app.onPointerFrame({pen}, 130);
+            app.onPointerFrame({}, 140);
+            assert(app.canvas.strokeCount() == 3 && app.ui.hidden);
+        }
+    }
+    std::puts("[PASS] Drawing clears either toolbar and every nonmodal panel, including hit targets");
+}
+
+static void testInkPreview() {
+    Surface8 surface;
+    surface.resize(64, 32);
+    constexpr int stride = 68;
+    std::vector<uint8_t> fb(stride * 32, 255);
+    const RectI clip{3, 5, 37, 29};
+    InkPreview preview;
+    surface.fillRect(4, 8, 36, 24, 195);
+    surface.setPixel(3, 7, 100);
+    fb[7*stride+3] = 100;
+    preview.postpone(100);
+    auto damage = preview.paint(surface, fb.data(), stride, clip);
+    assert(damage.y0 >= 8 && damage.y1 <= 24 && !damage.empty());
+    assert(fb[7*stride+3] == 100);
+    assert(preview.paint(surface, fb.data(), stride, clip).empty());
+    auto first = fb;
+    surface.fillRect(4, 8, 36, 24, 82);
+    preview.postpone(400);
+    assert(!preview.paint(surface, fb.data(), stride, clip).empty());
+    for (size_t i = 0; i < fb.size(); ++i) assert(fb[i] <= first[i]);
+    assert(preview.due(579).empty());
+    auto settle = preview.due(580);
+    assert(settle.x0 == 4 && settle.x1 == 36 && settle.y0 == 8 && settle.y1 == 24);
+    surface.blitToFramebuffer(fb.data(), 64, 32, stride, 8, settle);
+    assert(surface.changedBounds(fb.data(), stride, {0, 0, 64, 32}).empty());
+    preview.coveredBy(settle);
+    assert(preview.due(1000).empty());
+    surface.fillRect(4, 8, 36, 24, 0);
+    assert(!preview.paint(surface, fb.data(), stride, clip).empty());
+    assert(preview.paint(surface, fb.data(), stride, clip).empty());
+    auto black = preview.due(2000);
+    assert(black.contains(10, 10));
+    preview.coveredBy(black);
+    assert(preview.due(2001).empty());
+    std::puts("[PASS] Stable handwriting preview, unchanged retraces and exact idle shades");
+}
+
+static void testGrayRefreshPacing() {
+    TestDirectory temp;
+    InkCanvasApp app;
+    app.init(1404, 1872, temp.path);
+    app.ui.inkShade = 128;
+    app.consumeRefresh();
+    int updates = 0;
+    for (int i = 0; i < 50; ++i) {
+        int64_t now = 100+i*2;
+        app.onPointerFrame({{0, true, float(200+2*i), 400, 2048, 0, 0,
+                             InputDevKind::Digitizer, kToolPen, now}}, now);
+        auto r = app.consumeRefresh();
+        if (i == 0) {
+            assert(r.handwrite == HandwriteMode::Ink && r.kind == RefreshKind::Handwrite && r.rect.contains(200, 400));
+            app.consumeRefresh();
+        }
+        if (!r.rect.empty()) {
+            assert(r.handwrite == HandwriteMode::Ink && r.kind == RefreshKind::Handwrite && r.rect.width() < 64);
+            ++updates;
+        }
+    }
+    assert(updates == 13);
+    app.onPointerFrame({}, 200);
+    auto tail = app.consumeRefresh();
+    assert(tail.handwrite == HandwriteMode::Ink && tail.kind == RefreshKind::Handwrite && tail.rect.contains(298, 400));
+    auto live = app.surface.pixels;
+    app.rebuildFull();
+    assert(live == app.surface.pixels);
+    std::puts("[PASS] 50 gray samples, 13 handwriting updates and immediate tail on lift");
+}
+
+static void testDensePanShift() {
+    TestDirectory temp;
+    InkCanvasApp app;
+    app.init(1404, 1872, temp.path);
+    app.ui.tool = art::Move;
+    app.ui.hint.clear();
+    app.canvas.bg_template = TemplateType::Blank;
+    for (int y = -100; y < 2000; y += 81) {
+        Stroke line;
+        line.base_width = 4;
+        line.points = {{-100, float(y)}, {1500, float(y)}};
+        app.canvas.addStroke(line, false);
+    }
+    app.rebuildFull();
+    app.consumeRefresh();
+    int64_t now = 100;
+    auto move = [&](int x, int y) {
+        app.onPointerFrame({{0, true, float(x), float(y), 2000, 0, 0,
+                            InputDevKind::Digitizer, kToolPen, now}}, now);
+        now += 40;
+        return app.consumeRefresh();
+    };
+    move(500, 700);
+    Surface8 reference;
+    reference.resize(1404, 1872);
+    for (auto [x, y] : {std::pair{540, 770}, {450, 820}, {400, 690}, {530, 650}}) {
+        assert(move(x, y).kind == RefreshKind::Fast);
+        app.canvas.render(reference, {0, 0, 1404, 1872});
+        app.ui.drawMiniMap(reference, app.canvas.contentBounds(), app.canvas.camera);
+        assert(app.surface.pixels == reference.pixels);
+    }
+    app.onPointerFrame({}, now);
+    std::puts("[PASS] Dense pan matches a full redraw in all four diagonal directions");
+}
+
+static void testSparsePanPreview() {
+    TestDirectory temp;
+    InkCanvasApp app;
+    PlatformHost host;
+    bool ready = true;
+    host.navigationReady = [&] { return ready; };
+    app.init(1404, 1872, temp.path, host);
+    app.ui.tool = art::Move;
+    Stroke s;
+    s.points = {{200, 400}, {300, 400}};
+    app.canvas.addStroke(s);
+    app.rebuildFull();
+    app.consumeRefresh();
+    auto pan = [&](float x, int64_t time) {
+        app.onPointerFrame({{0, true, x, 500, 2000, 0, 0,
+                             InputDevKind::Digitizer, kToolPen, time}}, time);
+        return app.consumeRefresh();
+    };
+    pan(500, 100);
+    auto preview = pan(560, 200);
+    assert(preview.kind == RefreshKind::Fast && preview.rect.height() < 500);
+    auto pixel = [&](int x, int y) { return app.surface.pixels[y*1404+x]; };
+    assert(pixel(205,400) == 255 && pixel(355,400) == 0);
+    assert(pixel(96,96) < 255);
+    ready = false;
+    assert(pan(600, 300).rect.empty());
+    assert(pan(640, 400).rect.empty());
+    ready = true;
+    app.onTick(490);
+    assert(app.consumeRefresh().kind == RefreshKind::Fast);
+    assert(pixel(435,400) == 0 && pixel(96,96) < 255);
+    app.onPointerFrame({}, 510);
+    assert(app.consumeRefresh().kind == RefreshKind::Partial);
+    auto settled = app.surface.pixels;
+    app.rebuildFull();
+    assert(settled == app.surface.pixels && pixel(96,96) == 255);
+    std::puts("[PASS] Sparse pan keeps grid stable, coalesces queued motion and settles on lift");
+}
+
 int main() {
+    testDensePanShift();
+    testSparsePanPreview();
+    testDrawingDismissesTools();
+    testInkPreview();
+    testGrayRefreshPacing();
+    testDamageAndInkTail();
+    testNotebookWorkspace();
+    testDocumentHistoryAndFailure();
+    testStandaloneMigration();
+    testStableInkShade();
+    testLiveInk();
     testSpatialIndexAndPerf();
     testDenseNavigationAtWorldEdges();
     testNotesPaginationRedraw();
@@ -1571,8 +2362,11 @@ int main() {
     testLayerHistoryAndMetadataRoundTrips();
     testCancellationInvariantAndErasureRollback();
     testPointerCancelDiscardsActiveGesture();
+    testPenHandoffPreservesCanvasRefresh();
     testAllFiveBrushesAndSixShapes();
     testUnifiedGesturesAndPalmRejection();
+    testRotatedPalmContacts(false);
+    testRotatedPalmContacts(true);
     testPhotoCornerResizeStickyAndPersistence();
     testAppShellAndStylusClassifier();
     testMovableBadgeAndToolbarSide();

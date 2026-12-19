@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cmath>
 #include <vector>
 
 namespace inkcanvas {
@@ -85,7 +86,7 @@ struct PointerFramePartition {
 
 inline int64_t pointerMonotonicUs(const PointerSample& p, int64_t fallbackReceiveUs) {
     if (p.monotonic_time_us > 0) return p.monotonic_time_us;
-    return p.time_ms > 0 ? p.time_ms * 1000 : fallbackReceiveUs;
+    return p.time_ms > 0 ? std::min<int64_t>(INT64_MAX / 1000, p.time_ms) * 1000 : fallbackReceiveUs;
 }
 
 inline void normalizePointerFrame(std::vector<PointerSample>& frame, int64_t fallbackReceiveUs) {
@@ -99,35 +100,37 @@ inline void normalizePointerFrame(std::vector<PointerSample>& frame, int64_t fal
     int64_t previous = 0;
     for (auto& p : frame) {
         if (p.monotonic_time_us <= 0)
-            p.monotonic_time_us = p.time_ms > 0 ? p.time_ms * 1000 : fallbackReceiveUs;
+            p.monotonic_time_us = pointerMonotonicUs(p, fallbackReceiveUs);
         p.monotonic_time_us = std::max(p.monotonic_time_us, previous);
-        if (previous > 0 && p.monotonic_time_us == previous)
+        if (previous > 0 && previous < INT64_MAX && p.monotonic_time_us == previous)
             p.monotonic_time_us = previous + 1;
         previous = p.monotonic_time_us;
     }
 }
 
-inline PointerFramePartition partitionPointerFrame(const std::vector<PointerSample>& frame) {
+inline bool validContact(const PointerSample& p) {
+    return p.active && std::abs(p.x) <= 262144 && std::abs(p.y) <= 262144;
+}
+
+inline PointerFramePartition partitionPointerFrame(const std::vector<PointerSample>& frame,
+                                                   bool seenPen = false) {
     PointerFramePartition result;
     for (const auto& p : frame) {
-        if (!p.active) continue;
-        if (p.source == PointerSource::InkViewExtra ||
-            p.dev == InputDevKind::Digitizer ||
-            StylusClassifier::explicitStylus(p) ||
-            StylusClassifier::isHardwareStylus(p)) {
-            if (p.source == PointerSource::InkViewExtra) {
-                result.extraDigitizer = &p;
-            } else if (!result.stylus) {
+        if (!validContact(p)) continue;
+        if (p.source == PointerSource::InkViewExtra) {
+            if (!result.extraDigitizer) result.extraDigitizer = &p;
+        } else if (StylusClassifier::explicitStylus(p) ||
+                   (!seenPen && StylusClassifier::isHardwareStylus(p))) {
+            if (!result.stylus || (result.stylus->dev != InputDevKind::Digitizer &&
+                                   p.dev == InputDevKind::Digitizer))
                 result.stylus = &p;
-            }
-            continue;
+        } else {
+            ++result.touchCount;
+            if (!result.firstFinger) result.firstFinger = &p;
+            else if (!result.secondFinger) result.secondFinger = &p;
         }
-        ++result.touchCount;
-        if (!result.firstFinger) result.firstFinger = &p;
-        else if (!result.secondFinger) result.secondFinger = &p;
     }
-    if (!result.stylus && result.extraDigitizer)
-        result.stylus = result.extraDigitizer;
+    if (result.extraDigitizer) result.stylus = result.extraDigitizer;
     return result;
 }
 

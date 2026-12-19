@@ -16,8 +16,6 @@ class WorkspaceView {
 public:
     virtual ~WorkspaceView() = default;
 
-    virtual const char* id() const = 0;
-
     virtual void init(int w, int h, const std::string& data_dir, PlatformHost& host) = 0;
     virtual void resize(int w, int h) = 0;
     virtual void setNativeTextAvailable(bool available) = 0;
@@ -31,12 +29,10 @@ public:
 
     virtual bool idle() const = 0;
     virtual bool activeStylus() const { return false; }
-    virtual void rebuildFull(RefreshKind kind = RefreshKind::Partial) = 0;
     virtual RefreshRequest consumeRefresh() = 0;
 
     virtual const Surface8& framebuffer() const = 0;
     virtual const std::vector<NativeLabel>& nativeLabels() const = 0;
-    virtual int uiPx(int units) const = 0;
 };
 
 } // namespace inkcanvas

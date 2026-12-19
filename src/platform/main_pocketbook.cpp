@@ -1,6 +1,7 @@
 #include "../app/shell.hpp"
 #include "../notes/notes_workspace.hpp"
 #include "inkview_bridge.hpp"
+#include "ink_preview.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -23,6 +24,7 @@ bool g_initialized = false;
 bool g_seen_mtsync = false;
 IvCanvas* framebuffer = nullptr;
 bool visible = false;
+bool restoreAfterOverlay = false;
 bool contactDown = false; // Any finger or pen on the screen in the last input frame.
 
 
@@ -34,6 +36,7 @@ void* noteFont = nullptr;
 void flushToScreen();
 
 void onKeyboardDone(char* text) {
+    restoreAfterOverlay = true;
     g_shell.onTextInput(pendingPrompt.prompt_id, text ? std::string(text) : std::string{}, text != nullptr);
     flushToScreen();
 }
@@ -93,64 +96,86 @@ struct PenDownStats {
     }
 } g_penDown;
 
-// InkView's top and bottom swipe recognizers only arm on a pointer-down while the
-// screen is not in A2 mode (global_gesture.c checks IsInA2Update()). A2 is therefore
-// used only while a contact is down; once every contact lifts, the A2 area gets one
-// grayscale partial update, which ends A2 mode and clears its ghosting.
-struct ScreenUpdates {
-    RectI a2; // Painted in A2 since the last grayscale update of that area.
+// InkView's system swipes only arm outside A2 mode. Settle A2 in grayscale
+// when the last contact lifts, or sooner if a grayscale redraw is requested.
+class ScreenUpdates {
+    InkPreview ink;
+    RectI fastDamage;
 
-    void present(RefreshKind kind, RectI r) {
-        int64_t start = nowUs();
-        submit(kind, r);
-        // Updates wait for earlier ones on the panel; long waits show up as input lag.
-        int64_t waitedMs = (nowUs() - start) / 1000;
-        if (waitedMs >= 60)
-            std::fprintf(stderr, "InkCanvas: update kind %d %dx%d took %lld ms\n", int(kind), r.width(),
-                         r.height(), static_cast<long long>(waitedMs));
-    }
+    int64_t lastPreviewEnd = 0;
+    int64_t previewGap = 8;
 
     void submit(RefreshKind kind, RectI r) {
+        const int64_t start = nowUs();
         switch (kind) {
         case RefreshKind::Handwrite:
             g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
             break;
         case RefreshKind::Fast:
-            if (contactDown) {
-                g_iv.updateFast(r.x0, r.y0, r.width(), r.height());
-                a2.include(r);
-                break;
-            }
-            [[fallthrough]];
+            g_iv.updateFast(r.x0, r.y0, r.width(), r.height());
+            fastDamage.include(r);
+            break;
         case RefreshKind::Partial:
-            r.include(a2);
-            a2 = {};
             g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
+            fastDamage = {};
+            ink.coveredBy(r);
             break;
         case RefreshKind::Full:
-            a2 = {};
             g_iv.updateFull();
+            fastDamage = {};
+            ink = {};
             break;
         default:
-            break;
+            return;
         }
+
+        const int64_t waitedMs = (nowUs() - start) / 1000;
+        if (kind == RefreshKind::Fast) {
+            lastPreviewEnd = nowMs();
+            // Some readers block even without UPD_WAIT_BEFORE. Back off
+            // after a stall, then recover gradually on quick submissions.
+            const int64_t minimum = g_iv.IsUpdateInProcess ? 8 : 32;
+            previewGap = waitedMs >= 40 ? std::min<int64_t>(64, previewGap + 16)
+                                        : std::max(minimum, previewGap - 4);
+        }
+        if (waitedMs >= 60)
+            std::fprintf(stderr, "InkCanvas: update kind %d %dx%d took %lld ms\n", int(kind), r.width(),
+                         r.height(), static_cast<long long>(waitedMs));
     }
+
+public:
+    // Leave the latest camera position pending while the panel or the input
+    // queue is busy. Bound the wait on firmware with stale status reports.
+    bool navigationReady() const {
+        if (fastDamage.empty()) return true;
+        const int64_t elapsed = nowMs() - lastPreviewEnd;
+        if (elapsed < previewGap) return false;
+        if (elapsed < 120 && g_iv.IsUpdateInProcess && g_iv.IsUpdateInProcess()) return false;
+        return elapsed >= 64 || !g_iv.PendingHwEventsCount || g_iv.PendingHwEventsCount() <= 1;
+    }
+
+    void present(const RefreshRequest& req, bool forceRefresh = false);
 
     void settle() {
         if (contactDown) return;
-        if (!a2.empty()) {
-            RectI r = a2;
-            a2 = {};
-            g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
-        }
-        if (g_iv.inA2() && g_iv.ExitUpdateA2) {
+        if (!fastDamage.empty()) present({RefreshKind::Partial, fastDamage}, true);
+        if (fastDamage.empty() && g_iv.inA2() && g_iv.ExitUpdateA2) {
             std::fprintf(stderr, "InkCanvas: A2 mode left on with no contact; exiting it\n");
             g_iv.ExitUpdateA2();
         }
     }
-} g_screen;
 
-void presentRequest(const RefreshRequest& req);
+    void settleInk(int64_t now, bool workspaceIdle) {
+        if (!workspaceIdle) {
+            ink.postpone(now);
+        } else if (const auto area = ink.due(now); !area.empty()) {
+            // A resting palm can keep contactDown true after the pen lifts.
+            present({RefreshKind::Partial, area.expanded(4)}, true);
+        }
+    }
+
+    int tickDelay() const { return fastDamage.empty() ? 80 : 20; }
+} g_screen;
 
 void flushToScreen() {
     if (promptQueued && g_shell.idle()) {
@@ -166,31 +191,62 @@ void flushToScreen() {
         RefreshRequest req = g_shell.consumeRefresh();
         if (req.kind == RefreshKind::None || req.rect.empty())
             break;
-        presentRequest(req);
+        g_screen.present(req, restoreAfterOverlay && req.kind == RefreshKind::Partial);
+        if (req.kind == RefreshKind::Full || !contactDown) restoreAfterOverlay = false;
     }
     g_screen.settle();
 }
 
-void presentRequest(const RefreshRequest& req) {
+void ScreenUpdates::present(const RefreshRequest& req, bool forceRefresh) {
     const Surface8* surf = g_shell.surface();
-    if (!surf || !g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
-        return;
-
     IvCanvas* fb = acquireFramebuffer();
-    if (!fb || !fb->addr)
+    if (!surf || !fb || !fb->addr) {
+        std::fprintf(stderr, "InkCanvas: cannot present screen update; framebuffer unavailable\n");
         return;
+    }
 
     RectI r = req.rect.clipped(fb->width, fb->height);
     if (r.empty())
         return;
 
+    const auto& labels = g_shell.nativeLabels();
+    auto kind = req.kind;
+    if (kind == RefreshKind::Handwrite && req.handwrite != HandwriteMode::Direct) {
+        const bool drawing = req.handwrite == HandwriteMode::Ink;
+        if (fb->depth == 8 && labels.empty() && (!drawing || g_iv.SetWeakTimer)) {
+            if (drawing) {
+                ink.postpone(nowMs());
+                r = ink.paint(*surf, fb->addr, fb->scanline, r);
+            } else {
+                InkPreview::restore(*surf, fb->addr, fb->scanline, r);
+            }
+            if (!r.empty()) submit(kind, r);
+            return;
+        }
+        kind = RefreshKind::Partial;
+    }
+    if (kind == RefreshKind::Fast && !contactDown) kind = RefreshKind::Partial;
+
+    // Never elide explicit refreshes, OS restores or the grayscale pass
+    // following A2. A matching framebuffer does not imply a settled panel.
+    const bool page = r.width() == surf->width && r.height() == surf->height;
+    const bool comparePage = page && kind == RefreshKind::Partial && !contactDown;
+    if (!forceRefresh && fb->depth == 8 && labels.empty() &&
+        (req.kind == RefreshKind::Fast || comparePage)) {
+        r = surf->changedBounds(fb->addr, fb->scanline, r);
+    }
+    // Recopy the entire fast-update footprint before settling it, including matching
+    // framebuffer pixels whose on-panel shades can still be wrong.
+    if (kind == RefreshKind::Partial) r.include(fastDamage.clipped(fb->width, fb->height));
+    if (r.empty()) return;
     surf->blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
 
-    const auto& labels = g_shell.nativeLabels();
     if (noteFont && !labels.empty()) {
         const auto* oldFont = g_iv.GetFont();
         for (const auto& label : labels) {
             auto box = label.rect;
+            if (box.x1 <= r.x0 || box.x0 >= r.x1 || box.y1 <= r.y0 || box.y0 >= r.y1)
+                continue;
             g_iv.SetFont(noteFont, label.selected ? 0xffffff : 0);
             // InkView ALIGN_CENTER | VALIGN_MIDDLE | DOTS
             g_iv.DrawTextRect(box.x0, box.y0, box.width(), box.height(), label.title.c_str(), 2 | 32 | 512);
@@ -199,18 +255,20 @@ void presentRequest(const RefreshRequest& req) {
             g_iv.SetFont(oldFont, 0);
     }
 
-    g_screen.present(req.kind, r);
+    submit(kind, r);
 }
 
 void onTimerTick() {
     if (!g_initialized)
         return;
     if (visible) {
-        g_shell.onTick(nowMs());
+        const auto now = nowMs();
+        g_shell.onTick(now);
         flushToScreen();
+        g_screen.settleInk(now, g_shell.idle());
     }
     if (g_iv.SetWeakTimer) {
-        g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
+        g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, g_screen.tickDelay());
     }
 }
 
@@ -227,16 +285,18 @@ void sizeLabelFont(int w, int h) {
     g_shell.setNativeTextAvailable(noteFont != nullptr);
 }
 
-void syncScreenSize() {
+bool syncScreenSize() {
     if (!g_iv.GetTaskFramebuffer || !g_iv.GetCurrentTask)
-        return;
+        return false;
     IvCanvas* fb = acquireFramebuffer();
     const Surface8* surf = g_shell.surface();
     if (fb && fb->width > 0 && fb->height > 0 &&
         (!surf || fb->width != surf->width || fb->height != surf->height)) {
         sizeLabelFont(fb->width, fb->height);
         g_shell.resize(fb->width, fb->height);
+        return true;
     }
+    return false;
 }
 
 int mainHandler(int type, int par1, int par2) {
@@ -248,7 +308,9 @@ int mainHandler(int type, int par1, int par2) {
         if (g_iv.SetPanelType)
             g_iv.SetPanelType(0);
 
+        g_shell.host.periodicTicks = g_iv.SetWeakTimer != nullptr;
         g_shell.host.presentImmediate = flushToScreen;
+        g_shell.host.navigationReady = [] { return g_screen.navigationReady(); };
         g_shell.host.requestExit = []() {
             if (g_iv.CloseApp)
                 g_iv.CloseApp();
@@ -304,11 +366,19 @@ int mainHandler(int type, int par1, int par2) {
     case kEvtOrientation: {
         if (!g_initialized || (!visible && type != kEvtShow && type != kEvtForeground))
             break;
+        const bool returning = !visible;
         visible = true;
         releaseFramebuffer();
-        syncScreenSize();
-        g_shell.rebuildFull(RefreshKind::Full);
-        flushToScreen();
+        if (syncScreenSize()) {
+            flushToScreen();
+        } else if (const auto* surface = g_shell.surface()) {
+            // Init already presented the first frame. Show and repaint can
+            // arrive back-to-back with an unchanged shared buffer.
+            bool restore = returning || restoreAfterOverlay || type == kEvtOrientation;
+            restoreAfterOverlay = false;
+            g_screen.present({RefreshKind::Partial, {0, 0, surface->width, surface->height}}, restore);
+            g_screen.settle();
+        }
         break;
     }
 
@@ -316,11 +386,12 @@ int mainHandler(int type, int par1, int par2) {
         // The reader is taking the screen; drop any contact it started.
         std::fprintf(stderr, "InkCanvas: control panel opening\n");
         const bool awaitClear = contactDown;
+        contactDown = false;
         if (g_initialized && visible) {
             g_shell.onPointerCancel(awaitClear);
             flushToScreen();
         }
-        contactDown = false;
+        restoreAfterOverlay = true;
         break;
     }
 
@@ -337,20 +408,18 @@ int mainHandler(int type, int par1, int par2) {
             for (int slot = 0; slot < kMtSectionLen; ++slot) {
                 const auto& p = sec[slot];
                 if (p.active) {
-                    bool extraDigitizer = static_cast<InputDevKind>(p.devtype) == InputDevKind::Digitizer &&
-                                          (slot >= kMtSectionLen || sectionIndex > 0);
+                    bool extraDigitizer = sectionIndex > 0 &&
+                        static_cast<InputDevKind>(p.devtype) == InputDevKind::Digitizer;
                     PointerSource source = extraDigitizer ? PointerSource::InkViewExtra
-                                          : PointerSource::InkViewMt;
-                    if (sectionIndex == 0 && slot < kMtSectionLen)
-                        source = PointerSource::InkViewMt;
+                                                          : PointerSource::InkViewMt;
                     int64_t receiveUs = nowUs();
-                    int64_t hardwareUs = p.timems > 0 ? p.timems * 1000LL : 0;
+                    int64_t hardwareUs = p.timems > 0 && p.timems <= INT64_MAX / 1000 ? p.timems * 1000LL : 0;
                     frame.push_back({slot, true, float(p.x), float(p.y), p.pressure, p.tilt_x, p.tilt_y,
                                      static_cast<InputDevKind>(p.devtype), p.tools, t,
                                      hardwareUs, receiveUs, source});
                 }
             }
-            normalizePointerFrame(frame, nowUs());
+            if (frame.size() > 1) normalizePointerFrame(frame, nowUs());
             contactDown = !frame.empty();
             g_shell.onPointerFrame(frame, t);
         };

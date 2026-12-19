@@ -21,22 +21,16 @@ public:
         }
         workspace_ = std::move(ws);
         if (workspace_ && initialized_) {
-            workspace_->setNativeTextAvailable(host.nativeTextAvailable);
             workspace_->init(width_, height_, dataDir_, host);
         }
     }
-
-    WorkspaceView* activeWorkspace() const { return workspace_.get(); }
 
     void init(int w, int h, const std::string& data_dir) {
         width_ = w;
         height_ = h;
         dataDir_ = data_dir;
         initialized_ = true;
-        if (workspace_) {
-            workspace_->setNativeTextAvailable(host.nativeTextAvailable);
-            workspace_->init(w, h, data_dir, host);
-        }
+        if (workspace_) workspace_->init(w, h, data_dir, host);
     }
 
     void resize(int w, int h) {
@@ -77,10 +71,6 @@ public:
     bool idle() const { return !workspace_ || workspace_->idle(); }
     bool activeStylus() const { return workspace_ && workspace_->activeStylus(); }
 
-    void rebuildFull(RefreshKind kind = RefreshKind::Partial) {
-        if (workspace_) workspace_->rebuildFull(kind);
-    }
-
     RefreshRequest consumeRefresh() {
         return workspace_ ? workspace_->consumeRefresh() : RefreshRequest{};
     }
@@ -92,10 +82,6 @@ public:
     const std::vector<NativeLabel>& nativeLabels() const {
         static const std::vector<NativeLabel> kEmpty;
         return workspace_ ? workspace_->nativeLabels() : kEmpty;
-    }
-
-    int uiPx(int units) const {
-        return workspace_ ? workspace_->uiPx(units) : units;
     }
 
 private:

@@ -30,9 +30,12 @@ enum class RefreshKind : uint8_t {
     Full = 4,      // FullUpdate to clear ghosting
 };
 
+enum class HandwriteMode : uint8_t { Direct, Ink, Restore };
+
 struct RefreshRequest {
     RefreshKind kind = RefreshKind::None;
     RectI rect;
+    HandwriteMode handwrite = HandwriteMode::Direct;
 
     void merge(RefreshKind k, const RectI& r) {
         if (k == RefreshKind::None || r.empty()) return;
@@ -43,6 +46,7 @@ struct RefreshRequest {
     void clear() {
         kind = RefreshKind::None;
         rect = RectI{};
+        handwrite = HandwriteMode::Direct;
     }
 };
 
@@ -360,6 +364,25 @@ public:
                 if (sy >= r.y0 && sy < r.y1) fillRect(r.x0, sy, r.x1, sy + 1, 200);
             }
         }
+    }
+
+    // Large UI requests often contain only a small changed panel. Compare
+    // complete rows first and trim unchanged margins in cache-sized blocks.
+    RectI changedBounds(const uint8_t* fb, int stride, RectI clip) const {
+        clip = clip.clipped(width, height);
+        if (!fb || stride < width || clip.empty()) return clip;
+        RectI result;
+        constexpr int block = 64;
+        for (int y = clip.y0; y < clip.y1; ++y) {
+            const auto* src = pixels.data() + size_t(y) * width;
+            const auto* dst = fb + size_t(y) * stride;
+            int left = clip.x0, right = clip.x1;
+            if (!std::memcmp(src+left, dst+left, right-left)) continue;
+            while (right-left > block && !std::memcmp(src+left, dst+left, block)) left += block;
+            while (right-left > block && !std::memcmp(src+right-block, dst+right-block, block)) right -= block;
+            result.include({left, y, right, y+1});
+        }
+        return result;
     }
 
     // Copy only the dirty rectangle to InkView's framebuffer.

@@ -5,14 +5,16 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
 
-echo "=== Host tests ==="
-make test
+targets=(all)
+if [[ $# == 1 && $1 == --dist ]]; then
+    targets+=(dist)
+elif [[ $# != 0 ]]; then
+    echo "Usage: $0 [--dist]" >&2
+    exit 2
+fi
 
-echo "=== ARMhf build and QEMU test ==="
-make qemu-test
-
-echo "=== PocketBook icons and launcher checks ==="
-make check-icons
+make "${targets[@]}"
+echo "=== PocketBook launcher checks ==="
 python3 src/tests/test_launcher.py
 
 BIN="${ROOT}/build/InkCanvas.bin"

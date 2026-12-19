@@ -18,6 +18,34 @@ static uint64_t surfaceHash(const Surface8& surface) {
 int main() {
     char dir[] = "/tmp/ink-bench-XXXXXX";
     if (!mkdtemp(dir)) return 1;
+    // Identical 40 ms input steps allow per-preview comparisons across builds.
+    for (bool pinch : {false, true}) {
+        InkCanvasApp app;
+        app.init(1404, 1872, dir);
+        app.ui.hint.clear();
+        for (int i = 0; i < 1200; ++i) {
+            Stroke line;
+            float x = i * 31 % 1320, y = i * 53 % 1820;
+            for (int j = 0; j < 42; ++j)
+                line.points.push_back({x + j*1.6f, y + 8*std::sin(j*0.25f)});
+            app.canvas.addStroke(std::move(line), false);
+        }
+        app.rebuildFull();
+        app.consumeRefresh();
+        int frames = 0;
+        auto start = Clock::now();
+        for (int i = 0; i <= 30; ++i) {
+            int64_t t = 500 + i*40;
+            float shift = i ? 30 + 6*i : 0;
+            app.onPointerFrame({{0, true, 420+shift, 800, 0, 0, 0, InputDevKind::Capacitive, 0, t},
+                                {1, true, 980+(pinch ? -shift : shift), 800, 0, 0, 0, InputDevKind::Capacitive, 0, t}}, t);
+            frames += app.consumeRefresh().kind == RefreshKind::Fast;
+        }
+        auto elapsed = std::chrono::duration<double, std::micro>(Clock::now()-start).count();
+        app.onPointerFrame({}, 1800);
+        std::printf("dense-%s %d previews %.0f us/frame settled %llx\n", pinch ? "pinch" : "pan",
+                    frames, elapsed/std::max(1,frames), (unsigned long long)surfaceHash(app.surface));
+    }
     for (auto tool : {art::Pen, art::Line, art::Circle, art::Move, art::Erase, art::Brush}) {
         InkCanvasApp a;
         a.init(1404, 1872, dir);

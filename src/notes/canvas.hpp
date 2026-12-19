@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -53,6 +54,8 @@ public:
     bool changeItem(size_t index, const BoardItem* replacement) {
         if (index > items.size() || (index == items.size() && (!replacement || index >= maxItems)))
             return false;
+        uint32_t target = index < items.size() ? items[index].layer_id : activeLayerId;
+        if (!layerVisible(target) || layerLocked(target)) return false;
         if (replacement && !replacement->bitmap) return false;
         size_t pixels = replacement ? replacement->bitmap->pixels.size() : 0;
         for (size_t i = 0; i < items.size(); ++i)
@@ -108,7 +111,7 @@ public:
     uint32_t addLayer(const std::string& name = "") {
         if (layers.size() >= 64) return 0;
         uint32_t id = 1;
-        for (const auto& layer : layers) id = std::max(id, layer.id + 1);
+        while (findLayer(id)) ++id;
         LayerInfo layer;
         layer.id = id;
         layer.name = name.empty() ? "Layer " + std::to_string(layers.size() + 1) : name;
@@ -124,7 +127,7 @@ public:
     }
 
     bool renameLayer(uint32_t id, const std::string& name) {
-        if (name.size() > 64) return false;
+        if (name.empty() || name.size() > 64) return false;
         for (auto& layer : layers) {
             if (layer.id != id) continue;
             if (layer.name == name) return true;
@@ -162,6 +165,8 @@ public:
             act.activeLayer = activeLayerId;
             pushUndo(std::move(act));
             layer.visible = visible;
+            strokeBoundsDirty_ = true;
+            if (!visible) clearSelection();
             dirty_flag = true;
             return true;
         }
@@ -178,6 +183,7 @@ public:
             act.activeLayer = activeLayerId;
             pushUndo(std::move(act));
             layer.locked = locked;
+            if (locked) clearSelection();
             dirty_flag = true;
             return true;
         }
@@ -262,16 +268,17 @@ public:
     }
 
     uint32_t addStroke(Stroke s, bool record_undo = true) {
-        if (s.points.empty()) return 0;
+        if (s.points.empty() || s.id == UINT32_MAX || (!s.id && next_id_ == UINT32_MAX)) return 0;
         if (s.id == 0) {
             s.id = next_id_++;
         } else {
             next_id_ = std::max(next_id_, s.id + 1);
         }
+        if (!s.order) s.order = s.id;
         s.recomputeBounds();
         uint32_t id = s.id;
         index_.insert(id, s.bounds);
-        strokeBounds_.include(s.bounds);
+        if (layerVisible(s.layer_id)) strokeBounds_.include(s.bounds);
         if (record_undo) strokes_[id] = s;
         else strokes_[id] = std::move(s);
         stroke_pos_[id] = stroke_order_.size();
@@ -447,7 +454,8 @@ public:
             Stroke& s = strokes_.at(id);
             act.repaintBounds.include(s.bounds);
             act.strokes.push_back(s);
-            act.transformBytes += sizeof(Stroke) + s.points.size() * sizeof(StrokePoint);
+            act.transformBytes += sizeof(Stroke) + s.points.size() * sizeof(StrokePoint)
+                                + s.samples.size() * sizeof(uint32_t);
             for (auto& p : s.points) {
                 const auto pos = transform({p.x, p.y});
                 p.x = pos.x;
@@ -515,11 +523,15 @@ public:
             selected_items_ = newItems;
         }
         std::unordered_set<uint32_t> new_sel;
-        for (uint32_t id : selected_ids_) {
+        std::vector<uint32_t> ordered(selected_ids_.begin(), selected_ids_.end());
+        std::sort(ordered.begin(), ordered.end(), [&](uint32_t a, uint32_t b) {
+            return std::tie(strokes_.at(a).order, a) < std::tie(strokes_.at(b).order, b);
+        });
+        for (uint32_t id : ordered) {
             auto it = strokes_.find(id);
             if (it == strokes_.end()) continue;
             Stroke copy = it->second;
-            copy.id = 0;
+            copy.id = copy.order = 0;
             for (auto& p : copy.points) { p.x += offset.x; p.y += offset.y; }
             uint32_t nid = addStroke(std::move(copy), false);
             if (nid) {
@@ -544,53 +556,8 @@ public:
         return r;
     }
 
-    bool undo() {
-        if (undo_stack_.empty()) return false;
-        HistoryAction act = std::move(undo_stack_.back());
-        undo_stack_.pop_back();
-        swapHistoryItems(act);
-        if (act.kind == HistoryAction::Kind::DocumentMetadata) {
-            std::swap(layers, act.layers);
-            uint32_t currentActive = activeLayerId;
-            activeLayerId = act.activeLayer;
-            act.activeLayer = currentActive;
-            swapLayerAssignments(act);
-        } else if (act.kind == HistoryAction::Kind::AddStrokes) {
-            for (const auto& s : act.strokes) removeStrokeInternal(s.id);
-        } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
-            for (const auto& s : act.fragments) removeStrokeInternal(s.id);
-            for (const auto& s : act.strokes) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::TransformStrokes) {
-            swapTransformedStrokes(act.strokes);
-        }
-        redo_stack_.push_back(std::move(act));
-        dirty_flag = true;
-        return true;
-    }
-
-    bool redo() {
-        if (redo_stack_.empty()) return false;
-        HistoryAction act = std::move(redo_stack_.back());
-        redo_stack_.pop_back();
-        swapHistoryItems(act);
-        if (act.kind == HistoryAction::Kind::DocumentMetadata) {
-            std::swap(layers, act.layers);
-            uint32_t currentActive = activeLayerId;
-            activeLayerId = act.activeLayer;
-            act.activeLayer = currentActive;
-            swapLayerAssignments(act);
-        } else if (act.kind == HistoryAction::Kind::AddStrokes) {
-            for (const auto& s : act.strokes) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::RemoveStrokes) {
-            for (const auto& s : act.strokes) removeStrokeInternal(s.id);
-            for (const auto& s : act.fragments) restoreStrokeInternal(s);
-        } else if (act.kind == HistoryAction::Kind::TransformStrokes) {
-            swapTransformedStrokes(act.strokes);
-        }
-        undo_stack_.push_back(std::move(act));
-        dirty_flag = true;
-        return true;
-    }
+    bool undo() { return replayHistory(false); }
+    bool redo() { return replayHistory(true); }
 
     RectF contentBounds() const {
         if (strokeBoundsDirty_) {
@@ -623,53 +590,158 @@ public:
         camera.constrainToWorld(screen_w, screen_h);
     }
 
-    void render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr,
-                int skipItem = -1, bool fastDraft = false, bool skipSelection = false) const {
+    RefreshRequest appendInk(Surface8& surf, Stroke& s, StrokePoint pt,
+                             bool unobstructed = false) const {
+        size_t n = s.points.size();
+        s.points.push_back(pt);
+        bool compacted = s.appendSample(s.samples, uint32_t(n), Stroke::pointBudget);
+        RectI clip = inkBounds(s, camera, n && !compacted ? n-1 : 0)
+                         .clipped(surf.width, surf.height);
+        // A new top-layer mark can go straight onto the existing pixels.
+        // Replay the first segment when it must replace a wider or solid tap.
+        const size_t tail = s.samples.empty() ? n : s.samples.size()-1;
+        const bool replaceTap = tail == 1 && (s.tool == ToolType::Pencil ||
+            s.tool == ToolType::Fountain || strokePointRadius(s, s.points.front(), camera.zoom) < kMinDotRadius);
+        if (unobstructed && !replaceTap && !compacted && s.polyline &&
+            !layers.empty() && layers.back().id == s.layer_id && layers.back().visible &&
+            (s.tool != ToolType::Highlighter || !hasInkAboveHighlight(s.layer_id, clip))) {
+            if (n && s.points[n-1].x == pt.x && s.points[n-1].y == pt.y)
+                return {render(surf, clip, &s), clip};
+            if (tail >= 2) {
+                const auto& previous = s.points[s.samples.empty() ? tail-2 : s.samples[tail-2]];
+                if (previous.x == s.points[n-1].x && previous.y == s.points[n-1].y)
+                    return {render(surf, clip, &s), clip};
+            }
+            rasterizeInk(surf, s, camera, &clip, s.samples, std::max<size_t>(1, tail));
+            return {inkRefresh(s), clip};
+        }
+        return {render(surf, clip, &s), clip};
+    }
+
+    RefreshKind render(Surface8& surf, const RectI& clip, const Stroke* active_stroke = nullptr,
+                       int skipItem = -1, bool fastDraft = false, bool skipSelection = false) const {
+        return renderAt(surf, clip, camera, active_stroke, skipItem, fastDraft, skipSelection);
+    }
+
+    RefreshKind renderAt(Surface8& surf, const RectI& clip, const Camera& camera,
+                         const Stroke* active_stroke = nullptr, int skipItem = -1,
+                         bool fastDraft = false, bool skipSelection = false,
+                         const Camera* paperView = nullptr) const {
+        // Fitted thumbnails and exports can zoom out farther than the editor.
+        if (!(camera.zoom >= 1.0f / Stroke::coordinateLimit && camera.zoom <= Camera::kMaxZoom) ||
+            !validInkPoint({camera.x, camera.y})) return RefreshKind::None;
         RectI r = clip.clipped(surf.width, surf.height);
-        if (r.empty()) return;
+        if (r.empty()) return RefreshKind::None;
 
         if (fastDraft) surf.fillRect(r.x0, r.y0, r.x1, r.y1, 255);
-        else surf.drawTemplate(bg_template, camera, r);
+        else surf.drawTemplate(bg_template, paperView ? *paperView : camera, r);
         for (size_t i = 0; i < items.size(); ++i)
             if (int(i) != skipItem && (!skipSelection || !selected_items_.test(i)) &&
                 layerVisible(items[i].layer_id)) items[i].draw(surf, camera, r);
 
+        const RectF world_clip = worldClip(camera, r);
+        index_.query(world_clip, visible_ids_scratch_);
+
+        ink_scratch_.clear();
+        for (uint32_t id : visible_ids_scratch_) {
+            if (skipSelection && selected_ids_.contains(id)) continue;
+            const Stroke* st = findStroke(id);
+            if (st && layerVisible(st->layer_id) && st->bounds.intersects(world_clip))
+                ink_scratch_.push_back(st);
+        }
+        if (active_stroke && layerVisible(active_stroke->layer_id))
+            ink_scratch_.push_back(active_stroke);
+
+        sortForPainting(ink_scratch_, active_stroke);
+        RefreshKind kind = RefreshKind::Handwrite;
+        for (const Stroke* st : ink_scratch_) {
+            RectI painted = rasterizeStrokeBounded(surf, *st, camera, &r, fastDraft);
+            if (!painted.empty() && inkRefresh(*st) == RefreshKind::Partial)
+                kind = RefreshKind::Partial;
+        }
+        return kind;
+    }
+
+    std::vector<const Stroke*> visibleInk() const {
+        std::vector<const Stroke*> ink;
+        ink.reserve(strokes_.size());
+        for (const auto& [id, stroke] : strokes_)
+            if (!stroke.points.empty() && layerVisible(stroke.layer_id)) ink.push_back(&stroke);
+        sortForPainting(ink, nullptr);
+        return ink;
+    }
+
+private:
+    bool replayHistory(bool redo) {
+        auto& from = redo ? redo_stack_ : undo_stack_;
+        auto& to = redo ? undo_stack_ : redo_stack_;
+        if (from.empty()) return false;
+        HistoryAction act = std::move(from.back());
+        from.pop_back();
+        swapHistoryItems(act);
+        switch (act.kind) {
+        case HistoryAction::Kind::DocumentMetadata:
+            layers.swap(act.layers);
+            std::swap(activeLayerId, act.activeLayer);
+            swapLayerAssignments(act);
+            break;
+        case HistoryAction::Kind::AddStrokes:
+            for (const auto& s : act.strokes) {
+                if (redo) restoreStrokeInternal(s);
+                else removeStrokeInternal(s.id);
+            }
+            break;
+        case HistoryAction::Kind::RemoveStrokes:
+            for (const auto& s : (redo ? act.strokes : act.fragments)) removeStrokeInternal(s.id);
+            for (const auto& s : (redo ? act.fragments : act.strokes)) restoreStrokeInternal(s);
+            break;
+        case HistoryAction::Kind::TransformStrokes:
+            swapTransformedStrokes(act.strokes);
+            break;
+        case HistoryAction::Kind::Items:
+            break;
+        }
+        to.push_back(std::move(act));
+        dirty_flag = true;
+        return true;
+    }
+
+    void sortForPainting(std::vector<const Stroke*>& ink, const Stroke* active_stroke) const {
+        // Highlighter stays below ordinary ink within each layer.
+        auto key = [&](const Stroke* st) {
+            auto layer = std::find_if(layers.begin(), layers.end(),
+                [&](const LayerInfo& l) { return l.id == st->layer_id; });
+            return std::tuple(layer, st->tool != ToolType::Highlighter,
+                              st == active_stroke ? UINT32_MAX : st->order, st->id);
+        };
+        auto before = [&](const Stroke* a, const Stroke* b) { return key(a) < key(b); };
+        if (!std::is_sorted(ink.begin(), ink.end(), before))
+            std::sort(ink.begin(), ink.end(), before);
+    }
+
+    static RectF worldClip(const Camera& camera, RectI r) {
         RectF world_clip;
         Vec2 w0 = camera.screenToWorld(static_cast<float>(r.x0), static_cast<float>(r.y0));
         Vec2 w1 = camera.screenToWorld(static_cast<float>(r.x1), static_cast<float>(r.y1));
         world_clip.include(w0.x, w0.y, 16.0f / camera.zoom);
         world_clip.include(w1.x, w1.y, 16.0f / camera.zoom);
 
-        index_.query(world_clip, visible_ids_scratch_);
-
-        // Sort by ID to approximate creation order.
-        if (!std::is_sorted(visible_ids_scratch_.begin(), visible_ids_scratch_.end()))
-            std::sort(visible_ids_scratch_.begin(), visible_ids_scratch_.end());
-
-        const RectI* clipPixels = r.width() == surf.width && r.height() == surf.height ? nullptr : &r;
-        // Split highlighter from ink in one pass so highlighter goes underneath.
-        hl_scratch_.clear();
-        ink_scratch_.clear();
-        for (uint32_t id : visible_ids_scratch_) {
-            if (skipSelection && selected_ids_.contains(id)) continue;
-            auto it = strokes_.find(id);
-            if (it == strokes_.end()) continue;
-            const Stroke& st = it->second;
-            if (!layerVisible(st.layer_id)) continue;
-            if (!st.bounds.intersects(world_clip)) continue;
-            if (st.tool == ToolType::Highlighter) hl_scratch_.push_back(&st);
-            else ink_scratch_.push_back(&st);
-        }
-        for (const Stroke* st : hl_scratch_) rasterizeStrokeBounded(surf, *st, camera, clipPixels, fastDraft);
-        for (const Stroke* st : ink_scratch_) rasterizeStrokeBounded(surf, *st, camera, clipPixels, fastDraft);
-
-        if (active_stroke && !active_stroke->points.empty()) {
-            rasterizeStrokeBounded(surf, *active_stroke, camera, clipPixels, fastDraft);
-        }
-
+        return world_clip;
     }
 
-private:
+    // Highlighter takes the minimum shade. It can extend over earlier
+    // highlights directly, but ordinary ink must be composited above it.
+    bool hasInkAboveHighlight(uint32_t layer, RectI clip) const {
+        const auto bounds = worldClip(camera, clip);
+        index_.query(bounds, visible_ids_scratch_);
+        for (auto id : visible_ids_scratch_) {
+            const auto* st = findStroke(id);
+            if (st && st->layer_id == layer && st->tool != ToolType::Highlighter &&
+                st->bounds.intersects(bounds)) return true;
+        }
+        return false;
+    }
+
     // Merge erased intervals: one batch can cross the same segment several times.
     void cutStroke(const Stroke& s, const std::vector<Vec2>& centers, float radius, Erasure& drag) {
         if (s.points.size() == 1) return;
@@ -679,6 +751,9 @@ private:
         part.points.reserve(s.points.size());
         auto emit = [&] {
             if (part.points.empty()) return;
+            part.layer_id = s.layer_id;
+            part.order = s.order;
+            part.polyline = s.polyline;
             part.tool = s.tool;
             part.base_width = s.base_width;
             part.gray = s.gray;
@@ -710,11 +785,12 @@ private:
                 continue;
             }
             auto at = [&](float u) {
+                double time = std::lerp(double(a.timestamp_us), double(b.timestamp_us), double(u));
                 return StrokePoint{a.x + u*v.x, a.y + u*v.y,
                     uint16_t(std::lround(a.pressure + u*(b.pressure - a.pressure))), 0,
                     int16_t(std::lround(a.tilt_x + u*(b.tilt_x-a.tilt_x))),
                     int16_t(std::lround(a.tilt_y + u*(b.tilt_y-a.tilt_y))),
-                    int64_t(std::lround(a.timestamp_us + u*(b.timestamp_us-a.timestamp_us)))};
+                    time >= double(INT64_MAX) ? INT64_MAX : std::llround(time)};
             };
             std::sort(cuts.begin(), cuts.end());
             float start = 0;
@@ -798,7 +874,7 @@ private:
         Stroke copy = s;
         copy.recomputeBounds();
         index_.insert(copy.id, copy.bounds);
-        strokeBounds_.include(copy.bounds);
+        if (layerVisible(copy.layer_id)) strokeBounds_.include(copy.bounds);
         strokes_[s.id] = std::move(copy);
         if (stroke_pos_.find(s.id) == stroke_pos_.end()) {
             stroke_pos_[s.id] = stroke_order_.size();
@@ -829,7 +905,8 @@ private:
         }
         const size_t count = std::min(act.itemLayers.size(), items.size());
         for (size_t i = 0; i < count; ++i) std::swap(act.itemLayers[i], items[i].layer_id);
-        if (!act.strokeLayers.empty()) strokeBoundsDirty_ = true;
+        strokeBoundsDirty_ = true;
+        clearSelection();
     }
 
     void pushUndo(HistoryAction act) {
@@ -877,7 +954,6 @@ private:
     mutable RectF strokeBounds_;
     mutable bool strokeBoundsDirty_ = false;
     mutable std::vector<uint32_t> visible_ids_scratch_;
-    mutable std::vector<const Stroke*> hl_scratch_;
     mutable std::vector<const Stroke*> ink_scratch_;
     mutable std::vector<uint32_t> erase_ids_scratch_;
     std::vector<std::pair<float, float>> cuts_scratch_;
