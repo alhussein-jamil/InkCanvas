@@ -77,6 +77,7 @@ struct InkViewAPI {
     char* (*DrawTextRect)(int,int,int,int,const char*,int)=nullptr;
     // InkView 6.11 inkview/global_gesture.h (area, flags).
     int (*GetGestureFlags)(int, int) = nullptr;
+    void (*SetGestureState)(int, int) = nullptr;
     void (*SetPanelType)(int)=nullptr;
     void (*OpenKeyboard)(const char*,char*,int,int,void(*)(char*))=nullptr;
     void (*OpenScreen)() = nullptr;
@@ -126,6 +127,7 @@ struct InkViewAPI {
         sym(CloseFont,"CloseFont");
         sym(DrawTextRect,"DrawTextRect");
         sym(GetGestureFlags, "iv_global_gesture_get_current_flags");
+        sym(SetGestureState, "iv_global_gesture_set_state");
         sym(SetPanelType,"SetPanelType");
         sym(OpenKeyboard,"OpenKeyboard");
         sym(OpenScreen, "OpenScreen");

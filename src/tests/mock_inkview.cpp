@@ -25,6 +25,7 @@ static bool panelBusy = false;
 static long long g_a2_pixels = 0;
 static int g_full_calls = 0;
 static int edgeFlags[2] = {1, 3};
+static int edgeSetCalls = 0;
 static int attachments = 0;
 static int keyboardCalls = 0;
 
@@ -105,6 +106,12 @@ IvPointer* GetTouchInfoI(unsigned int) { return g_mt_frame; }
 void SetWeakTimer(const char*, IvTimerProc proc, int) { g_timer = proc; }
 void SetPanelType(int) {}
 int iv_global_gesture_get_current_flags(int area, int) { return (area >= 0 && area < 2) ? edgeFlags[area] : 0; }
+void iv_global_gesture_set_state(int area, int flags) {
+    if (area >= 0 && area < 2) {
+        edgeFlags[area] = flags;
+        ++edgeSetCalls;
+    }
+}
 void OpenKeyboard(const char*, char* buf, int maxlen, int, void (*h)(char*)) {
     ++keyboardCalls;
     if (buf && maxlen > 16) std::snprintf(buf, size_t(maxlen), "Revision");
@@ -114,6 +121,7 @@ void OpenKeyboard(const char*, char* buf, int maxlen, int, void (*h)(char*)) {
 void InkViewMain(IvHandler handler) {
     assert(handler != nullptr);
     handler(kEvtInit, 0, 0);
+    assert(edgeFlags[0] == 1 && edgeFlags[1] == 3);
     handler(kEvtShow, 0, 0);
     assert(g_full_calls == 1 && g_partial_calls == 0);
     handler(kEvtRepaint, 0, 0);
@@ -144,9 +152,12 @@ void InkViewMain(IvHandler handler) {
         g_mt_frame[0].y = startY;
         g_mt_frame[0].devtype = 1;
         assert(handler(kEvtMtSync, 0, 0) == 0);
+        assert(edgeFlags[0] == 0 && edgeFlags[1] == 0);
         g_mt_frame[0].y = endY;
         assert(handler(kEvtMtSync, 0, 0) == 0);
         g_mt_frame[0] = {};
+        assert(handler(kEvtMtSync, 0, 0) == 0);
+        assert(edgeFlags[0] == 1 && edgeFlags[1] == 3);
         if (notification) {
             assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
             assert(handler(kEvtPointerCancel, 0, 0) == 0);
@@ -428,7 +439,7 @@ void InkViewMain(IvHandler handler) {
 
     assert(g_full_calls == 1);
     handler(kEvtExit, 0, 0);
-    assert(attachments == 0 && edgeFlags[0] == 1 && edgeFlags[1] == 3);
+    assert(attachments == 0 && edgeFlags[0] == 1 && edgeFlags[1] == 3 && edgeSetCalls > 0);
 
     std::printf("[QEMU-ARM PASS] V2 handwrite=%d fast=%d full=%d ink_px=%d palm_px=%d\n",
                 g_handwrite_calls, g_fast_calls, g_full_calls, ink_pixels, palm_ink);

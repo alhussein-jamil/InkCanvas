@@ -27,6 +27,52 @@ bool visible = false;
 bool restoreAfterOverlay = false;
 bool contactDown = false; // Any finger or pen on the screen in the last input frame.
 
+// PocketBook intercepts edge swipes before dispatching input to the app.
+// Suspend those recognizers only while a contact is active, then restore the
+// user's saved settings so navigation works as soon as the screen is idle.
+class EdgeGestureGuard {
+public:
+    static constexpr int kDisabled = 0;
+    static constexpr int kEnabledVisible = 3;
+
+    void capture(const InkViewAPI& iv) {
+        if (!iv.GetGestureFlags) return;
+        for (int area = 0; area < 2; ++area)
+            if (saved_[area] < 0) saved_[area] = iv.GetGestureFlags(area, kEnabledVisible);
+    }
+
+    void setBlocked(const InkViewAPI& iv, bool block) {
+        if (!iv.GetGestureFlags || !iv.SetGestureState) return;
+        capture(iv);
+        if (applied_ && blocked_ == block) return;
+        blocked_ = block;
+        applied_ = true;
+        for (int area = 0; area < 2; ++area) {
+            if (saved_[area] < 0) continue;
+            const int desired = block ? kDisabled : saved_[area];
+            if (iv.GetGestureFlags(area, kEnabledVisible) != desired)
+                iv.SetGestureState(area, desired);
+        }
+    }
+
+    void restore(const InkViewAPI& iv) {
+        if (iv.SetGestureState) {
+            for (int area = 0; area < 2; ++area) {
+                if (saved_[area] >= 0) iv.SetGestureState(area, saved_[area]);
+                saved_[area] = -1;
+            }
+        }
+        blocked_ = applied_ = false;
+    }
+
+private:
+    int saved_[2] = {-1, -1};
+    bool blocked_ = false;
+    bool applied_ = false;
+} g_edges;
+
+void updateEdgeGestures();
+
 
 char promptBuffer[512]{};
 TextPromptRequest pendingPrompt;
@@ -197,6 +243,10 @@ void flushToScreen() {
     g_screen.settle();
 }
 
+void updateEdgeGestures() {
+    if (visible) g_edges.setBlocked(g_iv, contactDown);
+}
+
 void ScreenUpdates::present(const RefreshRequest& req, bool forceRefresh) {
     const Surface8* surf = g_shell.surface();
     IvCanvas* fb = acquireFramebuffer();
@@ -311,6 +361,7 @@ int mainHandler(int type, int par1, int par2) {
         g_shell.host.periodicTicks = g_iv.SetWeakTimer != nullptr;
         g_shell.host.presentImmediate = flushToScreen;
         g_shell.host.navigationReady = [] { return g_screen.navigationReady(); };
+        g_edges.capture(g_iv);
         g_shell.host.requestExit = []() {
             if (g_iv.CloseApp)
                 g_iv.CloseApp();
@@ -334,6 +385,7 @@ int mainHandler(int type, int par1, int par2) {
         }
 
         visible = true;
+        updateEdgeGestures();
         const char* env_dir = std::getenv("INKCANVAS_DATA_DIR");
         std::string data_dir = (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas";
 
@@ -368,6 +420,7 @@ int mainHandler(int type, int par1, int par2) {
             break;
         const bool returning = !visible;
         visible = true;
+        updateEdgeGestures();
         releaseFramebuffer();
         if (syncScreenSize()) {
             flushToScreen();
@@ -421,6 +474,7 @@ int mainHandler(int type, int par1, int par2) {
             }
             if (frame.size() > 1) normalizePointerFrame(frame, nowUs());
             contactDown = !frame.empty();
+            updateEdgeGestures();
             g_shell.onPointerFrame(frame, t);
         };
         unsigned idx = static_cast<unsigned>(par1);
@@ -458,6 +512,7 @@ int mainHandler(int type, int par1, int par2) {
     case kEvtPointerCancel: {
         const bool awaitClear = contactDown;
         contactDown = false;
+        updateEdgeGestures();
         if (!g_initialized || !visible)
             break;
         g_shell.onPointerCancel(awaitClear);
@@ -484,6 +539,7 @@ int mainHandler(int type, int par1, int par2) {
         ps.monotonic_time_us = nowUs();
         ps.source = PointerSource::InkViewSinglePointer;
         contactDown = ps.active;
+        updateEdgeGestures();
         g_shell.onPointerFrame({ps}, t);
         flushToScreen();
         break;
@@ -503,6 +559,7 @@ int mainHandler(int type, int par1, int par2) {
         contactDown = false;
         if (g_initialized && visible) {
             visible = false;
+            g_edges.restore(g_iv);
             g_penDown.report();
             // A hide/background transition terminates the platform stream.
             // Do not wait for an empty frame that may never arrive; resume
@@ -538,6 +595,7 @@ int main() {
                  caps.hardwareTimestampField, caps.handwriteUpdate,
                  caps.edgeGestureApi, caps.keyboardApi);
     g_iv.InkViewMain(mainHandler);
+    g_edges.restore(g_iv);
     if (noteFont)
         g_iv.CloseFont(noteFont);
     releaseFramebuffer();
