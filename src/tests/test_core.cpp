@@ -432,6 +432,48 @@ static void testLayerHistoryAndMetadataRoundTrips() {
     assert(Storage::loadNotebook(std::string(dir.path) + "/hidden.inkc", loaded));
     assert(loaded.layers.size() == 1 && !loaded.layers[0].visible);
 
+    Canvas selection;
+    const uint32_t second = selection.addLayer("Second");
+    assert(selection.setActiveLayer(1));
+    Stroke recent;
+    recent.points = {{10, 10}, {20, 20}};
+    uint32_t recentId = selection.addStroke(recent);
+    assert(selection.setActiveLayer(second));
+    assert(selection.undo() && !selection.findStroke(recentId));
+    assert(selection.activeLayerId == second);
+
+    Canvas clear;
+    Stroke base;
+    base.layer_id = 1;
+    base.points = {{10, 10}, {20, 20}};
+    uint32_t baseId = clear.addStroke(base);
+    BoardItem baseItem{{40, 40}, 1, "Base", labelBitmap("Base")};
+    baseItem.layer_id = 1;
+    assert(clear.changeItem(0, &baseItem));
+    uint32_t visible = clear.addLayer("Visible");
+    Stroke other;
+    other.layer_id = visible;
+    other.points = {{50, 50}, {60, 60}};
+    uint32_t otherId = clear.addStroke(other);
+    uint32_t hidden = clear.addLayer("Hidden");
+    Stroke hiddenInk;
+    hiddenInk.layer_id = hidden;
+    hiddenInk.points = {{70, 70}, {80, 80}};
+    uint32_t hiddenId = clear.addStroke(hiddenInk);
+    assert(clear.setLayerVisible(hidden, false));
+    uint32_t locked = clear.addLayer("Locked");
+    Stroke lockedInk;
+    lockedInk.layer_id = locked;
+    lockedInk.points = {{90, 90}, {100, 100}};
+    uint32_t lockedId = clear.addStroke(lockedInk);
+    assert(clear.setLayerLocked(locked, true));
+    assert(!clear.clearLayer(hidden) && !clear.clearLayer(locked));
+    assert(clear.setActiveLayer(1) && clear.clearLayer(1));
+    assert(!clear.findStroke(baseId) && clear.items.empty());
+    assert(clear.findStroke(otherId) && clear.findStroke(hiddenId) && clear.findStroke(lockedId));
+    assert(clear.undo() && clear.findStroke(baseId) && clear.items.size() == 1);
+    assert(clear.redo() && !clear.findStroke(baseId) && clear.items.empty());
+
     NotebookDocument document;
     document.pages.clear();
     NotebookPage page;
@@ -954,6 +996,15 @@ static void testPhotoCornerResizeStickyAndPersistence() {
     assert(Storage::exportPNG(imgPath, photo));
     auto img = importImage(imgPath);
     assert(img && img->width == 600 && img->height == 400);
+    Surface8 scan;
+    scan.resize(1793, 5);
+    scan.fillRect(0, 0, 1793, 5, 147);
+    const auto scanPath = dir + "/scan.png";
+    assert(Storage::exportPNG(scanPath, scan));
+    auto fitted = importImage(scanPath);
+    assert(fitted && fitted->width == 1792 && fitted->height == 5);
+    assert(std::all_of(fitted->pixels.begin(), fitted->pixels.end(), [](auto p) { return p == 147; }));
+    fs::remove(scanPath);
 
     Camera cam;
     DraftController dc;
@@ -1222,6 +1273,18 @@ static void testRobustnessAndStress() {
         assert(!std::filesystem::exists(dir + "/oversized.inkc"));
     }
 
+    Canvas split;
+    Stroke longLine;
+    for (int i = 0; i < 7; ++i) longLine.points.push_back({float(i), 50});
+    assert(split.commitInk(std::move(longLine), 3) && split.strokeCount() == 3);
+    for (int i = 0; i < 3; ++i) {
+        auto piece = split.findStroke(split.strokeOrder()[i]);
+        assert(piece->points.front().x == i*2 && piece->points.back().x == i*2+2);
+    }
+    assert(split.undo() && split.strokeCount() == 0);
+    assert(split.redo() && split.strokeCount() == 3);
+    assert(Storage::snapshot(split).valid);
+
     // Brush erase on 3,000 strokes, then undo and redo.
     Canvas stress;
     for (int i = 0; i < 3000; ++i) {
@@ -1377,9 +1440,21 @@ static void testNotebookSafety() {
     assert(Storage::writeTextAtomic(dir+"/new.title","École في باريس"));
     assert(Storage::writeTextAtomic(dir+"/new.folder","Term"));
     assert(Storage::writeTextAtomic(dir+"/new.indb.journal","journal"));
+    // A shutdown after the title moved must reunite it with the original notebook.
+    std::filesystem::create_directory(dir + "/.trash");
+    const auto pending = dir + "/.trash/pending";
+    const auto interrupted = dir + "/.trash/123-new";
+    assert(Storage::writeTextAtomic(pending, "10001101\nnew\n123-new"));
+    std::filesystem::rename(dir + "/new.title", interrupted + ".title");
+    assert(Trash::recover(dir) && Trash::recover(dir));
+    assert(std::filesystem::exists(dir + "/new.title") && !std::filesystem::exists(pending));
     assert(Trash::put(dir,"new"));
     auto files = Trash::list(dir);
     assert(files.size() == 1);
+    // An interrupted restore leaves the primary in trash. Recovery must reverse the sidecar move.
+    assert(Storage::writeTextAtomic(pending, "10001101\nnew\n" + files.front()));
+    std::filesystem::rename(dir + "/.trash/" + files.front() + ".title", dir + "/new.title");
+    assert(Trash::recover(dir) && !std::filesystem::exists(dir + "/new.title"));
     assert(Storage::saveDocument(dir+"/new.indb",NotebookDocument{}));
     assert(Trash::restore(dir,files.front(),"restored"));
     assert(Storage::readFile(dir+"/restored.indb",after,50000) && bytes == after);
@@ -1829,6 +1904,17 @@ static void testMovableBadgeAndToolbarSide() {
 
 static void testStableInkShade() {
     TestDirectory temp;
+    InkCanvasApp app;
+    app.init(1404, 1872, temp.path);
+    app.ui.hidden = false;
+    app.ui.activeBrush = ToolType::Highlighter;
+    app.ui.panel = Controls::Panel::Brushes;
+    app.rebuildFull();
+    assert(!app.ui.buttons.empty());
+    assert(std::none_of(app.ui.buttons.begin(), app.ui.buttons.end(), [](const auto& target) {
+        return target.action >= Controls::Shade0 && target.action <= Controls::Shade5;
+    }));
+
     Canvas canvas;
     Surface8 image;
     image.resize(240, 160);
@@ -2969,7 +3055,12 @@ void DashboardTest::notebookTools() {
     verifyLayout();
     assert(addSlot == iconBounds(C::DocumentAddLayer));
     assert(renameSlot == iconBounds(C::RenameLayer));
-    assert(jumpSlot == iconBounds(C::JumpDocument));
+    assert(jumpSlot == iconBounds(C::JumpLayer));
+    tap(C::JumpLayer);
+    app.onTextInput(prompt, "4", true);
+    assert(ui.showLayers && ui.layerNumber == 4 && ui.pageNumber == 6);
+    tap(C::JumpLayer);
+    app.onTextInput(prompt, "2", true);
     tap(C::LayerLock);
     tap(C::LayerEye+2);
     assert(ui.layerNumber == 2 && ui.layerRows[0].locked && !ui.layerRows[2].visible);
@@ -3372,7 +3463,83 @@ void DashboardTest::stress() {
     std::puts("[PASS] 12,001 notes, unsupported files ignored, page jumps and search");
 }
 
+static void testReaderNavigation() {
+    using C = Controls;
+    DashboardTest home;
+    std::vector<std::string> folders;
+    for (int i = 0; i < 1400; ++i) folders.push_back(std::string(44, 'a') + std::to_string(1000+i));
+    assert(Storage::saveFolders(home.dir, folders));
+    assert(Storage::loadFolders(home.dir) == folders);
+    assert(Storage::writeTextAtomic(home.dir + "/welcomed", "1"));
+    NotebookDocument doc;
+    assert(doc.addPage() && doc.addPage() && doc.switchTo(1) && doc.removeActive());
+    assert(doc.switchTo(0) && doc.canRestorePage() && doc.undo());
+    assert(doc.pageCount() == 3 && doc.active == 1 && doc.removeActive());
+    assert(doc.addPage() && doc.pages[1].name != doc.pages[2].name);
+    assert(doc.switchTo(0));
+    const auto path = home.dir + "/notebook_1.indb";
+    assert(Storage::saveDocument(path, doc));
+    home.start();
+    for (int index : {499, 500, 700}) {
+        home.ui.folderPage = index/C::folderPageSize;
+        home.app.rebuildFull();
+        home.tap(C::FolderCard + index % C::folderPageSize);
+        assert(home.ui.currentFolder == folders[index]);
+        home.ui.currentFolder.clear();
+    }
+    DashboardTest session;
+    session.dir = home.dir;
+    session.start();
+    session.tap(C::Note);
+    for (auto [width, height] : {std::pair{1404,1872}, {1872,1404}, {758,1024}, {1024,758}}) {
+        for (bool left : {false, true}) {
+            session.ui.badgeLeft = left;
+            session.ui.panel = C::Panel::Shapes;
+            session.app.resize(width, height);
+            session.verifyLayout();
+            const auto card = session.ui.panelRect(C::Panel::Shapes);
+            auto first = session.iconBounds(C::ShapeLine);
+            auto last = session.iconBounds(C::ShapeAxes);
+            assert(std::abs(first[0] + last[2] - card.x0 - card.x1) <= 2);
+            for (int action = C::ShapeLine; action <= C::ShapeAxes; ++action) {
+                auto bounds = session.iconBounds(action);
+                assert(bounds[1] == first[1] && bounds[3] == first[3]);
+            }
+        }
+    }
+    session.ui.panel = C::Panel::None;
+    session.app.resize(1404, 1872);
+    session.tap(C::DocumentOpen);
+    const auto* preview = session.ui.tiles[1].image.pixels.data();
+    session.tap(C::DocumentPageNext);
+    assert(session.ui.tiles[1].image.pixels.data() == preview);
+    assert(session.app.forceSave());
+    NotebookDocument original;
+    assert(Storage::loadDocument(path, original) && original.active == 0);
+    NotesWorkspace reopened;
+    reopened.init(1404, 1872, home.dir);
+    assert(reopened.ui.pageNumber == 2);
+    Stroke ink;
+    ink.points = {{60, 300}, {200, 300}};
+    const auto oldPixels = session.ui.tiles[1].image.pixels;
+    session.app.canvas.addStroke(ink);
+    session.tap(C::DocumentPageNext);
+    assert(session.ui.tiles[1].image.pixels != oldPixels);
+    assert(session.app.forceSave() && Storage::loadDocument(path, original));
+    assert(original.pages[1].canvas.strokeCount() == 1);
+    auto checkpoint = Storage::capturePage(original.pages[1]);
+    assert(Storage::writeCheckpoint(path, checkpoint));
+    assert(Storage::recoverCheckpoint(path, original) && original.active == 1);
+    assert(Storage::writeTextAtomic(home.dir + "/folders",
+                                     std::string(Storage::folderRegistryLimit + 1, 'x')));
+    bool ok;
+    assert(Storage::loadFolders(home.dir, &ok).empty() && !ok);
+    assert(!Storage::saveFolders(home.dir, {}));
+    std::puts("[PASS] Large folders, page restore, read-only navigation, preview reuse and checkpoint identity");
+}
+
 int main() {
+    testReaderNavigation();
     DashboardTest{}.illustratedLibrary();
     DashboardTest{}.notebookTools();
     DashboardTest{}.workflow();

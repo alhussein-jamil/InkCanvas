@@ -68,7 +68,7 @@ public:
         ClearCanvas,
         RotateInk,
         SearchNotes,
-        ApplyWidth,
+        ApplyWidth, CancelClear, JumpLayer,
         // Notebook pages and layers
         DocumentPagePrev = 170,
         DocumentPageNext,
@@ -165,7 +165,12 @@ public:
     std::vector<LayerRowInfo> layerRows;
     bool confirmRemoval = false, canRestorePage = false;
     size_t gridStart = 0;
-    struct PageTile { std::string name; Surface8 image; };
+    struct PageTile {
+        std::string name;
+        Surface8 image;
+        uint32_t pageId = 0;
+        uint64_t revision = 0;
+    };
     std::vector<PageTile> tiles;
     struct Preset { ToolType brush; int width, shade; };
     Preset presets[2]{{ToolType::Fineliner, 6, 0}, {ToolType::Pencil, 8, 85}};
@@ -306,7 +311,7 @@ public:
             case LassoDup:          return "Duplicate selection";
             case LassoDelete:       return "Delete selection";
             case LassoDone:         return "Done";
-            case ClearCanvas:       return "Clear canvas";
+            case ClearCanvas:       return "Clear active layer";
             case DocumentPagePrev:  return "Previous page";
             case DocumentPageNext:  return "Next page";
             case DocumentAddPage:   return "Add page";
@@ -318,6 +323,7 @@ public:
             case StoreB: return "Save this brush as pen B";
             case RenamePage: return "Rename page";
             case RenameLayer: return "Rename layer";
+            case JumpLayer: return "Go to layer number";
             case JumpDocument: return "Go to page number";
             case RestorePage: return "Restore removed page";
             case RemovePage: return "Remove page";
@@ -1099,6 +1105,7 @@ private:
         }
         if (showFolders) {
             const int fPages = folderPageCount();
+            if (fPages > 1) curY += 12;
             const int fPage = std::clamp(folderPage, 0, std::max(0, fPages - 1));
             const int fStart = fPage * folderPageSize;
             const int fVisible = std::min(folderPageSize, int(folderCards.size()) - fStart);
@@ -1106,18 +1113,18 @@ private:
             labelLeft(s, left, curY, "Folders", inkTheme);
             if (fPages > 1) {
                 auto miniArrow = [&](int x, int dir, int act) {
-                    addHit({x - 26, curY - 22, x + 26, curY + 22}, act);
+                    addHit({x - 44, curY - 44, x + 44, curY + 44}, act);
                     for (int dy : {-10, 10})
                         seg(s, x + 5 * dir, curY, x - 5 * dir, curY + dy, 2.2f, fg);
                 };
-                if (fPage > 0) miniArrow(1082, -1, FolderPrev);
-                label(s, 1162, curY, std::to_string(fPage + 1) + "/" + std::to_string(fPages), inkTheme);
+                if (fPage > 0) miniArrow(1004, -1, FolderPrev);
+                label(s, 1123, curY, std::to_string(fPage + 1) + "/" + std::to_string(fPages), inkTheme);
                 if (fPage + 1 < fPages) miniArrow(1242, 1, FolderNext);
             }
 
             const int fGapX = 24, fGapY = 16, fCardH = 82;
             const int fCardW = (right - left - fGapX * 2) / 3; // 382
-            const int fGridTop = curY + 34; // 198
+            const int fGridTop = curY + 46;
             const int fRows = (fVisible + 2) / 3;
             for (int i = 0; i < fVisible; ++i) {
                 int idx = fStart + i;
@@ -1150,7 +1157,7 @@ private:
                 int textRight = x0 + fCardW - 38 - measure(countStr);
                 fittedLabel(s, textLeft, textRight, midY, f.name, inkTheme, false);
 
-                addHit(card, FolderCard + idx);
+                addHit(card, FolderCard + i);
             }
 
             curY = fGridTop + fRows * fCardH + (fRows - 1) * fGapY + 20;
@@ -1187,7 +1194,7 @@ private:
 
         const int gridTop = curY + 34;
         const int pageY = vh - 76;
-        drawCards(s, name, gridTop, pageY, showFolders, left, right);
+        drawCards(s, name, gridTop, pageY, left, right);
         pageControls(s, pageY);
     }
 
@@ -1212,14 +1219,10 @@ private:
         label(s, c, botEdge + 96, "Tap + to create a note.", inkTheme);
     }
 
-    void drawCards(Surface8& s, const std::string& name, int gridTop, int pageY,
-                   bool alignToFolderGrid, int left, int right) {
-        const int columns = alignToFolderGrid ? 3 : std::clamp(int(notes.size()), 1, 3);
-        const int gapX = (columns == 3) ? 24 : 28;
-        const int cardW = (columns == 3) ? (right - left - gapX * 2) / 3 : 482;
-        const int gridLeft = alignToFolderGrid
-            ? left
-            : (670 - (cardW * columns + gapX * (columns - 1)) / 2);
+    void drawCards(Surface8& s, const std::string& name, int gridTop, int pageY, int left, int right) {
+        constexpr int columns = 3, gapX = 24;
+        const int cardW = (right - left - gapX * 2) / 3;
+        const int gridLeft = left;
 
         const int bottomLimit = (pageCountForScreen() > 1) ? (pageY - 58) : (pageY + 32);
         const int availH = bottomLimit - gridTop;
@@ -1376,7 +1379,7 @@ private:
             actionIcon(s, c-136, footer, RestorePage, art::Restore, false, canRestorePage);
             actionIcon(s, c+136, footer, RemovePage, art::Trash, false, count > 1);
         }
-        actionIcon(s, c+272, footer, JumpDocument, art::Jump);
+        actionIcon(s, c+272, footer, showLayers ? JumpLayer : JumpDocument, art::Jump);
         actionIcon(s, c+408, footer, showLayers ? DocumentAddLayer : DocumentAddPage, art::Plus, true);
     }
 
@@ -1412,7 +1415,11 @@ private:
             actionIcon(s, c + 366, by, StoreB, art::BookmarkB);
             fill(s, {c - 410, y0 + 114, c + 410, y0 + 116}, 215);
             int shadeY = y0 + 162;
-            for (int i = 0; i < 6; ++i) {
+            if (activeBrush == ToolType::Highlighter) {
+                s.fillCircle(float(layout.x(c)), float(layout.y(shadeY)),
+                             float(layout.px(25)), 195);
+            }
+            for (int i = 0; activeBrush != ToolType::Highlighter && i < 6; ++i) {
                 int sx = c - 325 + i * 130;
                 uint8_t g = kShades[i];
                 bool sel = (inkShade == g);
@@ -1435,13 +1442,18 @@ private:
             int c = w / 2;
             floatingCard(s, {c - 240, cardBottom - 124, c + 240, cardBottom});
             int cy = cardBottom - 62;
+            if (confirmClear) {
+                label(s, c, cy, "Clear layer?");
+                actionIcon(s, c-174, cy, CancelClear, art::Close);
+                actionIcon(s, c+174, cy, ClearCanvas, art::Check, true);
+                return;
+            }
             iconTarget(s, c-136, cy, WholeErase, !brushErase);
             drawEraserGlyph(s, c-136, cy, false, !brushErase);
             iconTarget(s, c, cy, BrushErase, brushErase);
             drawEraserGlyph(s, c, cy, true, brushErase);
             fill(s, {c+67,cy-30,c+69,cy+30}, 205);
-            if (confirmClear) button(s, c+150, cy, 152, ClearCanvas, "Clear?", true);
-            else actionIcon(s, c+136, cy, ClearCanvas, art::Trash);
+            actionIcon(s, c+136, cy, ClearCanvas, art::Trash);
 
         } else if (panel == Panel::Shapes) {
             int c = w / 2;

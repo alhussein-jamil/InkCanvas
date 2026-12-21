@@ -51,8 +51,8 @@ Zoom ranges from 15% to 600%. Tap the percentage to fit the drawing, reset to 10
 
 | Tool | How to use it |
 | --- | --- |
-| [Pen](docs/images/presets.png) | Choose a fineliner, pressure brush, pencil, marker or highlighter. Pick a shade and adjust the width. Tap **A** or **B** in the panel to save those settings, then use the matching toolbar bookmark to recall them. |
-| Eraser | Erase part of a line or a whole stroke. The stylus side button and eraser end also work. Clearing the canvas takes a second tap. |
+| [Pen](docs/images/presets.png) | Choose a fineliner, pressure brush, pencil, marker or highlighter. Adjust width for any brush. The highlighter has a fixed gray tone. Other brushes also offer six shades. Tap **A** or **B** in the panel to save those settings, then use the matching toolbar bookmark to recall them. |
+| Eraser | Erase part of a line or a whole stroke. The stylus side button and eraser end also work. The trash icon clears only the active layer after confirmation. Hidden and locked layers stay intact. |
 | Shapes | Pick a shape or hold the pen still for 350 ms at the end of a stroke to snap it. |
 | Lasso | Loop around ink, text or images. Drag to move, pull a corner to resize, or duplicate or delete the selection. Ink-only selections also support rotation and width changes. |
 | Insert | Tap **+** on the canvas to add text or an image. Text accepts shortcuts such as `^2`, `->`, `\pi` and `\sqrt`. Put PNG, JPG or BMP files in `InkCanvas/Images/`. |
@@ -60,9 +60,9 @@ Zoom ranges from 15% to 600%. Tap the percentage to fit the drawing, reset to 10
 
 ### Pages, layers and folders
 
-Open the **notebook icon** to switch pages. Tap a preview or enter a page number with **#**. The pencil renames the selection and **+** adds a page. The restore arrow reverses a page removal while it is still the latest notebook action.
+Open the **notebook icon** to switch pages. Tap a preview or enter a page number with **#**. The pencil renames the selection and **+** adds a page. The restore arrow brings back the last removed page, even after you browse other pages. Renaming or adding a page replaces that restore action.
 
-Tap the [stack icon](docs/images/layers.png) to switch to layers. Tap a name to select it. Each row has an eye to toggle visibility and a lock to prevent edits.
+Tap the [stack icon](docs/images/layers.png) to switch to layers. Tap a name or use **#** to select a layer. Selection leaves your undo history intact. Each row has an eye to toggle visibility and a lock to prevent edits.
 
 The house icon saves and returns to Home. Tap a title to rename it or **…** to move a note or send it to trash. Hold a card to select several notes. Search within a folder or switch to **All notes**. Restore deleted notebooks from **Home → Settings → Recently deleted**.
 
@@ -72,7 +72,7 @@ Open toolbar settings and tap the export arrow. The first three formats go in `I
 
 | Format | Contents |
 | --- | --- |
-| SVG | Current page |
+| SVG | Simplified vectors for the current page. Pressure, texture and paper can look different. |
 | PNG | Visible canvas |
 | PDF | Visible content on each selected page, fitted to a grayscale image. Enter a page or range such as `2-6`. |
 | INDB | Editable notebook in `InkCanvas/Images/`. Open it through **+ → Image** to import a copy. A legacy `.inkc` file imports as a page. |
@@ -92,7 +92,7 @@ On Debian or Ubuntu, install the toolchain and run the same checks as [CI](.gith
 ```sh
 sudo apt-get install g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf qemu-user file python3
 ./scripts/build_pb1030.sh
-make bench audit
+make bench audit audit-workflows
 ```
 
 | Command | Result |
@@ -102,6 +102,8 @@ make bench audit
 | `./scripts/build_pb1030.sh --dist` | Tested archive and checksum in `build/dist/`, plus an ABI report |
 | `make screenshots` | Refresh the five screenshots from host tests using FFmpeg |
 | `make icons` | Rebuild the atlas, launcher icons and [icon reference](docs/images/icon-reference.svg) with `python3-cairosvg`, `python3-pil` and `fonts-lato` |
+
+See the [reader experience audit](docs/audit/experience.md) for reproduced bugs, navigation timings and proposed fixes.
 
 Read the [performance audit](docs/audit/README.md) for measurements and remaining device checks, the [engineering notes](docs/engineering.md) for rendering and persistence, or the [design guide](docs/design-handoff.md) for layouts and interaction states.
 

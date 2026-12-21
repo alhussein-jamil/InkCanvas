@@ -48,21 +48,37 @@ std::shared_ptr<const Surface8> importImage(const std::string& path) {
     std::unique_ptr<unsigned char, decltype(&stbi_image_free)> src(
         stbi_load(path.c_str(), &w, &h, &channels, stride), stbi_image_free);
     if (!src || w <= 0 || h <= 0) return {};
-    // Average blocks before shrinking to keep fine lines in diagrams visible.
-    int n = (std::max(w,h) + 1791) / 1792;
+    // Map each output pixel to its exact source area. A 1793-pixel scan
+    // should lose one column when fitted, not half its resolution.
+    const int extent = std::max({w, h, 1792});
+    const int ow = std::max(1, (w * 1792 + extent / 2) / extent);
+    const int oh = std::max(1, (h * 1792 + extent / 2) / extent);
     auto out = std::make_shared<Surface8>();
-    out->resize((w+n-1)/n, (h+n-1)/n);
-    for (int y = 0; y < h; y += n)
-        for (int x = 0; x < w; x += n) {
-            int sum = 0, count = 0;
-            for (int j = y; j < std::min(y+n,h); ++j)
-                for (int i = x; i < std::min(x+n,w); ++i) {
-                    auto p = src.get() + (j*w+i)*stride;
-                    sum += stride == 1 ? p[0] : 255 - ((255-p[0])*p[1]+127)/255;
-                    ++count;
+    out->resize(ow, oh);
+    auto gray = [&](int i) {
+        auto p = src.get() + i * stride;
+        return stride == 1 ? int(p[0]) : 255 - ((255-p[0])*p[1]+127)/255;
+    };
+    if (ow == w && oh == h) {
+        for (int i = 0; i < w*h; ++i) out->pixels[i] = gray(i);
+        return out;
+    }
+    const int64_t area = int64_t(w) * h;
+    for (int y = 0; y < oh; ++y) {
+        int top = y*h, bottom = top+h;
+        for (int x = 0; x < ow; ++x) {
+            int left = x*w, right = left+w;
+            int64_t sum = 0;
+            for (int j = top/oh; j*oh < bottom; ++j) {
+                int dy = std::min(bottom, (j+1)*oh) - std::max(top, j*oh);
+                for (int i = left/ow; i*ow < right; ++i) {
+                    int dx = std::min(right, (i+1)*ow) - std::max(left, i*ow);
+                    sum += int64_t(gray(j*w+i)) * dx * dy;
                 }
-            out->pixels[(y/n)*out->width + x/n] = (sum + count/2) / count;
+            }
+            out->pixels[y*ow+x] = (sum + area/2) / area;
         }
+    }
     return out;
 }
 } // namespace inkcanvas

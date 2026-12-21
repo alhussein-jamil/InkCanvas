@@ -48,6 +48,7 @@ public:
     std::vector<LayerInfo> layers{{}};
     uint32_t activeLayerId = 1;
 
+    static constexpr uint32_t maxStrokePoints = 1000000, maxStrokes = 2000000;
     static constexpr size_t maxItems = 64, maxPixels = 12 * 1024 * 1024;
     std::vector<BoardItem> items;
 
@@ -81,11 +82,16 @@ public:
         } else items.erase(items.begin() + index);
         selected_items_.reset();
         pushUndo(std::move(act));
-        dirty_flag = true;
+        markChanged();
         return true;
     }
 
     bool dirty_flag = false; // unsaved changes
+    uint64_t revision = 0;
+    void markChanged() {
+        dirty_flag = true;
+        ++revision;
+    }
 
     size_t strokeCount() const { return stroke_order_.size(); }
     bool canUndo() const { return !undo_stack_.empty(); }
@@ -123,7 +129,7 @@ public:
         pushUndo(std::move(act));
         layers.push_back(std::move(layer));
         activeLayerId = id;
-        dirty_flag = true;
+        markChanged();
         return id;
     }
 
@@ -138,7 +144,7 @@ public:
             act.activeLayer = activeLayerId;
             pushUndo(std::move(act));
             layer.name = name;
-            dirty_flag = true;
+            markChanged();
             return true;
         }
         return false;
@@ -146,13 +152,8 @@ public:
 
     bool setActiveLayer(uint32_t id) {
         if (!findLayer(id) || activeLayerId == id) return activeLayerId == id;
-        HistoryAction act;
-        act.kind = HistoryAction::Kind::DocumentMetadata;
-        act.layers = layers;
-        act.activeLayer = activeLayerId;
-        pushUndo(std::move(act));
         activeLayerId = id;
-        dirty_flag = true;
+        markChanged();
         return true;
     }
 
@@ -168,7 +169,7 @@ public:
             layer.visible = visible;
             strokeBoundsDirty_ = true;
             if (!visible) clearSelection();
-            dirty_flag = true;
+            markChanged();
             return true;
         }
         return false;
@@ -185,7 +186,7 @@ public:
             pushUndo(std::move(act));
             layer.locked = locked;
             if (locked) clearSelection();
-            dirty_flag = true;
+            markChanged();
             return true;
         }
         return false;
@@ -215,7 +216,7 @@ public:
         strokeBoundsDirty_ = true;
         layers.erase(it);
         if (activeLayerId == id) activeLayerId = fallback;
-        dirty_flag = true;
+        markChanged();
         return true;
     }
 
@@ -224,29 +225,40 @@ public:
         return (it != strokes_.end()) ? &it->second : nullptr;
     }
 
-    void clearAll(bool record_undo = true) {
-        if (stroke_order_.empty() && items.empty()) return;
-        if (record_undo) {
-            HistoryAction act;
-            act.kind = HistoryAction::Kind::RemoveStrokes;
-            if (!items.empty()) act.items = items;
-            for (auto& obj : items) act.repaintBounds.include(obj.bounds());
-            act.strokes.reserve(stroke_order_.size());
-            for (uint32_t id : stroke_order_) {
-                auto it = strokes_.find(id);
-                if (it != strokes_.end()) act.strokes.push_back(std::move(it->second));
-            }
-            pushUndo(std::move(act));
+    bool layerHasContent(uint32_t id) const {
+        for (const auto& item : items) if (item.layer_id == id) return true;
+        for (uint32_t strokeId : stroke_order_) {
+            auto it = strokes_.find(strokeId);
+            if (it != strokes_.end() && it->second.layer_id == id) return true;
         }
-        items.clear();
-        strokes_.clear();
-        stroke_order_.clear();
-        stroke_pos_.clear();
-        index_.clear();
-        strokeBounds_ = {};
-        strokeBoundsDirty_ = false;
+        return false;
+    }
+
+    bool clearLayer(uint32_t id) {
+        const auto* layer = findLayer(id);
+        if (!layer || !layer->visible || layer->locked) return false;
+        HistoryAction act;
+        act.kind = HistoryAction::Kind::RemoveStrokes;
+        for (const auto& item : items) {
+            if (item.layer_id != id) continue;
+            if (!act.items) act.items = items;
+            act.repaintBounds.include(item.bounds());
+        }
+        if (act.items) std::erase_if(items, [id](const auto& item) { return item.layer_id == id; });
+        // Removal swaps the final ID into the vacant slot. Walk backwards
+        // so every stroke is visited once, including on densely inked pages.
+        for (size_t i = stroke_order_.size(); i > 0; --i) {
+            auto strokeId = stroke_order_[i-1];
+            auto& ink = strokes_.at(strokeId);
+            if (ink.layer_id != id) continue;
+            act.strokes.push_back(std::move(ink));
+            removeStrokeInternal(strokeId);
+        }
+        if (act.strokes.empty() && !act.items) return false;
+        pushUndo(std::move(act));
         clearSelection();
-        dirty_flag = true;
+        markChanged();
+        return true;
     }
 
     void resetEmpty() {
@@ -266,6 +278,28 @@ public:
         camera = Camera{};
         next_id_ = 1;
         dirty_flag = false;
+    }
+
+    // Keep a continuous pen contact one undo action across wire-format boundaries.
+    bool commitInk(Stroke ink, size_t limit = maxStrokePoints) {
+        if (ink.points.empty() || limit < 2 || limit > maxStrokePoints) return false;
+        const size_t parts = ink.points.size() == 1 ? 1 : 1 + (ink.points.size() - 2) / (limit - 1);
+        ink.id = ink.order = 0;
+        if (strokeCount() + parts > maxStrokes || parts > UINT32_MAX - next_id_) return false;
+        if (parts == 1) return addStroke(std::move(ink)) != 0;
+        HistoryAction act;
+        act.kind = HistoryAction::Kind::AddStrokes;
+        auto points = std::move(ink.points);
+        ink.samples = {};
+        ink.order = next_id_;
+        for (size_t first = 0; first + 1 < points.size(); first += limit - 1) {
+            Stroke piece = ink;
+            auto last = std::min(points.size(), first + limit);
+            piece.points.assign(points.begin() + first, points.begin() + last);
+            trackAddition(act, addStroke(std::move(piece), false));
+        }
+        pushUndo(std::move(act));
+        return true;
     }
 
     uint32_t addStroke(Stroke s, bool record_undo = true) {
@@ -289,7 +323,7 @@ public:
             trackAddition(act, id);
             pushUndo(std::move(act));
         }
-        dirty_flag = true;
+        markChanged();
         return id;
     }
 
@@ -319,7 +353,7 @@ public:
             if (!eraseStroke(source, area, centers, radius, brush, drag)) continue;
             Stroke s = std::move(source);
             removeStrokeInternal(id);
-            dirty_flag = true;
+            markChanged();
             if (brush) {
                 affected.include(area.x0, area.y0, s.base_width * 4.5f + 2 / camera.zoom);
                 affected.include(area.x1, area.y1, s.base_width * 4.5f + 2 / camera.zoom);
@@ -465,7 +499,7 @@ public:
         }
         pushUndo(std::move(act));
         strokeBoundsDirty_ = true;
-        dirty_flag = true;
+        markChanged();
         return true;
     }
 
@@ -488,11 +522,21 @@ public:
         for (const auto& s : act.strokes) removeStrokeInternal(s.id);
         clearSelection();
         pushUndo(std::move(act));
-        dirty_flag = true;
+        markChanged();
     }
 
     bool duplicateSelection(Vec2 offset) {
-        if (!hasSelection()) return false;
+        if (!hasSelection() || selected_ids_.size() + strokeCount() > maxStrokes ||
+            selected_ids_.size() > UINT32_MAX - next_id_) return false;
+        auto valid = [&](float x, float y) {
+            return std::abs(x + offset.x) < Stroke::coordinateLimit &&
+                   std::abs(y + offset.y) < Stroke::coordinateLimit;
+        };
+        for (auto id : selected_ids_)
+            for (const auto& point : strokes_.at(id).points)
+                if (!valid(point.x, point.y)) return false;
+        for (size_t i = 0; i < items.size(); ++i)
+            if (selected_items_.test(i) && !valid(items[i].origin.x, items[i].origin.y)) return false;
         HistoryAction act;
         act.kind = HistoryAction::Kind::AddStrokes;
         if (selected_items_.any()) {
@@ -537,7 +581,7 @@ public:
         }
         selected_ids_ = std::move(new_sel);
         pushUndo(std::move(act));
-        dirty_flag = true;
+        markChanged();
         return true;
     }
 
@@ -759,7 +803,7 @@ private:
             break;
         }
         to.push_back(std::move(act));
-        dirty_flag = true;
+        markChanged();
         return true;
     }
 

@@ -131,6 +131,23 @@ class ScreenUpdates {
     RectI leadDamage;
     RectI fastDamage;
     RectI pendingView;
+    Timings queuedViewDelay;
+    struct Trace {
+        int64_t time;
+        RectI rect;
+        const char* event;
+        int kind;
+        bool contact;
+    };
+    std::array<Trace, 128> recent{};
+    size_t traceCount = 0;
+    bool tracing = std::getenv("INKCANVAS_DISPLAY_TRACE") != nullptr;
+
+    void trace(const char* event, RefreshKind kind, RectI rect) {
+        if (tracing)
+            recent[traceCount++ % recent.size()] = {nowUs(), rect, event, int(kind), contactDown};
+    }
+
     int64_t viewQueuedAt = 0;
     RectI retry;
     int64_t retryStarted = 0;
@@ -159,6 +176,7 @@ class ScreenUpdates {
 
     void submit(RefreshKind kind, RectI r) {
         const int64_t start = nowUs();
+        trace("submit", kind, r);
         switch (kind) {
         case RefreshKind::Handwrite:
             g_iv.updateHandwrite(r.x0, r.y0, r.width(), r.height());
@@ -205,6 +223,14 @@ class ScreenUpdates {
 
 public:
     void report() {
+        for (size_t i = traceCount - std::min(traceCount, recent.size()); i < traceCount; ++i) {
+            const auto& t = recent[i % recent.size()];
+            std::fprintf(stderr, "InkCanvas display %lld %s kind=%d contact=%d rect=%d,%d,%d,%d\n",
+                         static_cast<long long>(t.time), t.event, t.kind, int(t.contact),
+                         t.rect.x0, t.rect.y0, t.rect.x1, t.rect.y1);
+        }
+        traceCount = 0;
+        queuedViewDelay.report("queued-view");
         eventAge.report("event-age");
         inputTime.report("input+render");
         frameTime.report("framebuffer");
@@ -312,6 +338,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
         if (pendingView.empty()) viewQueuedAt = now;
         // Bound delay on firmware that leaves the busy flag set.
         if (now - viewQueuedAt < 250) {
+            trace("busy", req.kind, req.rect);
             pendingView.include(req.rect);
             return;
         }
@@ -334,6 +361,8 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     const bool recovering = !retry.empty();
     RectI r = req.rect.clipped(fb->width, fb->height);
     if (!pendingView.empty() && (settled || req.kind == RefreshKind::Full)) {
+        queuedViewDelay.add((nowMs() - viewQueuedAt) * 1000);
+        trace("release", req.kind, pendingView);
         r.include(pendingView.clipped(fb->width, fb->height));
         pendingView = {};
         policy = Presentation::Force;

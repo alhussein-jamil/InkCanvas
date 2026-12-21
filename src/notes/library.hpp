@@ -24,6 +24,7 @@ private:
     };
     std::vector<Entry> entries;
 
+public:
     static std::string fold(std::string value) {
         for (size_t i = 0; i < value.size(); ++i) {
             auto ch = static_cast<unsigned char>(value[i]);
@@ -37,6 +38,7 @@ private:
         return value;
     }
 
+private:
     static std::string defaultTitle(const std::string& id) {
         return id.starts_with("notebook_") ? "Note " + id.substr(9) : id;
     }
@@ -53,7 +55,8 @@ public:
     bool scan(const std::string& dir, std::vector<FolderInfo>& outFolders) {
         Storage::LibraryFiles files;
         auto names = Storage::listNotebooks(dir, &files);
-        auto registered = Storage::loadFolders(dir);
+        bool registryOk;
+        auto registered = Storage::loadFolders(dir, &registryOk);
         firstUnused = files.firstUnused;
         outFolders.clear();
         entries.clear();
@@ -84,7 +87,7 @@ public:
             if (fa != fb) return fa < fb;
             return a.name < b.name;
         });
-        return !files.incomplete;
+        return registryOk && !files.incomplete;
     }
 
     bool contains(const std::string& id) const {
