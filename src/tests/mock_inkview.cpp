@@ -139,8 +139,34 @@ void InkViewMain(IvHandler handler) {
         handler(kEvtPointerDown, x, y);
         handler(kEvtPointerUp, x, y);
     };
+    // The controller can still be reading the shared buffer when the next
+    // menu opens. Never replace that frame with an intermediate menu.
+    const auto welcome = g_fb_mem;
+    const int beforeHome = g_partial_calls;
+    panelBusy = true;
     tapHome(702, 687);
     tapHome(780, 84);
+    handler(kEvtRepaint, 0, 0);
+    assert(g_fb_mem == welcome && g_partial_calls == beforeHome);
+    panelBusy = false;
+    g_timer();
+    assert(g_fb_mem != welcome && g_partial_calls == beforeHome + 1);
+    const auto canvasFrame = g_fb_mem;
+    tapHome(kW - 57, 309);
+    const auto brushFrame = g_fb_mem;
+    assert(brushFrame != canvasFrame);
+    const int beforeSwitch = g_partial_calls;
+    panelBusy = true;
+    tapHome(kW - 57, 1362);
+    tapHome(kW - 57, 1362);
+    assert(g_fb_mem == brushFrame && g_partial_calls == beforeSwitch);
+    panelBusy = false;
+    g_timer();
+    assert(g_fb_mem == canvasFrame && g_partial_calls == beforeSwitch + 1);
+    usleep(1100000);
+    g_timer();
+    assert(g_fb_mem == canvasFrame && g_partial_calls == beforeSwitch + 1 && g_full_calls == 1);
+    std::puts("[QEMU-ARM PASS] Busy menu transitions preserve the shared frame and present only the latest view");
     assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
 
     // A reset may arrive as a non-empty inactive single-pointer frame.  A

@@ -130,6 +130,8 @@ class ScreenUpdates {
     InkPreview ink;
     RectI leadDamage;
     RectI fastDamage;
+    RectI pendingView;
+    int64_t viewQueuedAt = 0;
     RectI retry;
     int64_t retryStarted = 0;
     int64_t busySince = 0;
@@ -238,6 +240,8 @@ public:
         if (contactDown) return;
         if (!retry.empty()) present({RefreshKind::Partial, retry}, Presentation::Force);
         if (!fastDamage.empty()) present({RefreshKind::Partial, fastDamage}, Presentation::Force);
+        if (!pendingView.empty() && g_shell.idle())
+            present({RefreshKind::Partial, pendingView});
         if (fastDamage.empty() && g_iv.inA2() && g_iv.ExitUpdateA2) {
             std::fprintf(stderr, "InkCanvas: A2 mode left on with no contact; exiting it\n");
             g_iv.ExitUpdateA2();
@@ -245,13 +249,13 @@ public:
     }
 
     void serviceIdle(int64_t now) {
-        if (!g_shell.idle() || g_shell.activeStylus()) {
+        if (contactDown || !g_shell.idle() || g_shell.activeStylus()) {
             busySince = 0;
             ink.postpone(now);
             if (replayAt) replayAt = now + quietMs;
             return;
         }
-        if (!retry.empty() || !fastDamage.empty()) return;
+        if (!pendingView.empty() || !retry.empty() || !fastDamage.empty()) return;
         if (replayAt && now >= replayAt) {
             if (!readyForRepair(now)) return;
             const auto* page = g_shell.surface();
@@ -272,7 +276,7 @@ public:
         }
     }
 
-    int tickDelay() const { return fastDamage.empty() ? 80 : 20; }
+    int tickDelay() const { return fastDamage.empty() && pendingView.empty() ? 80 : 20; }
 } g_screen;
 
 void flushToScreen() {
@@ -296,6 +300,23 @@ void flushToScreen() {
 }
 
 void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
+    // The controller may still be reading the last menu from shared RAM.
+    // Queue damage before touching RAM. On release, copy the current surface
+    // once, including all intervening panels. Never wait on pen or pan input.
+    const bool settled = !contactDown && g_shell.idle() && fastDamage.empty() &&
+        (req.kind == RefreshKind::Partial || req.kind == RefreshKind::Fast);
+    const bool mayDefer = policy == Presentation::Normal ||
+        (policy == Presentation::Repaint && !pendingView.empty());
+    if (settled && mayDefer && g_iv.SetWeakTimer && g_iv.IsUpdateInProcess && g_iv.IsUpdateInProcess()) {
+        const auto now = nowMs();
+        if (pendingView.empty()) viewQueuedAt = now;
+        // Bound delay on firmware that leaves the busy flag set.
+        if (now - viewQueuedAt < 250) {
+            pendingView.include(req.rect);
+            return;
+        }
+    }
+
     const Surface8* surf = g_shell.surface();
     IvCanvas* fb = acquireFramebuffer();
     if (!surf || !fb || !fb->addr || fb->width != surf->width || fb->height != surf->height ||
@@ -312,6 +333,11 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     leadDamage = {};
     const bool recovering = !retry.empty();
     RectI r = req.rect.clipped(fb->width, fb->height);
+    if (!pendingView.empty() && (settled || req.kind == RefreshKind::Full)) {
+        r.include(pendingView.clipped(fb->width, fb->height));
+        pendingView = {};
+        policy = Presentation::Force;
+    }
     auto rectsOverlap = [](RectI a, RectI b) {
         return !a.empty() && !b.empty() && a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
     };
@@ -342,11 +368,10 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     const int64_t copyStart = nowUs();
     const auto& labels = g_shell.nativeLabels();
     auto kind = recovering && req.kind != RefreshKind::Full ? RefreshKind::Partial : req.kind;
-    if (kind == RefreshKind::Full) replayAt = 0;
-    else if (policy == Presentation::Normal || policy == Presentation::Force) {
-        // Timer-driven chrome changes must not push an existing deadline back.
-        if (!replayAt || contactDown || !g_shell.idle()) replayAt = nowMs() + quietMs;
-    }
+    // Only transient previews need an idle replay. A settled menu already
+    // receives a grayscale update covering the complete requested region.
+    if (kind == RefreshKind::Handwrite || (kind == RefreshKind::Fast && contactDown))
+        replayAt = nowMs() + quietMs;
     if (kind == RefreshKind::Handwrite && req.handwrite != HandwriteMode::Direct) {
         const bool drawing = req.handwrite == HandwriteMode::Ink;
         if (fb->depth == 8 && labels.empty() && (!drawing || g_iv.SetWeakTimer)) {
@@ -375,7 +400,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     // Never elide explicit refreshes, OS restores or the grayscale pass
     // following A2. A matching framebuffer does not imply a settled panel.
     if (fb->depth == 8 && labels.empty() && (policy == Presentation::Repaint ||
-        (policy == Presentation::Normal && req.kind == RefreshKind::Fast))) {
+        (policy == Presentation::Normal && kind == RefreshKind::Fast))) {
         r = surf->changedBounds(fb->addr, fb->scanline, r);
     }
     // Recopy the fast-update footprint when forcing/repairing or when this partial update overlaps it.
@@ -384,6 +409,9 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
         (policy == Presentation::Force || policy == Presentation::Repair || rectsOverlap(r, clippedFast)))
         r.include(clippedFast);
     if (r.empty()) return;
+    // A repaint with no changed pixels must not cancel a pending ink repair.
+    if (kind == RefreshKind::Full || (settled && r.width() == fb->width && r.height() == fb->height))
+        replayAt = 0;
     surf->blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
 
     if (noteFont && !labels.empty()) {
