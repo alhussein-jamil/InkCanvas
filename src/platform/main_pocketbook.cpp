@@ -5,6 +5,8 @@
 #include "ink_preview.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +67,29 @@ int64_t nowUs() {
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Power-of-two upper bounds keep event collection allocation-free.
+struct Timings {
+    std::array<uint32_t, 32> counts{};
+    uint64_t samples = 0;
+    void add(uint64_t us) {
+        ++counts[std::min<size_t>(31, std::bit_width(us ? us - 1 : 0))];
+        ++samples;
+    }
+    unsigned percentile(unsigned pct) const {
+        uint64_t seen = 0;
+        for (size_t i = 0; i < counts.size(); ++i)
+            if ((seen += counts[i]) * 100 >= samples * pct) return 1u << i;
+        return 0;
+    }
+    void report(const char* name) {
+        if (!samples) return;
+        std::fprintf(stderr, "InkCanvas: %s n=%llu upper_us p50=%u p95=%u p99=%u\n",
+                     name, (unsigned long long)samples, percentile(50), percentile(95), percentile(99));
+        *this = {};
+    }
+};
+Timings eventAge, inputTime, frameTime, retryTime, firstInk;
+
 // Log pen-down timings on hide or exit so a stroke never has to wait on disk I/O.
 struct PenDownStats {
     unsigned count = 0;
@@ -73,6 +98,7 @@ struct PenDownStats {
     int64_t hardwareSumUs = 0, hardwareMaxUs = 0;
     void add(int64_t us, int64_t hardwareUs = 0) {
         ++count;
+        firstInk.add(us);
         sumUs += us;
         maxUs = std::max(maxUs, us);
         if (hardwareUs > 0) {
@@ -102,8 +128,12 @@ struct PenDownStats {
 enum class Presentation { Normal, Repaint, Force, Repair };
 class ScreenUpdates {
     InkPreview ink;
+    RectI leadDamage;
     RectI fastDamage;
+    RectI pendingView;
+    int64_t viewQueuedAt = 0;
     RectI retry;
+    int64_t retryStarted = 0;
     int64_t busySince = 0;
     int64_t replayAt = 0;
     static constexpr int64_t quietMs = 1000;
@@ -120,6 +150,12 @@ class ScreenUpdates {
 
     int64_t lastPreviewEnd = 0;
     int64_t previewGap = 8;
+    int64_t partialCostUs = 0;
+    struct UpdateStats {
+        uint64_t count = 0, pixels = 0, elapsed = 0, longest = 0;
+        Timings calls;
+    };
+    UpdateStats stats[5]{};
 
     void submit(RefreshKind kind, RectI r) {
         const int64_t start = nowUs();
@@ -133,7 +169,9 @@ class ScreenUpdates {
             break;
         case RefreshKind::Partial:
             g_iv.updatePartial(r.x0, r.y0, r.width(), r.height());
-            fastDamage = {};
+            if (!fastDamage.empty() && r.x0 <= fastDamage.x0 && r.y0 <= fastDamage.y0 &&
+                r.x1 >= fastDamage.x1 && r.y1 >= fastDamage.y1)
+                fastDamage = {};
             ink.coveredBy(r);
             break;
         case RefreshKind::Full:
@@ -145,7 +183,16 @@ class ScreenUpdates {
             return;
         }
 
-        const int64_t waitedMs = (nowUs() - start) / 1000;
+        const uint64_t elapsed = nowUs() - start;
+        auto& sample = stats[static_cast<unsigned>(kind)];
+        sample.calls.add(elapsed);
+        ++sample.count;
+        sample.pixels += uint64_t(r.width()) * r.height();
+        sample.elapsed += elapsed;
+        sample.longest = std::max(sample.longest, elapsed);
+        if (kind == RefreshKind::Partial)
+            partialCostUs = (3 * partialCostUs + int64_t(elapsed)) / 4;
+        const int64_t waitedMs = elapsed / 1000;
         if (kind == RefreshKind::Fast) {
             lastPreviewEnd = nowMs();
             // Some readers block even without UPD_WAIT_BEFORE. Back off
@@ -154,12 +201,27 @@ class ScreenUpdates {
             previewGap = waitedMs >= 40 ? std::min<int64_t>(64, previewGap + 16)
                                         : std::max(minimum, previewGap - 4);
         }
-        if (waitedMs >= 60)
-            std::fprintf(stderr, "InkCanvas: update kind %d %dx%d took %lld ms\n", int(kind), r.width(),
-                         r.height(), static_cast<long long>(waitedMs));
     }
 
 public:
+    void report() {
+        eventAge.report("event-age");
+        inputTime.report("input+render");
+        frameTime.report("framebuffer");
+        retryTime.report("retry");
+        firstInk.report("pen-down");
+        const char* names[] = {"none", "ink", "fast", "partial", "full"};
+        for (size_t i = 1; i < std::size(stats); ++i) {
+            auto& s = stats[i];
+            if (!s.count) continue;
+            std::fprintf(stderr, "InkCanvas: %s updates=%llu pixels=%llu avg_us=%llu max_us=%llu\n",
+                         names[i], (unsigned long long)s.count, (unsigned long long)s.pixels,
+                         (unsigned long long)(s.elapsed / s.count), (unsigned long long)s.longest);
+            s.calls.report(names[i]);
+            s = {};
+        }
+    }
+
     // Leave the latest camera position pending while the panel or the input
     // queue is busy. Bound the wait on firmware with stale status reports.
     bool navigationReady() const {
@@ -173,9 +235,13 @@ public:
     void present(const RefreshRequest& req, Presentation policy = Presentation::Normal);
 
     void settle() {
+        if (!leadDamage.empty() && !g_shell.activeStylus())
+            present({RefreshKind::Partial, leadDamage}, Presentation::Force);
         if (contactDown) return;
         if (!retry.empty()) present({RefreshKind::Partial, retry}, Presentation::Force);
         if (!fastDamage.empty()) present({RefreshKind::Partial, fastDamage}, Presentation::Force);
+        if (!pendingView.empty() && g_shell.idle())
+            present({RefreshKind::Partial, pendingView});
         if (fastDamage.empty() && g_iv.inA2() && g_iv.ExitUpdateA2) {
             std::fprintf(stderr, "InkCanvas: A2 mode left on with no contact; exiting it\n");
             g_iv.ExitUpdateA2();
@@ -183,13 +249,13 @@ public:
     }
 
     void serviceIdle(int64_t now) {
-        if (!g_shell.idle() || g_shell.activeStylus()) {
+        if (contactDown || !g_shell.idle() || g_shell.activeStylus()) {
             busySince = 0;
             ink.postpone(now);
             if (replayAt) replayAt = now + quietMs;
             return;
         }
-        if (!retry.empty() || !fastDamage.empty()) return;
+        if (!pendingView.empty() || !retry.empty() || !fastDamage.empty()) return;
         if (replayAt && now >= replayAt) {
             if (!readyForRepair(now)) return;
             const auto* page = g_shell.surface();
@@ -201,7 +267,8 @@ public:
         }
         // Never hold the input loop through a long series of blocking updates.
         const auto start = nowMs();
-        for (int i = 0; i < 4; ++i) {
+        const int budget = int(std::clamp<int64_t>(12000 / std::max<int64_t>(1, partialCostUs), 1, 4));
+        for (int i = 0; i < budget; ++i) {
             const auto regions = ink.due(now);
             if (regions.empty() || nowMs() - start >= 12 || !readyForRepair(now)) break;
             present({RefreshKind::Partial, regions.back().expanded(4)}, Presentation::Repair);
@@ -209,7 +276,7 @@ public:
         }
     }
 
-    int tickDelay() const { return fastDamage.empty() ? 80 : 20; }
+    int tickDelay() const { return fastDamage.empty() && pendingView.empty() ? 80 : 20; }
 } g_screen;
 
 void flushToScreen() {
@@ -233,6 +300,23 @@ void flushToScreen() {
 }
 
 void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
+    // The controller may still be reading the last menu from shared RAM.
+    // Queue damage before touching RAM. On release, copy the current surface
+    // once, including all intervening panels. Never wait on pen or pan input.
+    const bool settled = !contactDown && g_shell.idle() && fastDamage.empty() &&
+        (req.kind == RefreshKind::Partial || req.kind == RefreshKind::Fast);
+    const bool mayDefer = policy == Presentation::Normal ||
+        (policy == Presentation::Repaint && !pendingView.empty());
+    if (settled && mayDefer && g_iv.SetWeakTimer && g_iv.IsUpdateInProcess && g_iv.IsUpdateInProcess()) {
+        const auto now = nowMs();
+        if (pendingView.empty()) viewQueuedAt = now;
+        // Bound delay on firmware that leaves the busy flag set.
+        if (now - viewQueuedAt < 250) {
+            pendingView.include(req.rect);
+            return;
+        }
+    }
+
     const Surface8* surf = g_shell.surface();
     IvCanvas* fb = acquireFramebuffer();
     if (!surf || !fb || !fb->addr || fb->width != surf->width || fb->height != surf->height ||
@@ -240,13 +324,40 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
         fb->scanline < int64_t(fb->width) * (fb->depth / 8)) {
         // Reattach on retry. An invalid attachment may never become usable.
         releaseFramebuffer();
+        if (retry.empty()) retryStarted = nowUs();
         retry.include(req.rect);
         return;
     }
 
+    const RectI oldLead = leadDamage.clipped(fb->width, fb->height);
+    leadDamage = {};
     const bool recovering = !retry.empty();
     RectI r = req.rect.clipped(fb->width, fb->height);
+    if (!pendingView.empty() && (settled || req.kind == RefreshKind::Full)) {
+        r.include(pendingView.clipped(fb->width, fb->height));
+        pendingView = {};
+        policy = Presentation::Force;
+    }
+    auto rectsOverlap = [](RectI a, RectI b) {
+        return !a.empty() && !b.empty() && a.x0 < b.x1 && b.x0 < a.x1 && a.y0 < b.y1 && b.y0 < a.y1;
+    };
+    const bool mergeLead = !oldLead.empty() &&
+        ((req.kind == RefreshKind::Handwrite && req.handwrite == HandwriteMode::Ink) ||
+         rectsOverlap(oldLead.expanded(32), r));
+    if (mergeLead) {
+        r.include(oldLead);
+    } else if (!oldLead.empty()) {
+        if (fb->depth == 8 && g_shell.nativeLabels().empty()) {
+            ink.track(oldLead, nowMs());
+            RectI leadRestored = InkPreview::restore(*surf, fb->addr, fb->scanline, oldLead);
+            if (!leadRestored.empty()) submit(RefreshKind::Handwrite, leadRestored);
+        } else {
+            surf->blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, oldLead);
+            submit(RefreshKind::Partial, oldLead);
+        }
+    }
     if (recovering) {
+        retryTime.add(nowUs() - retryStarted);
         r.include(retry.clipped(fb->width, fb->height));
         retry = {};
         policy = Presentation::Force;
@@ -254,23 +365,31 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     if (r.empty())
         return;
 
+    const int64_t copyStart = nowUs();
     const auto& labels = g_shell.nativeLabels();
     auto kind = recovering && req.kind != RefreshKind::Full ? RefreshKind::Partial : req.kind;
-    if (kind == RefreshKind::Full) replayAt = 0;
-    else if (policy == Presentation::Normal || policy == Presentation::Force) {
-        // Timer-driven chrome changes must not push an existing deadline back.
-        if (!replayAt || contactDown || !g_shell.idle()) replayAt = nowMs() + quietMs;
-    }
+    // Only transient previews need an idle replay. A settled menu already
+    // receives a grayscale update covering the complete requested region.
+    if (kind == RefreshKind::Handwrite || (kind == RefreshKind::Fast && contactDown))
+        replayAt = nowMs() + quietMs;
     if (kind == RefreshKind::Handwrite && req.handwrite != HandwriteMode::Direct) {
         const bool drawing = req.handwrite == HandwriteMode::Ink;
         if (fb->depth == 8 && labels.empty() && (!drawing || g_iv.SetWeakTimer)) {
             if (drawing) {
                 ink.postpone(nowMs());
+                if (mergeLead) InkPreview::restore(*surf, fb->addr, fb->scanline, oldLead);
                 r = ink.paint(*surf, fb->addr, fb->scanline, r);
+                if (mergeLead) r.include(oldLead);
+                if (g_shell.activeStylus()) {
+                    leadDamage = InkPreview::drawLead(*surf, fb->addr, fb->scanline, req.lead);
+                    if (!leadDamage.empty()) ink.track(leadDamage, nowMs());
+                    r.include(leadDamage);
+                }
             } else {
                 ink.track(r, nowMs());
-                InkPreview::restore(*surf, fb->addr, fb->scanline, r);
+                r = InkPreview::restore(*surf, fb->addr, fb->scanline, r);
             }
+            frameTime.add(nowUs() - copyStart);
             if (!r.empty()) submit(kind, r);
             return;
         }
@@ -281,13 +400,18 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     // Never elide explicit refreshes, OS restores or the grayscale pass
     // following A2. A matching framebuffer does not imply a settled panel.
     if (fb->depth == 8 && labels.empty() && (policy == Presentation::Repaint ||
-        (policy == Presentation::Normal && req.kind == RefreshKind::Fast))) {
+        (policy == Presentation::Normal && kind == RefreshKind::Fast))) {
         r = surf->changedBounds(fb->addr, fb->scanline, r);
     }
-    // Recopy the entire fast-update footprint before settling it, including matching
-    // framebuffer pixels whose on-panel shades can still be wrong.
-    if (kind == RefreshKind::Partial) r.include(fastDamage.clipped(fb->width, fb->height));
+    // Recopy the fast-update footprint when forcing/repairing or when this partial update overlaps it.
+    const RectI clippedFast = fastDamage.clipped(fb->width, fb->height);
+    if (kind == RefreshKind::Partial && !clippedFast.empty() &&
+        (policy == Presentation::Force || policy == Presentation::Repair || rectsOverlap(r, clippedFast)))
+        r.include(clippedFast);
     if (r.empty()) return;
+    // A repaint with no changed pixels must not cancel a pending ink repair.
+    if (kind == RefreshKind::Full || (settled && r.width() == fb->width && r.height() == fb->height))
+        replayAt = 0;
     surf->blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, r);
 
     if (noteFont && !labels.empty()) {
@@ -305,6 +429,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     }
 
     if (kind == RefreshKind::Handwrite && g_iv.SetWeakTimer) ink.track(r, nowMs());
+    frameTime.add(nowUs() - copyStart);
     submit(kind, r);
 }
 
@@ -392,7 +517,7 @@ int mainHandler(int type, int par1, int par2) {
         const char* env_dir = std::getenv("INKCANVAS_DATA_DIR");
         std::string data_dir = (env_dir && env_dir[0]) ? std::string(env_dir) : "/mnt/ext1/InkCanvas";
 
-        g_shell.setWorkspace(std::make_unique<NotesWorkspace>());
+        g_shell.setWorkspace(std::make_unique<NotesWorkspace>(true));
         sizeLabelFont(w, h);
         g_shell.init(w, h, data_dir);
         g_initialized = true;
@@ -474,6 +599,10 @@ int mainHandler(int type, int par1, int par2) {
                                                           : PointerSource::InkViewMt;
                     int64_t receiveUs = nowUs();
                     int64_t hardwareUs = p.timems > 0 && p.timems <= INT64_MAX / 1000 ? p.timems * 1000LL : 0;
+                    // Some firmware timestamps use another epoch. Report only
+                    // plausible ages in the monotonic receive clock.
+                    if (hardwareUs > 0 && hardwareUs <= receiveUs && receiveUs-hardwareUs < 10000000)
+                        eventAge.add(receiveUs-hardwareUs);
                     frame.push_back({slot, true, float(p.x), float(p.y), p.pressure, p.tilt_x, p.tilt_y,
                                      static_cast<InputDevKind>(p.devtype), p.tools, t,
                                      hardwareUs, receiveUs, source});
@@ -489,7 +618,9 @@ int mainHandler(int type, int par1, int par2) {
                     g_edges.observe(frame, surface->height, layout.px(32));
                 }
             }
+            const auto renderStart = nowUs();
             g_shell.onPointerFrame(frame, t);
+            inputTime.add(nowUs() - renderStart);
             if (!contactDown) g_edges.release(g_iv);
         };
         unsigned idx = static_cast<unsigned>(par1);
@@ -575,6 +706,7 @@ int mainHandler(int type, int par1, int par2) {
             visible = false;
             g_edges.restore(g_iv);
             g_penDown.report();
+            g_screen.report();
             // A hide/background transition terminates the platform stream.
             // Do not wait for an empty frame that may never arrive; resume
             // must accept the first new pen contact.

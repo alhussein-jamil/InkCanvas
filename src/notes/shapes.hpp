@@ -1,12 +1,70 @@
 #pragma once
 
-#include "note_types.hpp"
+#include "rasterizer.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <vector>
 
 namespace inkcanvas {
+
+// Save only the narrow strips crossed by a shape. Capture every strip
+// before painting so overlapping segments always restore the original page.
+class ShapeUnderlay {
+    std::vector<RectI> patches;
+    std::vector<uint8_t> pixels;
+
+public:
+    void clear() {
+        patches.clear();
+        pixels.clear();
+    }
+
+    void capture(const Surface8& surface, RectI r) {
+        r = r.clipped(surface.width, surface.height);
+        if (r.empty()) return;
+        patches.push_back(r);
+        size_t offset = pixels.size();
+        pixels.resize(offset + size_t(r.width()) * r.height());
+        for (int y = r.y0; y < r.y1; ++y) {
+            std::memcpy(pixels.data() + offset, surface.pixels.data() + size_t(y)*surface.width + r.x0,
+                        r.width());
+            offset += r.width();
+        }
+    }
+
+    void capture(const Surface8& surface, const Stroke& s, const Camera& cam) {
+        if (s.points.empty()) return;
+        const int pad = int(std::ceil(strokePointRadius(s, s.points.front(), cam.zoom))) + 3;
+        Vec2 a = cam.worldToScreen(s.points.front().x, s.points.front().y);
+        for (size_t i = 1; i < s.points.size(); ++i) {
+            auto b = cam.worldToScreen(s.points[i].x, s.points[i].y);
+            auto delta = b - a;
+            int steps = 1 + int(std::min(std::abs(delta.x), std::abs(delta.y)) / 12);
+            Vec2 from = a;
+            for (int k = 1; k <= steps; ++k) {
+                Vec2 to = a + delta * (float(k) / steps);
+                RectI box;
+                box.include(int(from.x), int(from.y));
+                box.include(int(to.x), int(to.y));
+                capture(surface, box.expanded(pad));
+                from = to;
+            }
+            a = b;
+        }
+    }
+
+    void restore(Surface8& surface) {
+        size_t offset = 0;
+        for (auto r : patches)
+            for (int y = r.y0; y < r.y1; ++y) {
+                std::memcpy(surface.pixels.data() + size_t(y)*surface.width + r.x0,
+                            pixels.data() + offset, r.width());
+                offset += r.width();
+            }
+        clear();
+    }
+};
 
 class ShapeBuilder {
 public:

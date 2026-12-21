@@ -18,9 +18,10 @@ class InkPreview {
         // Pencil grain leaves small gaps. Coalesce nearby runs and bound
         // the number of panel submissions even during continuous writing.
         constexpr int gap = 8;
-        constexpr size_t limit = 16;
+        constexpr size_t limit = 48;
         size_t closest = 0;
         int64_t best = INT64_MAX;
+        const int64_t newArea = int64_t(r.width()) * r.height();
         for (size_t i = pending.size(); i-- > 0;) {
             auto& old = pending[i];
             int dx = std::max({0, r.x0 - old.x1, old.x0 - r.x1});
@@ -31,9 +32,12 @@ class InkPreview {
                 if (i + 1 != pending.size()) std::swap(old, pending.back());
                 return;
             }
-            int64_t cost = int64_t(dx) * dx + int64_t(dy) * dy;
-            if (cost < best) {
-                best = cost;
+            RectI merged = old;
+            merged.include(r);
+            int64_t wasted = int64_t(merged.width()) * merged.height()
+                           - int64_t(old.width()) * old.height() - newArea;
+            if (wasted < best) {
+                best = wasted;
                 closest = i;
             }
         }
@@ -51,16 +55,44 @@ class InkPreview {
     }
 
 public:
-    // A dismissed control can expose any shade, including pixels lighter
-    // than its icons. DU needs a binary target for the entire old control.
-    static void restore(const Surface8& surface, uint8_t* fb, int stride, RectI clip) {
+    // Speculation lives only in the display buffer. The next sample or
+    // pen lift restores the real pixels, including any underlying strokes.
+    static RectI drawLead(const Surface8& surface, uint8_t* fb, int stride, PenLead lead) {
+        RectI dirty;
+        if (!(lead.radius > 0 && lead.radius <= 8)) return dirty;
+        Vec2 v = lead.to - lead.from;
+        if (!(v.lengthSq() > 0 && v.lengthSq() <= 65)) return dirty;
+        int steps = int(std::ceil(v.length()));
+        for (int i = 1; i <= steps; ++i) {
+            auto p = lead.from + v * (float(i) / steps);
+            int r = int(std::ceil(lead.radius));
+            for (int y = std::max(0, int(p.y) - r); y <= std::min(surface.height - 1, int(p.y) + r); ++y)
+                for (int x = std::max(0, int(p.x) - r); x <= std::min(surface.width - 1, int(p.x) + r); ++x)
+                    if ((p - Vec2{float(x), float(y)}).lengthSq() <= lead.radius * lead.radius) {
+                        fb[size_t(y) * stride + x] = 0;
+                        dirty.include(x, y);
+                    }
+        }
+        return dirty;
+    }
+
+    // Removing a control must not dither unchanged paper, photos or
+    // existing grayscale ink throughout the control's bounding rectangle.
+    static RectI restore(const Surface8& surface, uint8_t* fb, int stride, RectI clip) {
+        RectI changed;
         clip = clip.clipped(surface.width, surface.height);
         for (int y = clip.y0; y < clip.y1; ++y) {
             auto* dst = fb + size_t(y) * stride;
             const auto* src = surface.pixels.data() + size_t(y) * surface.width;
-            for (int x = clip.x0; x < clip.x1; ++x)
-                dst[x] = monochrome(x, y, src[x]);
+            for (int x = clip.x0; x < clip.x1; ++x) {
+                if (dst[x] == src[x]) continue;
+                auto target = monochrome(x, y, src[x]);
+                if (dst[x] == target) continue;
+                dst[x] = target;
+                changed.include(x, y);
+            }
         }
+        return changed;
     }
 
     RectI paint(const Surface8& surface, uint8_t* fb, int stride, RectI clip) {

@@ -1,141 +1,110 @@
-<div align="center">
-  <img src="docs/images/hero-banner.svg" alt="InkCanvas">
+![InkCanvas — Handwritten notes for PocketBook InkPad One](docs/images/hero-banner.svg)
 
-  # InkCanvas
+[Download for PB1030](https://github.com/alhussein-jamil/InkCanvas/releases/latest) · [Install](#install) · [Using InkCanvas](#using-inkcanvas) · [Development](#development) · [Design guide](docs/design-handoff.md)
 
-  [![CI](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml/badge.svg)](https://github.com/alhussein-jamil/InkCanvas/actions/workflows/ci.yml)
-  [![Release](https://img.shields.io/github/v/release/alhussein-jamil/InkCanvas?color=141414)](https://github.com/alhussein-jamil/InkCanvas/releases/latest)
-  [![License: MIT](https://img.shields.io/badge/License-MIT-2E7D32)](LICENSE)
-  ![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?logo=cplusplus&logoColor=white)
-  ![Platform](https://img.shields.io/badge/PocketBook-InkPad%20One%20(PB1030)-333333)
+InkCanvas is a handwriting app for the **PocketBook InkPad One (PB1030)**. Each notebook holds continuous pages. Write across the screen, zoom out to see the whole sketch, or put construction lines on a layer you can hide later. The toolbar slips away when you start drawing.
 
-  **InkCanvas is a C++20 handwriting and annotation app for PocketBook InkPad One (PB1030).**
-
-  **[Highlights](#highlights)** · **[Install](#install)** · **[Using InkCanvas](#using-inkcanvas)** · **[Designer handoff](docs/design-handoff.md)** · **[Architecture](#architecture)** · **[Development](#development)**
-
-  <p>
-    <img src="docs/images/brushes.png" width="32%" alt="Brush palette, sample strokes and shapes">
-    <img src="docs/images/notes.png" width="32%" alt="Notes grid and drawing toolbar">
-  </p>
-
-</div>
-
-## Highlights
-
-- The app prioritizes the first pen contact and submits it before processing the rest of the input ([details](docs/engineering.md#performance)).
-- Pan the infinite canvas with two fingers and pinch to zoom from 15% to 600%. A mini-map shows your position and zoom percentage while you move around. Jump back to 100% or fit everything on screen.
-- Pick from five brushes (pen, pressure brush, graphite pencil, chisel marker and highlighter) and six shades. Adjust the width and see the stroke change in the preview. Repeated strokes keep the same shade.
-- Draw lines, arrows, rectangles, circles, triangles or coordinate axes. To snap a freehand stroke to a shape, hold the stylus still for 350 ms at the end.
-- Erase with the brush or remove whole strokes. The stylus eraser end and side button work too. Lasso ink, text and images to move, resize, duplicate or delete them together. Every edit can be undone or redone.
-- Add text with math shortcuts such as `^2`, `<=`, `->`, `\pi`, `\sqrt`, `\sum`, or insert a PNG, JPG or BMP. Move, resize, edit or remove items later.
-- Choose blank, dotted, square-grid, ruled or isometric paper.
-- Open or rename notes from the thumbnail grid. It takes one tap to make a note and two to delete one.
-- Export PDF or SVG, or save the current view as a grayscale PNG. PDF and SVG keep strokes as vectors.
-- Rest your hand on the screen while you write. The stylus takes priority, and the app ignores touches for a short time after you lift it.
+<p align="center">
+  <a href="docs/images/notes.png"><img src="docs/images/notes.png" width="32%" alt="Home with folders, a recent notebook and three illustrated notes"></a>
+  <a href="docs/images/brushes.png"><img src="docs/images/brushes.png" width="32%" alt="The same stroke drawn with all five brushes"></a>
+  <a href="docs/images/pages.png"><img src="docs/images/pages.png" width="32%" alt="Page previews for oscillations, data and geometry"></a>
+</p>
 
 ## Install
 
-### From a release (recommended)
+1. Download the PB1030 archive and matching checksum from [Releases](https://github.com/alhussein-jamil/InkCanvas/releases/latest). In the download directory, run `sha256sum -c InkCanvas-<version>-pb1030.sha256`, replacing `<version>` with the release tag.
+2. Connect the reader by USB. If you already use InkCanvas, back up the entire `InkCanvas/` data folder, including hidden files.
+3. Extract the archive at the root of the reader’s storage. Eject safely and open **Applications → InkCanvas**.
 
-1. Download `InkCanvas-<version>-pb1030.tar.gz` and its `.sha256` file from [Releases](https://github.com/alhussein-jamil/InkCanvas/releases/latest). Verify the download with `sha256sum -c InkCanvas-<version>-pb1030.sha256`.
-2. Connect the reader over USB and extract the archive at the root of its storage. It contains only `applications/InkCanvas.app`, `applications/inkcanvas/` and `applications/icons/`.
-3. Eject the reader safely. InkCanvas appears under **Applications**.
+This guide describes the current source tree. Check the release notes for the features in a published build. InkCanvas targets InkView 6.11 on the PB1030. Other models are untested.
 
-### From source, with a home-screen tile
+<details>
+<summary>Install a local build with a Home screen tile</summary>
 
-With the reader mounted (for example at `/run/media/$USER/PB1030`):
+After installing the [build dependencies](#development), run these commands with the reader mounted. Substitute its actual mount path.
 
 ```sh
 ./scripts/build_pb1030.sh
-./scripts/deploy_pb1030.sh /run/media/$USER/PB1030
+./scripts/deploy_pb1030.sh "/run/media/$USER/PB1030"
 ```
 
-The deploy script checks each file after copying it, then adds a home-screen tile in `system/config/desktop/view.json`. It backs up the original as `view.json.before-inkcanvas`, leaves the other entries alone and stops if an existing entry conflicts. If the tile disappears after a reset, open **InkCanvas Rescue** from **Applications**.
+The deploy script verifies the copied files, backs up `system/config/desktop/view.json` as `view.json.before-inkcanvas` and registers the tile. It stops on a conflicting entry. If a reset removes the tile, open **Applications → InkCanvas Rescue**.
 
-### Uninstall
+</details>
 
-Delete `applications/InkCanvas.app`, `applications/InkCanvas Rescue.app`, `applications/inkcanvas/` and `applications/icons/desktop_app_inkcanvas*.bmp`. If you used the deploy script, restore `view.json.before-inkcanvas` or remove the `U_InkCanvas` entry. Leave `InkCanvas/` alone to keep your notes.
+<details>
+<summary>Uninstall without deleting notes</summary>
 
-### Compatibility
+Remove `applications/InkCanvas.app`, `applications/InkCanvas Rescue.app`, `applications/inkcanvas/` and `applications/icons/desktop_app_inkcanvas*.bmp` if present. If you registered the tile, remove the `U_InkCanvas` entry from `system/config/desktop/view.json`. Keep the top-level `InkCanvas/` folder.
 
-| | |
-|---|---|
-| Target | PocketBook InkPad One (PB1030), InkView 6.11 |
-| Binary | ARMv7 hard-float with NEON, C++ runtime linked statically |
-| System dependencies | `libinkview.so`, loaded at run time; glibc (the build reports the highest version it needs) |
-
-InkCanvas detects optional InkView functions at startup. Other PocketBook models are not supported targets.
+</details>
 
 ## Using InkCanvas
 
-![Gestures](docs/images/gestures.svg)
+Tap **+** on Home to start a notebook. The clock row resumes the last one. Tap the button at the screen edge to open the toolbar. Hold an icon for help, or hold and drag the edge button to move it to either side.
 
-| Action | How |
-|---|---|
-| Show or hide the toolbar | Tap the tool button on the screen edge, or press the menu key. Drawing hides it again. The toolbar opens as a column on the same edge as the tool button, and its arrow points back to the button. |
-| Move the tool button | Hold it for a third of a second until it turns dark, drag it, and let go. It snaps to the nearer side edge and keeps its place. |
-| Find out what an icon does | Hold it for half a second. |
-| Go back to the canvas | Tap with a finger outside an open panel to close it; tap outside again to hide the toolbar. |
-| Brush, shade, width | **Pen** icon. |
-| Erase | **Eraser** icon (stroke or brush mode), the stylus eraser end, or the side button. **Clear** asks for a second tap. |
-| Shapes | **Shapes** icon, or hold the stylus still for 350 ms at the end of a stroke. |
-| Select | **Select** icon: tap text or an image to edit it, or draw a loop around ink, text or images. Drag inside the selection to move it or drag a corner to resize it proportionally. The outline follows your drag; the page updates on lift. |
-| Insert | Tap **+**, then Text or Image. Put images in `InkCanvas/Images/`. The app also looks in `Downloads`, `My pictures` and `Photo`. |
-| Pan and zoom | Two-finger drag or pinch, even with a lasso selection active, or use the zoom pill (**100%** / **Fit**). Pan stops at the note's coordinate limits. Use **Fit** to find your drawings again. |
-| Undo / redo | Tap with two fingers to undo or three to redo. Land and lift together. The toolbar arrows and hardware page keys also work. |
-| Notes | Use **Menu** to open, create, rename, delete and export notes. |
-| Pages and layers | Open **Settings**, then **Pages and layers**. Use the arrows to switch pages or layers. Hide or lock the current layer to protect it while drawing on another. |
-| Import | Open **+** and the file picker. An `.inkc` file adds a page. An `.indb` file opens as a new notebook. A PDF attaches as a reference without importing its layout. |
-| Finger drawing | Off by default once a stylus has been used; turn it on in the toolbar. |
+![Drag two fingers to pan, pinch to zoom, tap two fingers to undo or three to redo](docs/images/gestures.svg)
 
-Swipe from the top edge for notifications or from the bottom edge to go home at any time. The reader recognizes these swipes before InkCanvas sees the touch, but it ignores them while the panel is in fast (A2) mode. InkCanvas therefore uses A2 only while a finger or pen is on the screen and leaves it with a normal update as soon as the contact lifts. The toolbar, panels and tool button also stay clear of the top and bottom edges, and a touch that starts in the outer edge strip is left to the reader.
+Zoom ranges from 15% to 600%. Tap the percentage to fit the drawing, reset to 100% or lock zoom while panning. The stylus takes priority over touch. Enable finger drawing in the toolbar settings. Use a finger for system gestures at the top and bottom edges.
 
-## Handoff and engineering notes
+### Writing and editing
 
-- [Designer handoff](docs/design-handoff.md): interaction patterns, screen constraints, assets and device review.
-- [Engineering notes](docs/engineering.md): rendering, performance and data storage.
+| Tool | How to use it |
+| --- | --- |
+| [Pen](docs/images/presets.png) | Choose a fineliner, pressure brush, pencil, marker or highlighter. Pick a shade and adjust the width. Tap **A** or **B** in the panel to save those settings, then use the matching toolbar bookmark to recall them. |
+| Eraser | Erase part of a line or a whole stroke. The stylus side button and eraser end also work. Clearing the canvas takes a second tap. |
+| Shapes | Pick a shape or hold the pen still for 350 ms at the end of a stroke to snap it. |
+| Lasso | Loop around ink, text or images. Drag to move, pull a corner to resize, or duplicate or delete the selection. Ink-only selections also support rotation and width changes. |
+| Insert | Tap **+** on the canvas to add text or an image. Text accepts shortcuts such as `^2`, `->`, `\pi` and `\sqrt`. Put PNG, JPG or BMP files in `InkCanvas/Images/`. |
+| Settings | Choose blank, dotted, square, ruled or isometric paper. Adjust pen pressure, tilt and prediction here. |
 
-## Architecture
+### Pages, layers and folders
 
-![Architecture](docs/images/architecture.svg)
+Open the **notebook icon** to switch pages. Tap a preview or enter a page number with **#**. The pencil renames the selection and **+** adds a page. The restore arrow reverses a page removal while it is still the latest notebook action.
 
-Rendering, input and platform code are separate from notes, so another workspace can reuse them.
+Tap the [stack icon](docs/images/layers.png) to switch to layers. Tap a name to select it. Each row has an eye to toggle visibility and a lock to prevent edits.
 
-```text
-src/
-├── gfx/        Geometry, camera, 8-bit surface with NEON drawing, refresh requests
-├── input/      Pointer samples and stylus/finger classification
-├── ui/         E Ink UI layout, chrome and the icon atlas
-├── app/        AppShell, WorkspaceView interface and PlatformHost callbacks
-├── notes/      Notes workspace: canvas, spatial index, rasterizer, shapes, items, storage, UI
-├── platform/   InkView bridge (dlopen of libinkview.so) and the PocketBook event loop
-└── tests/      Host tests, benchmark and a mock InkView for the ARM emulator test
-```
+The house icon saves and returns to Home. Tap a title to rename it or **…** to move a note or send it to trash. Hold a card to select several notes. Search within a folder or switch to **All notes**. Restore deleted notebooks from **Home → Settings → Recently deleted**.
 
-- **`platform/`** is the only layer that talks to InkView. It turns events into pointer frames, copies changed rectangles to the task framebuffer and picks the waveform for each refresh. It loads InkView with `dlopen`, so the binary links only to the system C and math libraries.
-- **`app/`** routes input and refresh requests between the platform and the notes workspace.
-- **`notes/`** contains the note logic. It doesn't need InkView, so the whole layer can be tested on the host.
+### Sharing and backups
+
+Open toolbar settings and tap the export arrow. The first three formats go in `InkCanvas/`.
+
+| Format | Contents |
+| --- | --- |
+| SVG | Current page |
+| PNG | Visible canvas |
+| PDF | Visible content on each selected page, fitted to a grayscale image. Enter a page or range such as `2-6`. |
+| INDB | Editable notebook in `InkCanvas/Images/`. Open it through **+ → Image** to import a copy. A legacy `.inkc` file imports as a page. |
+
+InkCanvas queues a save after two seconds of inactivity or at a stroke boundary after about ten seconds of continuous writing. A recovery checkpoint can preserve more recent edits. Changes since the last successful save or checkpoint can still be lost.
+
+**If a save fails, keep InkCanvas open.** Free up space or reconnect storage, then tap **Retry**. **Save an editable copy** switches to a new notebook in the same folder. See [storage and recovery](docs/engineering.md#reliability-and-data-safety) for file locations and limits.
 
 ## Development
 
-Requirements on Debian or Ubuntu:
+The C++20 app loads `libinkview.so` at runtime. Only the platform bridge depends on InkView. Host tests exercise the notebook, renderer and UI. QEMU runs the ARMv7 hard-float binary against a mock InkView library.
+
+![InkView input reaches the workspace, which renders screen updates and sends snapshots to a save worker](docs/images/architecture.svg)
+
+On Debian or Ubuntu, install the toolchain and run the same checks as [CI](.github/workflows/ci.yml).
 
 ```sh
 sudo apt-get install g++ g++-arm-linux-gnueabihf binutils-arm-linux-gnueabihf qemu-user file python3
+./scripts/build_pb1030.sh
+make bench audit
 ```
 
-| Command | What it does |
-|---|---|
-| `make test` | Host tests: rendering, input, gestures, storage, corrupt-file handling, workspace flows |
-| `make qemu-test` | Builds the ARM binary and runs it under QEMU against a mock InkView (drawing, palm, gestures, autosave) |
-| `python3 src/tests/test_launcher.py` | Checks deployment and home-screen registration in a temporary directory |
-| `make bench` | Deterministic host benchmark |
-| `make icons` | Regenerates the icon atlas, launcher icons and SVG reference; requires `python3-cairosvg`, `python3-pil`, and `fonts-lato` |
-| `./scripts/build_pb1030.sh` | Host tests, ARM build and QEMU test, launcher and icon checks, and an ABI report. `--dist` also packages the tested binary. |
-| `make dist` | Reproducible release archive and checksum in `build/dist/` |
+| Command | Result |
+| --- | --- |
+| `make test` | Host tests for ink, input, notebook workflows, storage and recovery |
+| `make qemu-test` | ARM build and simulated reader tests |
+| `./scripts/build_pb1030.sh --dist` | Tested archive and checksum in `build/dist/`, plus an ABI report |
+| `make screenshots` | Refresh the five screenshots from host tests using FFmpeg |
+| `make icons` | Rebuild the atlas, launcher icons and [icon reference](docs/images/icon-reference.svg) with `python3-cairosvg`, `python3-pil` and `fonts-lato` |
 
-[CI](.github/workflows/ci.yml) runs the build and benchmark. The [release workflow](.github/workflows/release.yml) packages tagged builds. InkCanvas logs its build version on startup.
+Read the [performance audit](docs/audit/README.md) for measurements and remaining device checks, the [engineering notes](docs/engineering.md) for rendering and persistence, or the [design guide](docs/design-handoff.md) for layouts and interaction states.
 
 ## License
 
-InkCanvas is under the MIT license ([LICENSE](LICENSE)). It bundles [`stb_image.h`](third_party/stb/stb_image.h) (public domain / MIT) and the Lato font ([license](assets/Lato-LICENSE.txt)). The InkView headers in `third_party/pocketbook-inkview` are a reference-only submodule.
+[MIT](LICENSE). InkCanvas bundles [stb_image](third_party/stb/stb_image.h) and uses [Lato](assets/Lato-LICENSE.txt). The InkView headers in `third_party/pocketbook-inkview` are a reference-only submodule.

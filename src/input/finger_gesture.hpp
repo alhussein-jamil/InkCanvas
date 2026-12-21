@@ -21,7 +21,7 @@ public:
     int peak = 0;
 
     bool update(const std::vector<PointerSample>& frame, int count, int64_t now, int w, int h) {
-        if (count > 3) return false;
+        if (count < 1 || count > 3 || w <= 0 || h <= 0) return false;
         if (!peak) {
             down = now;
             unit = std::min(w, h) / 1404.f;
@@ -29,6 +29,7 @@ public:
         unsigned mask = 0;
         for (const auto& p : frame) {
             if (!validContact(p)) continue;
+            if (p.x < 0 || p.y < 0 || p.x >= w || p.y >= h) return false;
             if (p.slot < 0 || size_t(p.slot) >= starts.size()) return false;
             const unsigned bit = 1u << p.slot;
             if (mask & bit) return false;
@@ -43,6 +44,16 @@ public:
             }
             last[p.slot] = pos;
             if ((pos - starts[p.slot]).lengthSq() > 16*16*unit*unit) drifted = true;
+        }
+        // A rolling palm can split into separate slots, then converge.
+        // Reject the whole sequence before it can become a history tap.
+        if (count > 1) {
+            for (size_t i = 0; i < last.size(); ++i) {
+                if (!(mask & (1u << i))) continue;
+                for (size_t j = 0; j < i; ++j)
+                    if ((mask & (1u << j)) && (last[i] - last[j]).lengthSq() < 48*48*unit*unit)
+                        return false;
+            }
         }
         if (active & ~mask) {
             if (mask & ~active) return false;
@@ -82,8 +93,9 @@ public:
 
     enum class Motion { Waiting, Pan, Pinch };
 
-    Motion motion(int a, int b, int64_t now) {
-        if (peak != 2 || lifting >= 0 || now - joined > 1000) return Motion::Waiting;
+    Motion motion(int a, int b, int64_t now, bool zoomLocked = false) {
+        if (peak != 2 || lifting >= 0 || now - joined > (zoomLocked ? 3000 : 1000))
+            return Motion::Waiting;
         const Vec2 da = (last[a] - starts[a]) / unit;
         const Vec2 db = (last[b] - starts[b]) / unit;
         const Vec2 axis = (starts[a] - starts[b]) / unit;
@@ -99,17 +111,20 @@ public:
         const float inwardA = -(da.x*axis.x + da.y*axis.y) / initial;
         const float inwardB = (db.x*axis.x + db.y*axis.y) / initial;
         if (closing >= 28 && std::min(inwardA, inwardB) >= 6)
-            return Motion::Pinch;
+            return zoomLocked ? Motion::Pan : Motion::Pinch;
         // A planted thumb needs sustained contraction, not a single slot jump.
         if (closingSteps >= 3 && closing >= std::max(64.f, initial * 0.18f) &&
             std::min(inwardA, inwardB) >= -4 &&
             closing*closing >= 0.8f * (da - db).lengthSq())
-            return Motion::Pinch;
+            return zoomLocked ? Motion::Pan : Motion::Pinch;
 
         const float small = std::min(da.lengthSq(), db.lengthSq());
         const float large = std::max(da.lengthSq(), db.lengthSq());
         if (small < 14*14 || small * 16 < large) return Motion::Waiting;
-        if (closing <= -42 && inwardA < 0 && inwardB < 0) return Motion::Pinch;
+        if (closing <= -42 && inwardA < 0 && inwardB < 0)
+            return zoomLocked ? Motion::Pan : Motion::Pinch;
+        if (zoomLocked && (da + db).lengthSq() >= 40*40)
+            return Motion::Pan;
         const float dot = da.x*db.x + da.y*db.y;
         if (!pinchOnly && now - joined <= 650 && dot > 0 &&
             dot*dot >= 0.5f*small*large && (da + db).lengthSq() >= 48*48)

@@ -18,6 +18,25 @@ static uint64_t surfaceHash(const Surface8& surface) {
 int main() {
     char dir[] = "/tmp/ink-bench-XXXXXX";
     if (!mkdtemp(dir)) return 1;
+    // Repeated cells must not duplicate stroke IDs. Keep this separate from painting.
+    {
+        SpatialIndex index;
+        for (unsigned i = 1; i <= 1800; ++i) {
+            float x = i * 37 % 1300, y = i * 43 % 1750;
+            index.insert(i, {x,y,x+63,y+23});
+        }
+        std::vector<uint32_t> ids;
+        auto start = Clock::now();
+        size_t hits = 0;
+        for (int i = 0; i < 10000; ++i) {
+            float x = i % 40;
+            index.query({x,x,x+1404,x+1404*1.33f}, ids);
+            hits += ids.size();
+        }
+        if (hits != 18000000) return 1;
+        std::printf("index 10000 queries %.0f us\n",
+                    std::chrono::duration<double, std::micro>(Clock::now()-start).count());
+    }
     // Identical 40 ms input steps allow per-preview comparisons across builds.
     for (bool pinch : {false, true}) {
         InkCanvasApp app;
@@ -43,6 +62,11 @@ int main() {
         }
         auto elapsed = std::chrono::duration<double, std::micro>(Clock::now()-start).count();
         app.onPointerFrame({}, 1800);
+        const auto expected = pinch ? 0xbfef7daf73b75246ULL : 0x2bc7bee976c584e3ULL;
+        if (frames != 30 || surfaceHash(app.surface) != expected) {
+            std::fprintf(stderr, "Navigation replay changed for %s\n", pinch ? "pinch" : "pan");
+            return 1;
+        }
         std::printf("dense-%s %d previews %.0f us/frame settled %llx\n", pinch ? "pinch" : "pan",
                     frames, elapsed/std::max(1,frames), (unsigned long long)surfaceHash(app.surface));
     }
@@ -203,6 +227,7 @@ int main() {
         double full = render({0, 0, a.surface.width, a.surface.height});
         uint64_t fullHash = surfaceHash(a.surface);
         double crop = render({120, 180, 1180, 1620});
+        if (surfaceHash(a.surface) != fullHash) return 1;
         std::printf("photo-render full20 %.0f crop20 %.0f us hashes %016llx/%016llx\n",
                     full, crop, static_cast<unsigned long long>(fullHash),
                     static_cast<unsigned long long>(surfaceHash(a.surface)));
@@ -232,5 +257,21 @@ int main() {
         auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
         printf("%-7s wire60 %.0f settle %.0f us\n", "photo", us(t0, t1), us(t1, t2));
     }
+    // Model a library with default titles and no generated thumbnails.
+    auto library = std::filesystem::path(dir) / "library";
+    std::filesystem::create_directory(library);
+    std::ofstream(library / "welcomed") << "1";
+    for (int i = 0; i < 1000; ++i)
+        std::ofstream(library / ("notebook_" + std::to_string(i) + ".indb"));
+    std::vector<double> startup;
+    for (int i = 0; i < 9; ++i) {
+        NotesWorkspace app(true);
+        auto start = Clock::now();
+        app.init(1404, 1872, library.string());
+        startup.push_back(std::chrono::duration<double, std::micro>(Clock::now()-start).count());
+        if (app.ui.notes.size() != 1000) return 1;
+    }
+    std::sort(startup.begin(), startup.end());
+    printf("Home    1000 notes median %.0f us\n", startup[startup.size()/2]);
     std::filesystem::remove_all(dir);
 }

@@ -1,10 +1,10 @@
 # Designer handoff
 
-InkCanvas is a handwriting app for the PocketBook InkPad One (PB1030). Its starting point is a nearly empty page: a small edge button opens the tools, and drawing returns attention to the canvas. This guide describes the current implementation and the files to use when proposing changes.
+InkCanvas is a handwriting app for the PocketBook InkPad One (PB1030). It opens on Home after a first-run guide. Inside a note, the edge button opens the tools and drawing hides them again. This guide describes the current implementation and the files to use when proposing changes.
 
 ## Start here
 
-1. Look at the [canvas and notes grid](images/notes.png), [brushes and shapes](images/brushes.png), and [gesture reference](images/gestures.svg). These are reference images, not proof of the current device build; check the running app for the final state.
+1. Look at the [canvas and notes grid](images/notes.png), [brushes and presets](images/presets.png), and [gesture reference](images/gestures.svg). These are reference images, not proof of the current device build; check the running app for the final state.
 2. Read [Using InkCanvas](../README.md#using-inkcanvas) for the controls and gestures, then try them on a PB1030 if available.
 3. For each proposal, show the canvas before and after the interaction, the open panel, selected and disabled states, and how the user returns to drawing. Include both left and right toolbar placement when relevant.
 4. Review the change on the physical reader with a stylus and fingers. Record firmware version, build version, orientation, test steps and any visible delay or ghosting.
@@ -22,11 +22,13 @@ InkCanvas is a handwriting app for the PocketBook InkPad One (PB1030). Its start
 | Area | Current behavior | States to review |
 |---|---|---|
 | Canvas | Open page with movable tool button; tools collapse during drawing | Empty and populated page, both edge positions, pen down and lift |
-| Toolbar | Vertical column for brushes, eraser, shapes, selection, insert, undo, redo, zoom, settings and notes | Open and closed, selected tool, unavailable undo/redo, each edge |
-| Tool panels | Brushes and shade, eraser, shapes, insert, zoom and settings open beside the toolbar | Selected option, long labels, panel dismissal, limited screen space |
-| Notes | Thumbnail grid with create, open, rename, delete and export actions | Empty and populated grid, long titles, delete confirmation |
+| Toolbar | Drawing tools, undo, redo, zoom, pen presets A and B, notebook icon, settings and Home | Open and closed, selected tool, each edge and orientation |
+| Tool panels | [Brushes and presets](images/presets.png), eraser, shapes, insert, zoom (with pinch-zoom lock) and settings open beside the toolbar | Selected option, locked/unlocked states, long labels, panel dismissal, limited screen space |
+| Home | Recent notebook row, folders, note previews, title and actions menu | Search scope, long titles, move, multi-select, recently deleted and restore |
+| New note | **+** on Home opens a new continuous canvas directly | Empty canvas, immediate drawing |
+| Export | SVG, PNG, editable INDB and PDF with range and preview | Back, cancellation, duplicate filenames and storage errors |
 | Selection and placement | Lasso or select an item, then move, resize, duplicate, delete or finish; text and images have placement controls | Selection outline, drag and lift, cancel, confirm, mixed content |
-| Pages and layers | Settings opens page and layer controls | Multiple pages, hidden and locked layers, switching and adding |
+| Pages and layers | The notebook icon opens [page previews](images/pages.png) and the [layer list](images/layers.png) | Jump, rename, remove and restore, hidden and locked layers |
 | Feedback | Hints, tooltips, save errors and confirmations appear over the page | Visible text, dismissal, recoverability, overlap with controls |
 
 ## Designing for this screen
@@ -50,6 +52,8 @@ InkCanvas is a handwriting app for the PocketBook InkPad One (PB1030). Its start
 | Input and gesture handling | [input](../src/input/) and [notes_workspace.hpp](../src/notes/notes_workspace.hpp) |
 
 The icon reference is an overview, not a component library or an export of every drawn UI element. Some controls are drawn in code. The atlas uses Lato Bold; native labels can be used where the atlas does not cover the text. Font licensing is in [Lato-LICENSE.txt](../assets/Lato-LICENSE.txt).
+
+Run `make screenshots` with FFmpeg installed to refresh the Home, brush, preset, page and layer figures. The host tests draw real sample strokes and save the previews under `build/previews/`. The five PNGs in `docs/images/` use lossless compression. Edit the banner, gesture guide and architecture SVGs directly.
 
 To update icon paths, edit `assets/icons.json`, preserving icon names and order unless the corresponding C++ references are updated. Run `make icons` with the dependencies listed in [Development](../README.md#development). Commit the source and regenerated files together. To refresh only the SVG reference, run `python3 scripts/icon_reference.py`; this needs only Python's standard library.
 

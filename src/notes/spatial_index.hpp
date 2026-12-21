@@ -2,6 +2,7 @@
 
 #include "note_types.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -70,6 +71,29 @@ public:
     }
 
     void update(uint32_t stroke_id, const RectF& new_bounds) {
+        if (!new_bounds.empty()) {
+            const int cx0 = cellCoord(new_bounds.x0);
+            const int cy0 = cellCoord(new_bounds.y0);
+            const int cx1 = cellCoord(new_bounds.x1);
+            const int cy1 = cellCoord(new_bounds.y1);
+            const int64_t count = (int64_t(cx1) - cx0 + 1) * (int64_t(cy1) - cy0 + 1);
+            if (count > 1024) {
+                auto lit = large_.find(stroke_id);
+                if (lit != large_.end()) {
+                    lit->second = new_bounds;
+                    return;
+                }
+            } else {
+                auto it = stroke_cells_.find(stroke_id);
+                if (it != stroke_cells_.end()) {
+                    const auto& keys = it->second;
+                    if (int64_t(keys.size()) == count &&
+                        keys.front() == packKey(cx0, cy0) &&
+                        keys.back() == packKey(cx1, cy1))
+                        return;
+                }
+            }
+        }
         remove(stroke_id);
         insert(stroke_id, new_bounds);
     }
@@ -109,11 +133,32 @@ public:
                 out_ids.insert(out_ids.end(), cit->second.begin(), cit->second.end());
             }
         }
+        // Dense queries often collect the same stroke from several cells.
+        // Emit set bits in ID order so erasure and paint order remain stable.
+        // Very sparse IDs from old files stay on the comparison-sort path.
+        if (out_ids.size() >= 128) {
+            uint32_t last = *std::max_element(out_ids.begin(), out_ids.end());
+            size_t words = last / 32 + 1;
+            if (words <= 32768 && words <= out_ids.size()) {
+                visits_.assign(words, 0);
+                for (uint32_t id : out_ids) visits_[id / 32] |= uint32_t(1) << (id % 32);
+                out_ids.clear();
+                for (uint32_t i = 0; i < words; ++i) {
+                    uint32_t word = visits_[i];
+                    while (word) {
+                        out_ids.push_back(i * 32 + std::countr_zero(word));
+                        word &= word - 1;
+                    }
+                }
+                return;
+            }
+        }
         std::sort(out_ids.begin(), out_ids.end());
         out_ids.erase(std::unique(out_ids.begin(), out_ids.end()), out_ids.end());
     }
 
 private:
+    mutable std::vector<uint32_t> visits_;
     std::unordered_map<uint32_t, RectF> large_;
 
     static int cellCoord(float v) {

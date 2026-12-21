@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../ui/art.hpp"
+#include "../gfx/row_sampler.hpp"
 #include "rasterizer.hpp"
 #include <memory>
 #include <string>
@@ -57,31 +58,27 @@ struct BoardItem {
         const uint32_t stepY = (static_cast<uint32_t>(bh) << 16) / static_cast<uint32_t>(boxH);
         uint32_t v = static_cast<uint32_t>(y0 - box.y0) * stepY;
         const uint32_t uStart = static_cast<uint32_t>(x0 - box.x0) * stepX;
+        const int span = x1 - x0;
+        const bool enlarge = opaque && boxW > bw && span >= 32 && y1 - y0 >= 8;
+        RowSampler sampler;
+        if (enlarge) sampler.prepare(span, bw, [&](int i) { return int((uStart + i*stepX) >> 16); });
         int previousSy = -1;
-
         for (int y = y0; y < y1; ++y, v += stepY) {
             int sy = std::min(bh - 1, static_cast<int>(v >> 16));
-            const uint8_t* src = bitmap->pixels.data() + static_cast<size_t>(sy) * bw;
-            uint8_t* row = dst.pixels.data() + static_cast<size_t>(y) * dst.width;
-            if (opaque && boxW == bw) {
-                if (sy == previousSy) {
-                    std::memcpy(row + x0, row - dst.width + x0, static_cast<size_t>(x1 - x0));
-                } else {
-                    std::memcpy(row + x0, src + (x0 - box.x0), static_cast<size_t>(x1 - x0));
-                }
-                previousSy = sy;
-                continue;
-            }
-            uint32_t u = uStart;
+            const uint8_t* src = bitmap->pixels.data() + size_t(sy) * bw;
+            uint8_t* row = dst.pixels.data() + size_t(y) * dst.width + x0;
             if (opaque && sy == previousSy) {
-                std::memcpy(row + x0, row - dst.width + x0, static_cast<size_t>(x1 - x0));
-            } else if (opaque) {
-                for (int x = x0; x < x1; ++x, u += stepX) row[x] = src[u >> 16];
+                std::memcpy(row, row - dst.width, span);
+            } else if (opaque && boxW == bw) {
+                std::memcpy(row, src + (x0 - box.x0), span);
+            } else if (enlarge) {
+                sampler.draw(row, src);
             } else {
-                for (int x = x0; x < x1; ++x, u += stepX)
-                    row[x] = std::min(row[x], src[u >> 16]);
+                uint32_t u = uStart;
+                for (int x = 0; x < span; ++x, u += stepX)
+                    row[x] = opaque ? src[u >> 16] : std::min(row[x], src[u >> 16]);
             }
-            if (opaque) previousSy = sy;
+            previousSy = sy;
         }
     }
 };

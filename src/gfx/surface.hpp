@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
@@ -32,10 +33,17 @@ enum class RefreshKind : uint8_t {
 
 enum class HandwriteMode : uint8_t { Direct, Ink, Restore };
 
+struct PenLead {
+    Vec2 from, to;
+    float radius = 0;
+};
+
 struct RefreshRequest {
     RefreshKind kind = RefreshKind::None;
     RectI rect;
     HandwriteMode handwrite = HandwriteMode::Direct;
+
+    PenLead lead{};
 
     void merge(RefreshKind k, const RectI& r) {
         if (k == RefreshKind::None || r.empty()) return;
@@ -44,9 +52,64 @@ struct RefreshRequest {
     }
 
     void clear() {
+        lead = {};
         kind = RefreshKind::None;
         rect = RectI{};
         handwrite = HandwriteMode::Direct;
+    }
+};
+
+// A scrolling surface keeps a contiguous viewport inside a larger allocation.
+// Framebuffer copies, exports and comparisons see only the visible bytes.
+class PixelBuffer {
+    std::vector<uint8_t> storage;
+    size_t offset = 0, padding = 0;
+
+public:
+    void reset(size_t count, size_t margin) {
+        storage.assign(count + 2 * margin, 255);
+        offset = padding = margin;
+    }
+    size_t size() const { return storage.empty() ? 0 : storage.size() - 2 * padding; }
+    bool empty() const { return storage.empty(); }
+    auto begin() { return storage.begin() + (empty() ? 0 : offset); }
+    auto begin() const { return storage.begin() + (empty() ? 0 : offset); }
+    auto end() { return begin() + size(); }
+    auto end() const { return begin() + size(); }
+    uint8_t* data() { return empty() ? nullptr : storage.data() + offset; }
+    const uint8_t* data() const { return empty() ? nullptr : storage.data() + offset; }
+    uint8_t& operator[](size_t i) { return storage[offset + i]; }
+    uint8_t operator[](size_t i) const { return storage[offset + i]; }
+    bool operator==(const PixelBuffer& other) const {
+        return size() == other.size() && std::equal(begin(), end(), other.begin());
+    }
+
+    PixelBuffer() = default;
+    PixelBuffer(const PixelBuffer& other) { *this = other; }
+    PixelBuffer& operator=(const PixelBuffer& other) {
+        if (this != &other) {
+            storage.assign(other.begin(), other.end());
+            offset = padding = 0;
+        }
+        return *this;
+    }
+    PixelBuffer(PixelBuffer&&) noexcept = default;
+    PixelBuffer& operator=(PixelBuffer&&) noexcept = default;
+
+    // The caller replaces the exposed rows and the wrapped ends of each row.
+    void shift(ptrdiff_t displacement) {
+        if (!displacement || empty()) return;
+        const auto next = ptrdiff_t(offset) - displacement;
+        if (next >= 0 && size_t(next) <= 2 * padding) {
+            offset = size_t(next);
+            return;
+        }
+        const size_t distance = size_t(std::abs(displacement));
+        if (distance >= size()) return;
+        auto* src = data() + (displacement < 0 ? distance : 0);
+        offset = padding;
+        auto* dst = data() + (displacement > 0 ? distance : 0);
+        std::memmove(dst, src, size() - distance);
     }
 };
 
@@ -55,13 +118,14 @@ class Surface8 {
 public:
     int width = 0;
     int height = 0;
-    std::vector<uint8_t> pixels;
+    PixelBuffer pixels;
 
-    void resize(int w, int h) {
+    void resize(int w, int h, bool scrolling = false) {
         if (w == width && h == height && !pixels.empty()) return;
         width = std::max(1, w);
         height = std::max(1, h);
-        pixels.assign(static_cast<size_t>(width) * static_cast<size_t>(height), 255);
+        size_t count = size_t(width) * height;
+        pixels.reset(count, scrolling ? std::min<size_t>(count / 5, 512 * 1024) : 0);
     }
 
     void clear(uint8_t gray = 255) {
@@ -95,7 +159,7 @@ public:
         }
 #endif
         for (; i < count; ++i) {
-            if (gray < dst[i]) dst[i] = gray;
+            dst[i] = std::min(dst[i], gray);
         }
     }
 
@@ -195,27 +259,31 @@ public:
             for (int y = by0; y < by1; ++y) {
                 float py = static_cast<float>(y) + 0.5f;
                 float lo = INFINITY, hi = -INFINITY;
-                for (auto [cx, cy] : {std::pair{x0, y0}, std::pair{x1, y1}}) {
-                    float d = py - cy, h2 = rr - d * d;
-                    if (h2 >= 0) {
-                        float h = std::sqrt(h2);
-                        lo = std::min(lo, cx - h);
-                        hi = std::max(hi, cx + h);
-                    }
+                float d0 = py - y0;
+                if (std::abs(d0) <= r0) {
+                    float h = std::sqrt(rr - d0 * d0);
+                    lo = x0 - h;
+                    hi = x0 + h;
                 }
-                float dy = py - y0, blo = -INFINITY, bhi = INFINITY;
+                float d1 = py - y1;
+                if (std::abs(d1) <= r0) {
+                    float h = std::sqrt(rr - d1 * d1);
+                    lo = std::min(lo, x1 - h);
+                    hi = std::max(hi, x1 + h);
+                }
+                float blo = -INFINITY, bhi = INFINITY;
                 if (vy != 0) {
-                    float a = (dy * vx - rl) * ivy, b = (dy * vx + rl) * ivy;
+                    float a = (d0 * vx - rl) * ivy, b = (d0 * vx + rl) * ivy;
                     blo = std::min(a, b);
                     bhi = std::max(a, b);
-                } else if (std::abs(dy) > r0) {
+                } else if (std::abs(d0) > r0) {
                     blo = INFINITY;
                 }
                 if (vx != 0) {
-                    float a = -dy * vy * ivx, b = (len2 - dy * vy) * ivx;
+                    float a = -d0 * vy * ivx, b = (len2 - d0 * vy) * ivx;
                     blo = std::max(blo, std::min(a, b));
                     bhi = std::min(bhi, std::max(a, b));
-                } else if (dy * vy < 0 || dy * vy > len2) {
+                } else if (d0 * vy < 0 || d0 * vy > len2) {
                     blo = INFINITY;
                 }
                 if (blo <= bhi) {
@@ -229,6 +297,8 @@ public:
         bool narrow = std::abs(vy) > 4 && bx1 - bx0 > 16;
         float slope = narrow ? vx / vy : 0;
         float extent = narrow ? max_r * std::sqrt(1 + slope * slope) + 1 : 0;
+        const float const_r2 = r0 * r0;
+        const float const_inv_r2 = (r0 > 0.5f) ? (1.0f / const_r2) : 0.0f;
 
         for (int y = by0; y < by1; ++y) {
             float py = static_cast<float>(y) + 0.5f - y0;
@@ -239,16 +309,16 @@ public:
                 left = int(std::clamp(center - extent, float(bx0), float(bx1)));
                 right = int(std::clamp(center + extent, float(bx0 - 1), float(bx1 - 1))) + 1;
             }
-            auto covers = [&](int x) {
-                float px = static_cast<float>(x) + 0.5f - x0;
-                float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
-                float dx = px - vx * t;
-                float dy = py - vy * t;
-                float r = r0 + dr * t;
-                return dx * dx + dy * dy <= r * r;
-            };
             if (!textured) {
-                // A tapered capsule is still convex: trim both ends, then fill one span.
+                auto covers = [&](int x) {
+                    float px = static_cast<float>(x) + 0.5f - x0;
+                    float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
+                    float dx = px - vx * t;
+                    float dy = py - vy * t;
+                    float r = r0 + dr * t;
+                    return dx * dx + dy * dy <= r * r;
+                };
+                // A tapered capsule is convex: trim both ends, then fill one span.
                 while (left < right && !covers(left)) ++left;
                 while (right > left && !covers(right - 1)) --right;
                 if (right <= left) continue;
@@ -256,28 +326,24 @@ public:
                 else std::memset(row + left, gray, right - left);
                 continue;
             }
+            const uint32_t yHash = static_cast<uint32_t>(y) * 668265263u;
+            const float py_vy = py * vy;
             for (int x = left; x < right; ++x) {
                 float px = static_cast<float>(x) + 0.5f - x0;
-                float t = std::clamp((px * vx + py * vy) * inv_len2, 0.0f, 1.0f);
+                float t = std::clamp((px * vx + py_vy) * inv_len2, 0.0f, 1.0f);
                 float dx = px - vx * t;
                 float dy = py - vy * t;
-                float r = r0 + dr * t;
                 float d2 = dx * dx + dy * dy;
-                if (d2 <= r * r) {
-                    if (textured) {
-                        uint32_t h = (static_cast<uint32_t>(x) * 374761393u) ^ (static_cast<uint32_t>(y) * 668265263u);
-                        h = (h ^ (h >> 13)) * 1274126177u;
-                        uint32_t grain = (h >> 24) & 255u;
-                        float edge = (r > 0.5f) ? (d2 / (r * r)) : 0.0f;
-                        uint32_t thresh = static_cast<uint32_t>(215.0f - edge * 135.0f);
-                        if (grain < thresh) {
-                            uint8_t shade = static_cast<uint8_t>(std::min<int>(255, int(gray) + 45 + int(grain & 31u)));
-                            if (shade < row[x]) row[x] = shade;
-                        }
-                    } else if (multiply) {
-                        if (gray < row[x]) row[x] = gray;
-                    } else {
-                        row[x] = gray;
+                float r2 = dr == 0 ? const_r2 : (r0 + dr * t) * (r0 + dr * t);
+                if (d2 <= r2) {
+                    uint32_t hash = (static_cast<uint32_t>(x) * 374761393u) ^ yHash;
+                    hash = (hash ^ (hash >> 13)) * 1274126177u;
+                    uint32_t grain = (hash >> 24) & 255u;
+                    float edge = dr == 0 ? (d2 * const_inv_r2) : (r2 > 0.25f ? d2 / r2 : 0.0f);
+                    uint32_t thresh = static_cast<uint32_t>(215.0f - edge * 135.0f);
+                    if (grain < thresh) {
+                        uint8_t shade = static_cast<uint8_t>(std::min<int>(255, int(gray) + 45 + int(grain & 31u)));
+                        if (shade < row[x]) row[x] = shade;
                     }
                 }
             }

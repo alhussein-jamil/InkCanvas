@@ -6,7 +6,7 @@
 // Cap decoder memory separately from note size. Only the image you pick is decoded.
 namespace {
 struct alignas(std::max_align_t) Block { size_t bytes; };
-size_t inUse = 0;
+thread_local size_t inUse = 0;
 void* resizeBlock(void* ptr, size_t bytes) {
     auto old = ptr ? static_cast<Block*>(ptr) - 1 : nullptr;
     size_t other = inUse - (old ? old->bytes : 0);

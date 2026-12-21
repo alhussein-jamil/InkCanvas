@@ -135,6 +135,38 @@ void InkViewMain(IvHandler handler) {
     handler(kEvtRepaint, 0, 0);
     assert(g_full_calls == 1 && g_partial_calls == 1);
     assert(g_fb_mem[42 * stride + 50] == 255);
+    auto tapHome = [&](int x, int y) {
+        handler(kEvtPointerDown, x, y);
+        handler(kEvtPointerUp, x, y);
+    };
+    // The controller can still be reading the shared buffer when the next
+    // menu opens. Never replace that frame with an intermediate menu.
+    const auto welcome = g_fb_mem;
+    const int beforeHome = g_partial_calls;
+    panelBusy = true;
+    tapHome(702, 687);
+    tapHome(780, 84);
+    handler(kEvtRepaint, 0, 0);
+    assert(g_fb_mem == welcome && g_partial_calls == beforeHome);
+    panelBusy = false;
+    g_timer();
+    assert(g_fb_mem != welcome && g_partial_calls == beforeHome + 1);
+    const auto canvasFrame = g_fb_mem;
+    tapHome(kW - 57, 309);
+    const auto brushFrame = g_fb_mem;
+    assert(brushFrame != canvasFrame);
+    const int beforeSwitch = g_partial_calls;
+    panelBusy = true;
+    tapHome(kW - 57, 1362);
+    tapHome(kW - 57, 1362);
+    assert(g_fb_mem == brushFrame && g_partial_calls == beforeSwitch);
+    panelBusy = false;
+    g_timer();
+    assert(g_fb_mem == canvasFrame && g_partial_calls == beforeSwitch + 1);
+    usleep(1100000);
+    g_timer();
+    assert(g_fb_mem == canvasFrame && g_partial_calls == beforeSwitch + 1 && g_full_calls == 1);
+    std::puts("[QEMU-ARM PASS] Busy menu transitions preserve the shared frame and present only the latest view");
     assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
 
     // A reset may arrive as a non-empty inactive single-pointer frame.  A
@@ -323,7 +355,7 @@ void InkViewMain(IvHandler handler) {
 
     // Open and close the brush and settings panels from the toolbar, swiping after each tap.
     handler(kEvtKeyPress, 23, 0);
-    const int penSlotY = 448, gearSlotY = 1222;
+    const int penSlotY = 309, gearSlotY = 1362;
     usleep(250 * 1000); // Finger taps are ignored for 220 ms after the pen lifts.
     for (int y : {penSlotY, penSlotY, gearSlotY, gearSlotY}) {
         int updates = g_fast_calls + g_partial_calls;
@@ -338,7 +370,7 @@ void InkViewMain(IvHandler handler) {
     finger(0, kW - 57, penSlotY);
     handler(kEvtMtSync, 0, 0);
     lift();
-    finger(0, 635, 810);
+    finger(0, 535, 810);
     handler(kEvtMtSync, 0, 0);
     lift();
     const int beforePencil = g_partial_calls;

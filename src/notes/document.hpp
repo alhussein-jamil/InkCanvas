@@ -12,7 +12,7 @@
 
 namespace inkcanvas {
 
-enum class ImportKind { Unknown, Image, Page, Notebook, PdfReference };
+enum class ImportKind { Unknown, Image, Page, Notebook };
 
 inline ImportKind classifyImport(std::string_view path) {
     auto dot = path.rfind('.');
@@ -25,27 +25,20 @@ inline ImportKind classifyImport(std::string_view path) {
         return ImportKind::Image;
     if (extension == "inkc") return ImportKind::Page;
     if (extension == "indb") return ImportKind::Notebook;
-    if (extension == "pdf") return ImportKind::PdfReference;
     return ImportKind::Unknown;
 }
-
-struct PDFAnnotationLink {
-    std::string sourcePath;
-    uint32_t sourcePage = 0;
-    uint32_t annotationPage = 1;
-    uint32_t layerId = 1;
-};
 
 struct NotebookPage {
     uint32_t id = 1;
     std::string name = "Page 1";
     Canvas canvas;
+    // The workspace can retain validated, unopened pages in their on-disk form.
+    std::shared_ptr<const std::string> encoded{};
 };
 
 class NotebookDocument {
 public:
     std::vector<NotebookPage> pages{{}};
-    std::vector<PDFAnnotationLink> pdfAnnotations;
     size_t active = 0;
 
     size_t pageCount() const { return pages.size(); }
@@ -69,7 +62,9 @@ public:
 
     NotebookPage* addPage(const std::string& name = "") {
         Canvas blank;
-        if (auto* page = activePage()) blank.bg_template = page->canvas.bg_template;
+        if (auto* page = activePage()) {
+            blank.bg_template = page->canvas.bg_template;
+        }
         return addPage(std::move(blank), name);
     }
 
@@ -90,11 +85,6 @@ public:
         auto& edit = record(Change::Page, active);
         edit.page.emplace(std::move(pages[active]));
         pages.erase(pages.begin() + active);
-        std::erase_if(pdfAnnotations, [&](auto& link) {
-            if (link.annotationPage == active+1) return true;
-            if (link.annotationPage > active+1) --link.annotationPage;
-            return false;
-        });
         active = std::min(active, pages.size()-1);
         return true;
     }
@@ -109,14 +99,8 @@ public:
         return true;
     }
 
-    bool addPDFAnnotation(const std::string& sourcePath, uint32_t sourcePage,
-                          uint32_t annotationPage = 1) {
-        if (sourcePath.empty() || sourcePath.size() > 4096 || pdfAnnotations.size() >= 256 ||
-            !annotationPage || annotationPage > pages.size()) return false;
-        record(Change::Links);
-        pdfAnnotations.push_back({sourcePath, sourcePage, annotationPage,
-                                  pages[annotationPage-1].canvas.activeLayerId});
-        return true;
+    bool canRestorePage() const {
+        return !undo_.empty() && undo_.back().page.has_value();
     }
 
     bool undo() { return replay(undo_, redo_); }
@@ -125,22 +109,19 @@ public:
 
 private:
     // Only a removed page owns a canvas in history. Navigation never copies ink.
-    enum class Change { Navigate, Page, Rename, Links };
+    enum class Change { Navigate, Page, Rename };
     struct Edit {
         Change change;
         size_t active, index;
         std::optional<NotebookPage> page;
         std::string name;
-        std::vector<PDFAnnotationLink> links;
     };
     std::vector<Edit> undo_, redo_;
 
     Edit& record(Change change, size_t index = 0) {
         if (undo_.size() == 200) undo_.erase(undo_.begin());
         redo_.clear();
-        undo_.push_back({change, active, index, {}, {}, {}});
-        if (change == Change::Page || change == Change::Links)
-            undo_.back().links = pdfAnnotations;
+        undo_.push_back({change, active, index, {}, {}});
         dirty = true;
         return undo_.back();
     }
@@ -157,8 +138,6 @@ private:
                 pages.erase(pages.begin()+edit.index);
             }
         }
-        if (edit.change == Change::Page || edit.change == Change::Links)
-            pdfAnnotations.swap(edit.links);
         if (edit.change == Change::Rename) pages[edit.index].name.swap(edit.name);
         std::swap(active, edit.active);
         to.push_back(std::move(edit));
