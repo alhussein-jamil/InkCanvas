@@ -160,7 +160,7 @@ static void testNotesPaginationRedraw() {
         for (int count : {7, 9, 10, 12, 13}) {
             app.ui.notes.clear();
             for (int i = 0; i < count; ++i)
-                app.ui.notes.push_back({"note_" + std::to_string(i), "Note " + std::to_string(i), "", nullptr});
+                app.ui.notes.push_back({"note_" + std::to_string(i), "Note " + std::to_string(i), {}, nullptr});
             app.ui.hidden = false;
             app.ui.panel = Controls::Panel::Menu;
             app.ui.page = 0;
@@ -1089,19 +1089,26 @@ static void testNotesFlowAndCleanList() {
     assert(tapAction(Controls::RenameRow + 0, 1100));
     assert(titlePrompts == 2);
     app.setTitle("Quantum Mechanics Notes");
+    assert(tapAction(Controls::SearchNotes, 1250));
+    app.onTextInput(NotesWorkspace::PromptSearch, "aLGeBra", true);
+    assert(app.ui.notes.size() == 1 && app.ui.notes.front().title == "Linear Algebra");
+    assert(tapAction(Controls::SearchNotes, 1290) && app.ui.notes.size() == 3);
 
     if (std::getenv("INK_PREVIEWS")) {
         Storage::exportPNG("build/v2-notes.png", app.surface);
     }
 
-    // The first tap asks; the second deletes.
-    assert(tapAction(Controls::DeleteRow + 2, 1300));
+    // The card trash icon asks first, then deletes on confirmation.
+    assert(tapAction(Controls::DeleteRow + 2, 1340));
     assert(app.ui.notes.size() == 3);
-    assert(!app.ui.confirmDeleteId.empty());
-    assert(tapAction(Controls::DeleteRow + 2, 1500));
+    assert(app.ui.screen == Controls::Screen::Delete);
+    assert(tapAction(Controls::Back, 1400));
+    assert(app.ui.notes.size() == 3 && app.ui.deletingNote.empty());
+    assert(tapAction(Controls::DeleteRow + 2, 1450));
+    assert(tapAction(Controls::ConfirmDelete, 1500));
     assert(app.ui.notes.size() == 2);
 
-    // With no readable note left, delete must start fresh without recreating the old file.
+    // Deleting the last readable note must not silently create a replacement.
     std::ofstream(dir + "/notebook_1.indb", std::ios::binary | std::ios::trunc).write("bad", 3);
     std::ofstream(dir + "/notebook_2.indb", std::ios::binary | std::ios::trunc).write("bad", 3);
     if (app.ui.panel != Controls::Panel::Menu)
@@ -1115,10 +1122,11 @@ static void testNotesFlowAndCleanList() {
     }
     assert(currentRow >= 0);
     assert(tapAction(Controls::DeleteRow + currentRow, 1600));
-    assert(tapAction(Controls::DeleteRow + currentRow, 1620));
+    assert(tapAction(Controls::ConfirmDelete, 1620));
     assert(app.forceSave());
     assert(!std::filesystem::exists(dir + "/notebook_3.indb"));
-    assert(std::filesystem::exists(dir + "/notebook_4.indb"));
+    assert(!std::filesystem::exists(dir + "/notebook_4.indb"));
+    assert(app.ui.notes.size() == 2);
 
     // Opening an unreadable note reports the error instead of claiming it opened.
     if (app.ui.panel != Controls::Panel::Menu)
@@ -1128,10 +1136,10 @@ static void testNotesFlowAndCleanList() {
         if (app.ui.notes[i].id == "notebook_1") corruptRow = i;
     assert(corruptRow >= 0 && tapAction(Controls::Note + corruptRow, 1660));
     assert(app.ui.hint == "Could not read note.");
-    assert(tapAction(art::Menu, 1680));
+    assert(app.ui.panel == Controls::Panel::Menu);
 
     // Hold a toolbar icon for 450 ms to get a tip without opening its panel.
-    assert(tapAction(art::Menu, 1700)); // Close Notes to reveal the toolbar.
+    assert(tapAction(Controls::New, 1700));
     assert(app.ui.panel == Controls::Panel::None);
     int gearX = -1, gearY = -1;
     for (int y = 10; y < 1870 && gearX < 0; y += 8)
@@ -1231,8 +1239,6 @@ static void testRobustnessAndStress() {
     {
         InkCanvasApp a;
         a.init(1404, 1872, dir + "/e2e");
-        // An empty canvas shows the gesture tip.
-        assert(a.ui.showWhisper);
 
         // Hold the stylus still for 400 ms to snap a freehand line.
         int64_t t = 1000;
@@ -1246,16 +1252,8 @@ static void testRobustnessAndStress() {
         a.onPointerFrame({}, t + 430);
         assert(a.canvas.strokeCount() == 1);
 
-        std::string pdfPath = dir + "/e2e/out.pdf";
-        assert(Storage::exportPDF(pdfPath, a.canvas));
-        std::ifstream pdfIn(pdfPath, std::ios::binary);
-        std::string pdfData((std::istreambuf_iterator<char>(pdfIn)), {});
-        assert(pdfData.rfind("%PDF-1.4", 0) == 0);
-        assert(pdfData.find("%%EOF") != std::string::npos);
-
         // Start autosave after 2 seconds idle, then flush it with forceSave().
         a.onTick(t + 3000);
-        assert(!a.ui.showWhisper);
         a.forceSave();
         assert(fs::exists(dir + "/e2e/notebook_1.indb"));
         assert(!fs::exists(dir + "/e2e/notebook_1.inkc"));
@@ -1320,7 +1318,7 @@ static void testRobustnessAndStress() {
         assert(a.canvas.camera.x > origX + 400.0f);
     }
 
-    std::puts("[PASS] Storage round-trip, corrupt files, 3,000-stroke erase, shape snap, lasso, PDF and autosave");
+    std::puts("[PASS] Storage round-trip, corrupt files, 3,000-stroke erase, shape snap, lasso and autosave");
 }
 
 static void testFailedAsyncSaveRetry() {
@@ -1350,7 +1348,7 @@ static void testFailedAsyncSaveRetry() {
     std::puts("[PASS] Failed background save remains dirty and can be retried");
 }
 
-static void testStylusTimestampRasterAndDocumentMVP() {
+static void testStylusTimestampRasterAndDocument() {
     // Hardware timestamps are retained and frames normalize to monotonic receive order.
     std::vector<PointerSample> frame{
         {2, true, 300, 400, 2200, 500, -700, InputDevKind::Digitizer, kToolPen, 300,
@@ -1437,16 +1435,13 @@ static void testStylusTimestampRasterAndDocumentMVP() {
     assert(document.pageCount() == 2);
     assert(document.undo() && document.pageCount() == 1);
     assert(document.redo() && document.pageCount() == 2);
-    assert(document.addPDFAnnotation(dir + "/source.pdf", 0, 1));
     assert(document.pages[0].canvas.findLayer(layer));
 
-    std::string indb = dir + "/roadmap.indb";
+    std::string indb = dir + "/notebook.indb";
     assert(Storage::saveDocument(indb, document));
     NotebookDocument loaded;
     assert(Storage::loadDocument(indb, loaded));
     assert(loaded.pageCount() == 2);
-    assert(loaded.pdfAnnotations.size() == 1);
-    assert(loaded.pdfAnnotations[0].sourcePath == dir + "/source.pdf");
     assert(loaded.pages[0].canvas.findStroke(1) != nullptr);
     const Stroke* savedStroke = loaded.pages[0].canvas.findStroke(1);
     assert(savedStroke->points[0].tilt_x == 600);
@@ -1454,15 +1449,12 @@ static void testStylusTimestampRasterAndDocumentMVP() {
     assert(savedStroke->points[0].timestamp_us == 1000);
     assert(loaded.pages[0].canvas.layers.size() == 2);
 
-    std::string pdf = dir + "/roadmap.pdf";
+    std::string svg = dir + "/notebook.svg";
     loaded.pages[1].canvas.items.push_back({{100, 100}, 1, "Note", labelBitmap("Note")});
-    assert(Storage::exportDocumentPDF(pdf, loaded));
-    std::ifstream pdfIn(pdf, std::ios::binary);
-    std::string pdfText((std::istreambuf_iterator<char>(pdfIn)), {});
-    assert(pdfText.rfind("%PDF-1.4", 0) == 0);
-    assert(pdfText.find("/Subtype /Image") != std::string::npos);
-    assert(pdfText.find("/Count 2") != std::string::npos);
-    assert(pdfText.find("%%EOF") != std::string::npos);
+    assert(Storage::exportSVG(svg, loaded.pages[1].canvas));
+    std::string svgText;
+    assert(Storage::readFile(svg, svgText, 4000000));
+    assert(svgText.find("<svg") == 0);
 
     std::ofstream corrupt(dir + "/corrupt.indb", std::ios::binary);
     corrupt << "not a document";
@@ -1470,15 +1462,28 @@ static void testStylusTimestampRasterAndDocumentMVP() {
     NotebookDocument rejected;
     assert(!Storage::loadDocument(dir + "/corrupt.indb", rejected));
 
+    // Reject notebooks carrying a newer format version or trailing sections.
+    std::string futureBytes;
+    assert(Storage::readFile(indb, futureBytes, 4000000) && futureBytes.size() >= 12);
+    futureBytes[4] = 2;
+    std::string futurePath = dir + "/future.indb";
+    std::ofstream(futurePath, std::ios::binary) << futureBytes;
+    assert(!Storage::loadDocument(futurePath, rejected));
+    futureBytes[4] = 1;
+    futureBytes[futureBytes.size() - 4] = 1;
+    std::string sectionPath = dir + "/section.indb";
+    std::ofstream(sectionPath, std::ios::binary) << futureBytes;
+    assert(!Storage::loadDocument(sectionPath, rejected));
+
     for (auto file : {"diagram.png", "diagram.JPEG", "scan.bmp"})
         assert(classifyImport(file) == ImportKind::Image);
     assert(classifyImport("note.inkc") == ImportKind::Page);
     assert(classifyImport("folder/book.indb") == ImportKind::Notebook);
-    assert(classifyImport("paper.pdf") == ImportKind::PdfReference);
+    assert(classifyImport("paper.pdf") == ImportKind::Unknown);
     assert(classifyImport("archive.zip") == ImportKind::Unknown);
     assert(classifyImport("folder.pdf/README") == ImportKind::Unknown);
 
-    std::puts("[PASS] Stylus timestamps/tilt/tool classification, bounded rasterization and notebook MVP");
+    std::puts("[PASS] Stylus timestamps, tilt, tool classification, bounded rasterization and document storage");
 }
 
 static void testAuditInvariants() {
@@ -1874,18 +1879,14 @@ static void testStableInkShade() {
     assert(Storage::loadDocument(path+".indb", reopened));
     reopened.pages.front().canvas.render(image, full);
     assert(image.pixels == expected);
-    assert(Storage::exportDocumentPDF(path+".pdf", reopened));
-    assert(Storage::exportPDF(path+"-single.pdf", canvas));
     assert(Storage::exportSVG(path+".svg", canvas));
     assert(Storage::exportPNG(path+".png", image));
-    std::string pdf, svg;
-    assert(Storage::readFile(path+".pdf", pdf, 4000000));
-    assert(pdf.find("/Subtype /Image") == std::string::npos);
+    std::string svg;
     assert(Storage::readFile(path+".svg", svg, 4000000));
     assert(svg.find("data:image/png;base64,") == std::string::npos);
-    assert(Storage::exportDocumentPDF(path+".pdf", reopened));
+    assert(Storage::exportSVG(path+".svg", canvas));
     std::string repeated;
-    assert(Storage::readFile(path+".pdf", repeated, 4000000) && repeated == pdf);
+    assert(Storage::readFile(path+".svg", repeated, 4000000) && repeated == svg);
 
     Stroke invalid;
     invalid.points = {{std::numeric_limits<float>::infinity(), 2}, {40, 50}};
@@ -2072,13 +2073,11 @@ static void testStandaloneMigration() {
 static void testDocumentHistoryAndFailure() {
     NotebookDocument doc;
     assert(doc.addPage() && doc.addPage());
-    assert(doc.addPDFAnnotation("a.pdf", 0, 2));
-    assert(doc.addPDFAnnotation("b.pdf", 1, 3));
     assert(doc.switchTo(1));
     assert(doc.removeActive());
-    assert(doc.pdfAnnotations.size() == 1 && doc.pdfAnnotations.front().annotationPage == 2);
-    assert(doc.undo() && doc.pageCount() == 3 && doc.pdfAnnotations.size() == 2);
-    assert(doc.redo() && doc.pageCount() == 2 && doc.pdfAnnotations.size() == 1);
+    assert(doc.pageCount() == 2);
+    assert(doc.undo() && doc.pageCount() == 3);
+    assert(doc.redo() && doc.pageCount() == 2);
     assert(doc.renameActive("Sheet") && doc.undo() && doc.activePage()->name == "Page 3");
     assert(doc.redo() && doc.activePage()->name == "Sheet");
 
@@ -2095,7 +2094,7 @@ static void testDocumentHistoryAndFailure() {
     assert(std::filesystem::remove(dir+"/notebook_1.indb"));
     assert(app.forceSave() && Storage::openBoard(dir+"/notebook_1", doc));
     assert(doc.activePage()->canvas.strokeCount() == 1);
-    std::puts("[PASS] Page history, annotation renumbering and failed document write retry");
+    std::puts("[PASS] Page history and failed document write retry");
 }
 
 static void testClippedReplay() {
@@ -2265,6 +2264,15 @@ static void testInkPreview() {
     std::vector<uint8_t> fb(stride * 32, 255);
     const RectI clip{3, 5, 37, 29};
     InkPreview preview;
+    surface.fillRect(4, 8, 36, 24, 128);
+    surface.blitToFramebuffer(fb.data(), 64, 32, stride, 8, clip);
+    fb[10*stride+5] = 0;
+    surface.setPixel(5, 10, 255);
+    auto restored = InkPreview::restore(surface, fb.data(), stride, clip);
+    assert(restored.width() == 1 && restored.height() == 1 && restored.contains(5, 10));
+    assert(surface.changedBounds(fb.data(), stride, clip).empty());
+    assert(InkPreview::restore(surface, fb.data(), stride, clip).empty());
+    std::fill(fb.begin(), fb.end(), 255);
     surface.fillRect(4, 8, 36, 24, 195);
     surface.setPixel(3, 7, 100);
     fb[7*stride+3] = 100;
@@ -2414,7 +2422,664 @@ static void testSparsePanPreview() {
     std::puts("[PASS] Sparse pan keeps grid stable, coalesces queued motion and settles on lift");
 }
 
+static void testPreviewBuffers() {
+    Surface8 viewport;
+    viewport.resize(93, 127, true);
+    for (size_t i = 0; i < viewport.pixels.size(); ++i) viewport.pixels[i] = uint8_t(i * 19);
+    for (int delta : {7, -15, 1830, 900, -3100, 350, 3800, -1800}) {
+        auto before = viewport;
+        viewport.pixels.shift(delta);
+        for (int i = 0; i < int(before.pixels.size()); ++i) {
+            int target = i + delta;
+            if (target >= 0 && target < int(before.pixels.size()))
+                assert(viewport.pixels[target] == before.pixels[i]);
+        }
+        auto snapshot = viewport;
+        assert(snapshot.pixels == viewport.pixels);
+    }
+
+    RowSampler sampler;
+    for (int w : {7, 16, 17, 127, 512}) {
+        std::vector<uint8_t> in(w), out(w*2+9);
+        for (int i = 0; i < w; ++i) in[i] = uint8_t(i * 41);
+        auto column = [w](int x) { return std::min(w-1, x * 2 / 3); };
+        sampler.prepare(int(out.size()), w, column);
+        sampler.draw(out.data(), in.data());
+        for (size_t i = 0; i < out.size(); ++i) assert(out[i] == in[column(int(i))]);
+    }
+
+    ShapeUnderlay backup;
+    auto clean = viewport;
+    for (auto shape : {ShapeKind::Circle, ShapeKind::Triangle, ShapeKind::Line,
+                       ShapeKind::Arrow, ShapeKind::Axes, ShapeKind::Rect}) {
+        for (float zoom : {.15f, 1.f, 2.7f, 6.f}) {
+            Camera camera{-1, 4, zoom};
+            Stroke stroke;
+            stroke.base_width = 8;
+            ShapeBuilder::build(shape, {1, 8}, {88, 125}, camera, true, stroke.points);
+            backup.capture(viewport, stroke, camera);
+            rasterizeStrokeBounded(viewport, stroke, camera, nullptr);
+            backup.restore(viewport);
+            assert(viewport.pixels == clean.pixels);
+        }
+    }
+}
+
+static void testPanTiles() {
+    Canvas canvas;
+    canvas.bg_template = TemplateType::Isometric;
+    Surface8 dst, expected;
+    dst.resize(480, 640);
+    expected.resize(480, 640);
+    const RectI full{0, 0, 480, 640};
+    PanTiles cache;
+    for (int i = 0; i < 400; ++i) {
+        Stroke s;
+        float x = i * 31 % 600 - 120, y = i * 43 % 800 - 120;
+        s.points = {{x,y}, {x + 80,y + 40}};
+        s.base_width = 4;
+        canvas.addStroke(std::move(s), false);
+    }
+    cache.reset({-25, -40, 1});
+    for (auto [dx, dy] : {std::pair{33, 72}, {-14, -55}, {12, 9}, {-31, -26}}) {
+        canvas.camera = cache.shift(dx, dy);
+        canvas.render(expected, full);
+        cache.draw(canvas, dst, {0, 0, 240, 640});
+        cache.draw(canvas, dst, {240, 0, 480, 640});
+        assert(dst.pixels == expected.pixels);
+    }
+}
+
+static void testBrushEdges() {
+    Canvas c;
+    Stroke wide;
+    wide.tool = ToolType::Highlighter;
+    wide.base_width = 10;
+    wide.points = {{0, 50}, {120, 50}};
+    c.addStroke(wide);
+    Canvas::Erasure erase;
+    c.eraseBatch(erase, {{60, 72}}, 3, true);
+    c.finishErasure(erase);
+    assert(c.strokeCount() == 2);
+    assert(c.undo() && c.strokeCount() == 1);
+    Canvas::Erasure miss;
+    c.eraseBatch(miss, {{60, 76}}, 3, true);
+    c.finishErasure(miss);
+    assert(c.strokeCount() == 1);
+
+    Canvas path;
+    Stroke line;
+    line.base_width = 2;
+    for (int x = 0; x <= 100; x += 10) line.points.push_back({float(x), 40});
+    path.addStroke(line);
+    Canvas::Erasure cuts;
+    path.eraseBatch(cuts, {{25,40}, {27,40}, {74,40}}, 5, true);
+    path.finishErasure(cuts);
+    assert(path.strokeCount() == 3);
+    std::vector<std::pair<float, float>> segments;
+    for (auto id : path.strokeOrder()) {
+        auto& pts = path.findStroke(id)->points;
+        segments.emplace_back(pts.front().x, pts.back().x);
+        for (size_t i = 1; i < pts.size(); ++i) assert(pts[i-1].x < pts[i].x);
+    }
+    std::sort(segments.begin(), segments.end());
+    assert(segments[0].first == 0 && segments[0].second == 19);
+    assert(segments[1].first == 33 && segments[1].second == 68);
+    assert(segments[2].first == 80 && segments[2].second == 100);
+    assert(path.undo() && path.strokeCount() == 1);
+    assert(path.redo() && path.strokeCount() == 3);
+}
+
+static void testNavigationPreviewClearsStaleDraft() {
+    Canvas first, second;
+    for (int i = 0; i < 420; ++i) {
+        Stroke s;
+        float x = float(i % 21) * 18.0f + 20.0f;
+        float y = float(i / 21) * 18.0f + 20.0f;
+        s.points = {{x, y}, {x + 12.0f, y + 6.0f}};
+        s.base_width = 5.0f;
+        first.addStroke(std::move(s), false);
+    }
+    // Second canvas has >= 400 strokes confined to a small bottom-right box.
+    for (int i = 0; i < 420; ++i) {
+        Stroke s;
+        float x = 350.0f + float(i % 20) * 3.0f;
+        float y = 450.0f + float(i / 20) * 3.0f;
+        s.points = {{x, y}, {x + 2.0f, y + 2.0f}};
+        s.base_width = 3.0f;
+        second.addStroke(std::move(s), false);
+    }
+    Surface8 dst;
+    dst.resize(480, 640);
+    NavigationPreview preview;
+    first.camera = {0, 0, 1.0f};
+    preview.draw(first, dst, first.contentBounds(), true);
+    // Invalidate and draw second canvas at the SAME viewport dimensions.
+    preview.invalidate();
+    second.camera = {0, 0, 1.0f};
+    preview.draw(second, dst, second.contentBounds(), true);
+    // Also force a draft rebuild by zooming out, verifying no stale pixels from first leak in.
+    second.camera = {-40, -40, 0.85f};
+    preview.draw(second, dst, second.contentBounds(), false);
+    for (int y = 0; y < 300; ++y)
+        for (int x = 0; x < 300; ++x)
+            assert(dst.pixels[size_t(y) * dst.width + x] == 255);
+    std::puts("[PASS] NavigationPreview clears stale draft pixels across rebuilds and notes");
+}
+
+static void testInkPreviewDistantRectsNotMerged() {
+    InkPreview preview;
+    // Track 20 small rects spaced vertically far apart on a 1404x1872 screen.
+    for (int i = 0; i < 20; ++i) {
+        int y = i * 90;
+        preview.track({100, y, 120, y + 10}, 100);
+    }
+    auto due = preview.due(500);
+    assert(due.size() == 20);
+    for (const auto& r : due)
+        assert(r.width() <= 20 && r.height() <= 10);
+    // Push past the 48-rect cap with close horizontal neighbors and confirm minimal waste.
+    for (int i = 0; i < 35; ++i)
+        preview.track({100 + (i % 5) * 40, i * 35, 110 + (i % 5) * 40, i * 35 + 8}, 200);
+    for (const auto& r : preview.due(600))
+        assert(r.width() * r.height() < 50000);
+    std::puts("[PASS] InkPreview keeps distant pending rects isolated");
+}
+
+static void testSpatialIndexUpdateFastPath() {
+    SpatialIndex idx;
+    idx.insert(1, {10, 10, 40, 40});
+    idx.insert(2, {0, 0, 10000, 10000}); // large_ entry (> 1024 cells)
+    // Same-cell update.
+    idx.update(1, {12, 12, 42, 42});
+    idx.update(2, {5, 5, 12000, 12000});
+    std::vector<uint32_t> out;
+    idx.query({0, 0, 50, 50}, out);
+    assert(std::find(out.begin(), out.end(), 1u) != out.end());
+    assert(std::find(out.begin(), out.end(), 2u) != out.end());
+    // Cross-cell update.
+    idx.update(1, {900, 900, 940, 940});
+    idx.query({0, 0, 50, 50}, out);
+    assert(std::find(out.begin(), out.end(), 1u) == out.end());
+    idx.query({890, 890, 950, 950}, out);
+    assert(std::find(out.begin(), out.end(), 1u) != out.end());
+    std::puts("[PASS] SpatialIndex::update fast path matches full reindex");
+}
+
+static void testPenProfile() {
+    TestDirectory tmp;
+    InkCanvasApp app;
+    assert(Storage::writeTextAtomic(std::string(tmp.path) + "/pen-profile", "10"));
+    app.init(1404, 1872, tmp.path);
+    assert(app.ui.useTilt && app.ui.pressureCurve == 1 && app.ui.predictPen);
+    app.consumeRefresh();
+    RefreshRequest req;
+    for (int i = 0; i < 4; ++i) {
+        int64_t t = 500 + i * 8;
+        app.onPointerFrame({{0, true, 200.f + 10*i, 300, 1024, 0, 0,
+                            InputDevKind::Digitizer, kToolPen, t}}, t);
+        req = app.consumeRefresh();
+    }
+    assert(req.lead.radius > 0 && req.lead.to.x > 230 && req.lead.to.x <= 238);
+    app.onPointerFrame({}, 540);
+    assert(!app.consumeRefresh().lead.radius && app.forceSave());
+    auto saved = loadSavedCanvas(tmp.path);
+    auto& pts = saved.findStroke(saved.strokeOrder().front())->points;
+    assert(pts.size() == 4 && pts.back().x == 230 && pts.back().pressure == 2048);
+    FingerGesture gesture;
+    std::vector<PointerSample> fingers{{0, true, 300, 500}, {1, true, 480, 500}};
+    assert(gesture.update(fingers, 2, 100, 1404, 1872));
+    fingers[1].x = 312;
+    assert(!gesture.update(fingers, 2, 110, 1404, 1872));
+}
+
+static void testWorkflow() {
+    TestDirectory tmp;
+    const auto path = std::string(tmp.path) + "/notebook_1.indb";
+    NotebookDocument doc;
+    assert(Storage::saveDocument(path, doc));
+    auto& canvas = doc.activePage()->canvas;
+    Stroke s;
+    s.points = {{10, 20}, {30, 20}};
+    auto id = canvas.addStroke(std::move(s), false);
+    assert(canvas.selectByLasso({{0, 0}, {40, 0}, {40, 40}, {0, 40}}) == 1);
+    assert(canvas.transformSelection({20, 20}, {}, 1, true));
+    assert(canvas.findStroke(id)->points.front().y == 10);
+    assert(canvas.undo() && canvas.findStroke(id)->points.front().y == 20);
+    assert(canvas.selectByLasso({{0, 0}, {40, 0}, {40, 40}, {0, 40}}) == 1);
+    assert(canvas.transformSelection({}, {}, 1, false, 8));
+    assert(canvas.findStroke(id)->base_width == 8);
+    assert(canvas.undo());
+    AsyncSaver saver;
+    saver.checkpoint(path, 1, canvas);
+    saver.flush();
+    NotebookDocument recovered;
+    assert(Storage::loadDocument(path, recovered));
+    assert(!recovered.activePage()->canvas.strokeCount());
+    assert(Storage::recoverCheckpoint(path, recovered));
+    assert(recovered.dirty && recovered.activePage()->canvas.strokeCount() == 1);
+    assert(Storage::saveDocument(path, recovered));
+    assert(!Storage::recoverCheckpoint(path, recovered));
+    std::ofstream(path + ".journal", std::ios::trunc) << "damaged";
+    assert(!Storage::recoverCheckpoint(path, recovered));
+
+    Surface8 surface;
+    surface.resize(48, 32);
+    auto fb = surface.pixels;
+    auto damage = InkPreview::drawLead(surface, fb.data(), 48, {{43, 16}, {51, 16}, 2});
+    assert(!damage.empty() && damage.x1 == 48 && fb != surface.pixels);
+    InkPreview::restore(surface, fb.data(), 48, damage);
+    assert(fb == surface.pixels);
+    std::puts("[PASS] Ink rotation, checkpoint recovery and temporary pen preview");
+}
+
+struct DashboardTest {
+    using C = Controls;
+    using S = C::Screen;
+    TestDirectory temp;
+    std::string dir = temp.path;
+    PlatformHost host;
+    int prompt = 0;
+    NotesWorkspace app{true};
+    Controls& ui = app.ui;
+    void start() {
+        host.requestTextInput = [&](const TextPromptRequest& request) { prompt = request.prompt_id; };
+        app.init(1404, 1872, dir, host);
+    }
+    int64_t time = 100;
+    void verifyLayout() {
+        for (auto& target : ui.buttons) {
+            auto r = target.rect;
+            assert(!r.empty() && r.x0 >= 0 && r.y0 >= 0 && r.x1 <= app.surface.width && r.y1 <= app.surface.height);
+            for (auto& other : ui.buttons) {
+                if (&other == &target) continue;
+                auto q = other.rect;
+                if (!(r.x1 <= q.x0 || r.x0 >= q.x1 || r.y1 <= q.y0 || r.y0 >= q.y1)) {
+                    std::fprintf(stderr, "Overlap on %dx%d screen=%d hint='%s': action=%d (%d,%d-%d,%d) vs action=%d (%d,%d-%d,%d)\n",
+                                 app.surface.width, app.surface.height, int(ui.screen), ui.hint.c_str(),
+                                 target.action, r.x0, r.y0, r.x1, r.y1,
+                                 other.action, q.x0, q.y0, q.x1, q.y1);
+                    assert(false);
+                }
+            }
+        }
+    }
+
+    void tap(int action) {
+        if (ui.panel == C::Panel::Menu && ui.hint.empty()) verifyLayout();
+        for (auto target : ui.buttons) {
+            if (target.action != action) continue;
+            auto r = target.rect;
+            float x = (r.x0+r.x1)/2.f, y = (r.y0+r.y1)/2.f;
+            assert(ui.hit({x,y}) == action);
+            time += 500;
+            app.onPointerFrame({{0,true,x,y,1800,0,0,InputDevKind::Digitizer,kToolPen,time}},time);
+            app.onPointerFrame({}, time+40);
+            app.consumeRefresh();
+            return;
+        }
+        std::fprintf(stderr, "Missing action %d on screen %d panel %d\n", action, int(ui.screen), int(ui.panel));
+        assert(false);
+    }
+    void preview(const char* file) {
+        if (auto folder = std::getenv("INK_DASHBOARD_PREVIEWS"))
+            assert(Storage::exportPNG(std::string(folder)+"/"+file+".png",app.surface));
+    }
+    void workflow();
+    void foldersAndSelection();
+    void stress();
+};
+
+void DashboardTest::workflow() {
+    start();
+    assert(ui.screen == S::Welcome && app.forceSave());
+    preview("welcome");
+    tap(C::WelcomeDone);
+    assert(ui.notes.empty());
+    preview("empty");
+    // A drag off the button, a system interruption and rotation must not create notes.
+    auto button = std::find_if(ui.buttons.begin(), ui.buttons.end(), [](auto& b) { return b.action == C::New; });
+    assert(button != ui.buttons.end());
+    auto r = button->rect;
+    PointerSample pen{0,true,(r.x0+r.x1)*.5f,(r.y0+r.y1)*.5f,1800,0,0,InputDevKind::Digitizer,kToolPen,time};
+    auto off = pen;
+    off.x = 0;
+    app.onPointerFrame({pen}, ++time);
+    app.onPointerFrame({off}, ++time);
+    app.onPointerFrame({}, ++time);
+    assert(ui.screen == S::Library);
+    app.onPointerFrame({pen}, ++time);
+    app.onPointerCancel();
+    app.onPointerFrame({}, ++time);
+    assert(ui.screen == S::Library);
+    app.onPointerFrame({pen}, ++time);
+    app.resize(1872,1404);
+    app.onPointerFrame({}, ++time);
+    assert(ui.screen == S::Library && ui.notes.empty());
+    app.resize(1404,1872);
+    tap(C::Preferences);
+    tap(C::ThemeInk);
+    tap(C::Back);
+    tap(C::New);
+    assert(ui.panel == C::Panel::None);
+    preview("board");
+    tap(art::Menu);
+    assert(ui.notes.size() == 1);
+    preview("home");
+    tap(C::RenameRow);
+    app.onTextInput(prompt, "New name", true);
+    assert(ui.notes.front().title == "New name");
+    std::string base = dir+"/"+ui.notes.front().id;
+    tap(C::Note);
+    // Test zoom lock toggle, pinch-only-pan behavior, buttons still zooming, and persistence.
+    tap(art::Zoom);
+    preview("scale");
+    assert(!ui.zoomLocked);
+    tap(C::ZoomLock);
+    assert(ui.zoomLocked && ui.panel == C::Panel::Scale && ui.hint == "Zoom locked");
+    preview("scale-locked");
+    // Two-finger pan/pinch immediately after tapping ZoomLock (with Panel::Scale still open)
+    // must dismiss the panel and pan at the locked zoom.
+    time += 300;
+    float baseZoom = app.canvas.camera.zoom;
+    Vec2 baseOrigin{app.canvas.camera.x, app.canvas.camera.y};
+    auto finger = [&](int slot, float x, float y, int64_t ts) {
+        return PointerSample{slot, true, x, y, 0, 0, 0, InputDevKind::Capacitive, 0, ts};
+    };
+    app.onPointerFrame({finger(0, 500, 900, ++time), finger(1, 700, 900, time)}, time);
+    app.onPointerFrame({finger(0, 350, 1020, time + 40), finger(1, 950, 1020, time + 40)}, time + 40);
+    app.onPointerFrame({finger(0, 300, 1080, time + 80), finger(1, 1100, 1080, time + 80)}, time + 80);
+    app.onPointerFrame({}, time + 110);
+    time += 120;
+    assert(ui.panel == C::Panel::None);
+    assert(app.canvas.camera.zoom == baseZoom);
+    assert(app.canvas.camera.x != baseOrigin.x || app.canvas.camera.y != baseOrigin.y);
+    // Wide-spaced (>760 px, pinchOnly) two-finger drag with slight pinch while locked must still pan.
+    Vec2 wideOrigin{app.canvas.camera.x, app.canvas.camera.y};
+    app.onPointerFrame({finger(0, 200, 700, ++time), finger(1, 1100, 700, time)}, time);
+    app.onPointerFrame({finger(0, 260, 780, time + 80), finger(1, 1210, 780, time + 80)}, time + 80);
+    app.onPointerFrame({finger(0, 320, 860, time + 160), finger(1, 1300, 860, time + 160)}, time + 160);
+    app.onPointerFrame({}, time + 200);
+    time += 220;
+    assert(app.canvas.camera.zoom == baseZoom);
+    assert(app.canvas.camera.x != wideOrigin.x || app.canvas.camera.y != wideOrigin.y);
+    assert(ui.hidden);
+    tap(C::CornerToggle);
+    tap(art::Zoom);
+    tap(C::Larger);
+    assert(app.canvas.camera.zoom > baseZoom);
+    tap(C::Smaller);
+    assert(std::abs(app.canvas.camera.zoom - baseZoom) < 0.01f);
+    tap(C::Actual);
+    assert(app.canvas.camera.zoom == 1.0f);
+    tap(art::Gear);
+    tap(C::Export);
+    tap(C::AsSVG);
+    tap(C::Back);
+    tap(C::AsPNG);
+    assert(ui.screen == S::Confirm && !std::filesystem::exists(base+".png"));
+    tap(C::WriteExport);
+    assert(std::filesystem::exists(base+".png") && !std::filesystem::exists(base+".svg"));
+    std::string png;
+    assert(Storage::readFile(base+".png", png, 4*1024*1024));
+    for (auto format : {C::AsPNG, C::AsSVG}) {
+        tap(art::Gear);
+        tap(C::Export);
+        tap(format);
+        tap(C::WriteExport);
+    }
+    assert(std::filesystem::exists(base+"-2.png") && std::filesystem::exists(base+".svg"));
+    std::string original;
+    assert(Storage::readFile(base+".png", original, 4*1024*1024) && original == png);
+    tap(art::Menu);
+    app.resize(1872, 1404);
+    NotesWorkspace restart(true);
+    restart.init(1872,1404,dir,host);
+    assert(restart.ui.screen == S::Library && restart.ui.inkTheme && restart.ui.zoomLocked &&
+           restart.ui.notes.size() == 1);
+    restart.ui.panel = C::Panel::None;
+    restart.ui.zoomLocked = false;
+    float unlockedZoom = restart.canvas.camera.zoom;
+    restart.onPointerFrame({finger(0, 500, 900, ++time), finger(1, 700, 900, time)}, time);
+    restart.onPointerFrame({finger(0, 320, 900, time + 40), finger(1, 880, 900, time + 40)}, time + 40);
+    restart.onPointerFrame({finger(0, 220, 900, time + 80), finger(1, 980, 900, time + 80)}, time + 80);
+    restart.onPointerFrame({}, time + 110);
+    assert(restart.canvas.camera.zoom > unlockedZoom);
+    std::puts("[PASS] Home, themes, inline rename, zoom lock and selective export");
+}
+
+void DashboardTest::foldersAndSelection() {
+    namespace fs = std::filesystem;
+    std::ofstream(dir+"/welcomed") << "1";
+    start();
+    auto hold = [&](int action, int64_t ms) {
+        if (ui.panel == C::Panel::Menu && ui.hint.empty()) verifyLayout();
+        for (auto target : ui.buttons) {
+            if (target.action != action) continue;
+            auto r = target.rect;
+            float x = (r.x0 + r.x1) / 2.f, y = (r.y0 + r.y1) / 2.f;
+            assert(ui.hit({x, y}) == action);
+            time += 500;
+            app.onPointerFrame({{0, true, x, y, 0, 0, 0, InputDevKind::Capacitive, 0, time}}, time);
+            app.onTick(time + ms);
+            app.onPointerFrame({}, time + ms + 30);
+            app.consumeRefresh();
+            return;
+        }
+        std::fprintf(stderr, "Missing hold action %d on screen %d\n", action, int(ui.screen));
+        assert(false);
+    };
+
+    // Settings top-anchored layout preview.
+    tap(C::Preferences);
+    preview("settings");
+    tap(C::Back);
+
+    // Create 2 loose notes + 2 empty course folders.
+    tap(C::New); tap(art::Menu);
+    tap(C::New); tap(art::Menu);
+    tap(C::NewFolder);
+    assert(prompt == NotesWorkspace::PromptNewFolder);
+    app.onTextInput(prompt, "Linear Algebra", true);
+    assert(ui.hint == "Created Linear Algebra");
+    app.onTick(time + 3000);
+    assert(ui.hint.empty());
+
+    tap(C::NewFolder);
+    app.onTextInput(prompt, "Physics", true);
+    assert(ui.folderCards.size() == 2 && ui.notes.size() == 2);
+    app.onTick(time + 3000);
+    assert(ui.hint.empty());
+    preview("home-folders");
+
+    // Layout check across all 4 screen sizes with folders + notes visible.
+    for (auto [w, h] : {std::pair{1872, 1404}, {758, 1024}, {1024, 758}, {1404, 1872}}) {
+        app.resize(w, h);
+        verifyLayout();
+    }
+
+    // Sort notification + auto-dismiss via onTick at Home.
+    tap(C::SortNotes);
+    assert(ui.alphabetic && ui.hint == "Sorted A to Z");
+    preview("sort-toast");
+    app.onTick(time + 2600);
+    assert(ui.hint.empty());
+    tap(C::SortNotes);
+    assert(!ui.alphabetic && ui.hint == "Sorted by recent");
+    app.onTick(time + 2600);
+    assert(ui.hint.empty());
+
+    // Hold-to-select a note card (400 ms) must NOT open the note on lift.
+    hold(C::Note, 450);
+    assert(ui.panel == C::Panel::Menu && ui.selecting && !ui.selectingFolders && ui.selectedIds.size() == 1);
+    tap(C::Note + 1); // Toggle second note into selection.
+    assert(ui.selectedIds.size() == 2);
+    preview("selecting");
+
+    // Last-note protection: DeleteSelected should not be offered when all notes are selected.
+    assert(std::none_of(ui.buttons.begin(), ui.buttons.end(),
+                        [](const auto& b) { return b.action == C::DeleteSelected; }));
+
+    // Batch move both notes into "Linear Algebra".
+    tap(C::MoveSelected);
+    assert(ui.screen == S::MoveFolder);
+    preview("move-folder");
+    tap(C::FolderPickRow); // First sorted folder: Linear Algebra.
+    assert(!ui.selecting && ui.screen == S::Library && ui.notes.empty());
+    assert(ui.folderCards[0].name == "Linear Algebra" && ui.folderCards[0].count == 2);
+
+    // Open folder, create a 3rd note directly inside it, verify folder view & count.
+    tap(C::FolderCard);
+    assert(ui.currentFolder == "Linear Algebra" && ui.notes.size() == 2);
+    tap(C::New);
+    tap(art::Menu);
+    assert(ui.currentFolder == "Linear Algebra" && ui.notes.size() == 3);
+    preview("folder-view");
+
+    // Rename the open folder.
+    tap(C::RenameFolder);
+    assert(prompt == NotesWorkspace::PromptRenameFolder);
+    app.onTextInput(prompt, "Algebra II", true);
+    assert(ui.currentFolder == "Algebra II" && ui.notes.size() == 3);
+    // Exit back to root Home.
+    tap(C::ExitFolder);
+    assert(ui.currentFolder.empty() && ui.notes.empty() && ui.folderCards[0].name == "Algebra II");
+
+    // Global search at root must find notes inside folders.
+    tap(C::SearchNotes);
+    app.onTextInput(prompt, "Note 1", true);
+    assert(ui.notes.size() == 1 && ui.notes.front().folder == "Algebra II");
+    preview("search-global");
+    tap(C::SearchNotes); // Clear search.
+    assert(ui.notes.empty());
+
+    // Add a loose note so deleting "Algebra II" WITH notes is allowed (last-note guard).
+    tap(C::New);
+    tap(art::Menu);
+    assert(ui.librarySize == 4 && ui.notes.size() == 1);
+
+    // Hold-to-select empty folder "Physics" -> delete cleanly.
+    hold(C::FolderCard + 1, 450);
+    assert(ui.selecting && ui.selectingFolders && ui.selectedIds.contains("Physics"));
+    tap(C::DeleteSelected);
+    assert(ui.screen == S::Delete && ui.deletingFolders && ui.deletingFolderNoteCount == 0);
+    tap(C::ConfirmDeleteKeepNotes);
+    assert(ui.folderCards.size() == 1 && ui.folderCards[0].name == "Algebra II");
+
+    // Hold-to-select non-empty folder "Algebra II" -> verify 3-way prompt & "Keep notes".
+    hold(C::FolderCard, 450);
+    tap(C::DeleteSelected);
+    assert(ui.screen == S::Delete && ui.deletingFolders && ui.deletingFolderNoteCount == 3 && ui.canDeleteFolderContents);
+    preview("delete-folder");
+    tap(C::ConfirmDeleteKeepNotes);
+    assert(ui.folderCards.empty() && ui.notes.size() == 4 && ui.librarySize == 4);
+
+    // Recreate "Temp", move 2 notes in, then delete folder WITH its contents.
+    tap(C::NewFolder);
+    app.onTextInput(prompt, "Temp", true);
+    hold(C::Note, 450);
+    tap(C::Note + 1);
+    tap(C::MoveSelected);
+    tap(C::FolderPickRow);
+    assert(ui.folderCards[0].name == "Temp" && ui.folderCards[0].count == 2 && ui.notes.size() == 2);
+    hold(C::FolderCard, 450);
+    tap(C::DeleteSelected);
+    assert(ui.deletingFolders && ui.deletingFolderNoteCount == 2 && ui.canDeleteFolderContents);
+    tap(C::ConfirmDeleteWithNotes);
+    assert(ui.folderCards.empty() && ui.librarySize == 2 && ui.notes.size() == 2);
+
+    // Create a note inside a folder and test MoveToRoot.
+    tap(C::NewFolder);
+    app.onTextInput(prompt, "Chem", true);
+    tap(C::FolderCard);
+    tap(C::New);
+    tap(art::Menu);
+    hold(C::Note, 450);
+    tap(C::MoveSelected);
+    assert(ui.screen == S::MoveFolder);
+    tap(C::MoveToRoot);
+    assert(ui.currentFolder.empty() && ui.librarySize == 3 && ui.notes.size() == 3);
+    assert(ui.folderCards[0].name == "Chem" && ui.folderCards[0].count == 0);
+
+    // Verify 4-size layout after MoveToRoot once toast expires.
+    app.onTick(time + 3000);
+    assert(ui.hint.empty());
+    for (auto [w, h] : {std::pair{1872, 1404}, {758, 1024}, {1024, 758}, {1404, 1872}}) {
+        app.resize(w, h);
+        verifyLayout();
+    }
+    std::puts("[PASS] Folders, global search, sort toast, hold-to-select, batch move and 3-way folder delete");
+}
+
+void DashboardTest::stress() {
+    namespace fs = std::filesystem;
+    std::ofstream(dir+"/welcomed") << "1";
+    fs::create_directory(dir+"/Images");
+    constexpr int total = 12001;
+    for (int i = 1; i <= total; ++i) {
+        auto base = dir+"/notebook_"+std::to_string(i);
+        std::ofstream(base+".indb") << "invalid";
+        if (i%10 == 0) std::ofstream(base+".title") << "Course " << i;
+        if (i <= 1503) std::ofstream(dir+"/Images/file"+std::to_string(i)+".PDF") << "invalid";
+    }
+    std::ofstream(dir+"/notebook_1.inkc") << "duplicate";
+    std::ofstream(dir+"/notebook_12.title") << std::string(4096, 'z');
+    start();
+    assert(ui.notes.size() == total && ui.pageCountForScreen() == 2001);
+    auto jump = [&](const std::string& value) {
+        tap(C::JumpPage);
+        assert(prompt == NotesWorkspace::PromptPage);
+        app.onTextInput(prompt, value, true);
+    };
+    tap(C::SortNotes);
+    assert(ui.alphabetic && ui.notes.front().title.starts_with("Course"));
+    app.onTick(time + 3000);
+    assert(ui.hint.empty());
+    preview("full");
+    for (auto [width,height] : {std::pair{1872,1404}, {758,1024}, {1024,758}, {1404,1872}}) {
+        app.resize(width,height);
+        verifyLayout();
+        app.onKey(25, time++);
+        assert(ui.page == 1);
+        verifyLayout();
+        app.onKey(24, time++);
+        assert(ui.page == 0);
+    }
+    jump("2002");
+    assert(ui.page == 0 && !ui.hint.empty());
+    jump("2001");
+    assert(ui.page == 2000);
+    tap(C::SearchNotes);
+    app.onTextInput(prompt, "COURSE 11000", true);
+    assert(ui.notes.size() == 1 && ui.notes.front().id == "notebook_11000");
+    tap(C::SearchNotes);
+    tap(C::New);
+    assert(app.forceSave() && ui.panel == C::Panel::None);
+    assert(fs::exists(dir+"/notebook_12002.indb"));
+    tap(art::Plus);
+    tap(C::AddImage);
+    assert(ui.files.size() == total + 2);
+    for (const auto& file : ui.files)
+        assert(classifyImport(file.path) != ImportKind::Unknown);
+    auto lastPage = ui.pageCountForScreen();
+    jump(std::to_string(lastPage));
+    assert(ui.page == lastPage-1 && ui.panel == C::Panel::Images);
+    assert(fs::file_size(dir+"/notebook_2.indb") == 7);
+    std::puts("[PASS] 12,001 notes, unsupported files ignored, page jumps and search");
+}
+
 int main() {
+    DashboardTest{}.workflow();
+    DashboardTest{}.foldersAndSelection();
+    DashboardTest{}.stress();
+    testPreviewBuffers();
+    testNavigationPreviewClearsStaleDraft();
+    testInkPreviewDistantRectsNotMerged();
+    testSpatialIndexUpdateFastPath();
+    testPenProfile();
+    testPanTiles();
+    testBrushEdges();
+    testWorkflow();
     testDensePanShift();
     testSparsePanPreview();
     testDrawingDismissesTools();
@@ -2446,7 +3111,7 @@ int main() {
     testNotesFlowAndCleanList();
     testRobustnessAndStress();
     testFailedAsyncSaveRetry();
-    testStylusTimestampRasterAndDocumentMVP();
+    testStylusTimestampRasterAndDocument();
     testAuditInvariants();
     std::puts("All InkCanvas tests passed.");
     return 0;

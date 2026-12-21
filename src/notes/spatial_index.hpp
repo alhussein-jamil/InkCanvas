@@ -70,6 +70,29 @@ public:
     }
 
     void update(uint32_t stroke_id, const RectF& new_bounds) {
+        if (!new_bounds.empty()) {
+            const int cx0 = cellCoord(new_bounds.x0);
+            const int cy0 = cellCoord(new_bounds.y0);
+            const int cx1 = cellCoord(new_bounds.x1);
+            const int cy1 = cellCoord(new_bounds.y1);
+            const int64_t count = (int64_t(cx1) - cx0 + 1) * (int64_t(cy1) - cy0 + 1);
+            if (count > 1024) {
+                auto lit = large_.find(stroke_id);
+                if (lit != large_.end()) {
+                    lit->second = new_bounds;
+                    return;
+                }
+            } else {
+                auto it = stroke_cells_.find(stroke_id);
+                if (it != stroke_cells_.end()) {
+                    const auto& keys = it->second;
+                    if (int64_t(keys.size()) == count &&
+                        keys.front() == packKey(cx0, cy0) &&
+                        keys.back() == packKey(cx1, cy1))
+                        return;
+                }
+            }
+        }
         remove(stroke_id);
         insert(stroke_id, new_bounds);
     }

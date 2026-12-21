@@ -308,7 +308,7 @@ public:
             drag.dirty_before = dirty_flag;
         }
         RectF area, affected;
-        for (auto p : centers) area.include(p.x, p.y, radius);
+        for (auto p : centers) area.include(p.x, p.y, radius + kMinDotRadius / camera.zoom);
         index_.query(area, erase_ids_scratch_);
         for (auto id : erase_ids_scratch_) {
             auto sit = strokes_.find(id);
@@ -316,21 +316,13 @@ public:
             auto& source = sit->second;
             if (!layerVisible(source.layer_id) || layerLocked(source.layer_id)) continue;
             if (!source.bounds.intersects(area)) continue;
-            bool hit = false;
-            for (auto p : centers) {
-                if (hitTestStroke(source, p, radius)) {
-                    hit = true;
-                    break;
-                }
-            }
-            if (!hit) continue;
+            if (!eraseStroke(source, area, centers, radius, brush, drag)) continue;
             Stroke s = std::move(source);
             removeStrokeInternal(id);
             dirty_flag = true;
             if (brush) {
-                cutStroke(s, centers, radius + s.base_width * .6f, drag);
-                affected.include(area.x0, area.y0, s.base_width * 3);
-                affected.include(area.x1, area.y1, s.base_width * 3);
+                affected.include(area.x0, area.y0, s.base_width * 4.5f + 2 / camera.zoom);
+                affected.include(area.x1, area.y1, s.base_width * 4.5f + 2 / camera.zoom);
             } else {
                 affected.include(s.bounds);
             }
@@ -426,8 +418,9 @@ public:
         return bb;
     }
 
-    bool transformSelection(Vec2 anchor, Vec2 delta, float scale) {
-        if (!hasSelection() || (scale == 1.0f && delta.lengthSq() == 0.0f)) return true;
+    bool transformSelection(Vec2 anchor, Vec2 delta, float scale, bool clockwise = false, float width = 0) {
+        if ((clockwise || width) && selected_items_.any()) return false;
+        if (!hasSelection() || (!clockwise && !width && scale == 1.0f && delta.lengthSq() == 0.0f)) return true;
         for (size_t i = 0; i < items.size(); ++i) {
             if (!selected_items_.test(i)) continue;
             const float next = items[i].scale * scale;
@@ -436,6 +429,10 @@ public:
         HistoryAction act;
         act.kind = HistoryAction::Kind::TransformStrokes;
         const auto transform = [&](Vec2 pos) {
+            if (clockwise) {
+                Vec2 offset = pos - anchor;
+                return anchor + Vec2{-offset.y, offset.x} * scale + delta;
+            }
             return scale == 1.0f ? pos + delta : anchor + (pos - anchor) * scale + delta;
         };
         if (selected_items_.any()) {
@@ -461,7 +458,8 @@ public:
                 p.x = pos.x;
                 p.y = pos.y;
             }
-            if (scale != 1.0f)
+            if (width > 0) s.base_width = std::clamp(width, Stroke::minWidth, Stroke::maxWidth);
+            else if (scale != 1.0f)
                 s.base_width = std::clamp(s.base_width * scale, Stroke::minWidth, Stroke::maxWidth);
             s.recomputeBounds();
             index_.update(id, s.bounds);
@@ -633,11 +631,28 @@ public:
         RectI r = clip.clipped(surf.width, surf.height);
         if (r.empty()) return RefreshKind::None;
 
-        if (fastDraft) surf.fillRect(r.x0, r.y0, r.x1, r.y1, 255);
-        else surf.drawTemplate(bg_template, paperView ? *paperView : camera, r);
-        for (size_t i = 0; i < items.size(); ++i)
-            if (int(i) != skipItem && (!skipSelection || !selected_items_.test(i)) &&
-                layerVisible(items[i].layer_id)) items[i].draw(surf, camera, r);
+        auto visibleItem = [&](size_t i) {
+            return int(i) != skipItem && (!skipSelection || !selected_items_.test(i)) &&
+                   layerVisible(items[i].layer_id);
+        };
+        // An opaque image can cover the entire dirty region.
+        size_t firstItem = 0;
+        bool covered = false;
+        for (size_t i = items.size(); i-- > 0;) {
+            if (!items[i].text.empty() || !visibleItem(i)) continue;
+            auto box = items[i].screen(camera);
+            if (box.x0 <= r.x0 && box.y0 <= r.y0 && box.x1 >= r.x1 && box.y1 >= r.y1) {
+                firstItem = i;
+                covered = true;
+                break;
+            }
+        }
+        if (!covered) {
+            if (fastDraft) surf.fillRect(r.x0, r.y0, r.x1, r.y1, 255);
+            else surf.drawTemplate(bg_template, paperView ? *paperView : camera, r);
+        }
+        for (size_t i = firstItem; i < items.size(); ++i)
+            if (visibleItem(i)) items[i].draw(surf, camera, r);
 
         const RectF world_clip = worldClip(camera, r);
         index_.query(world_clip, visible_ids_scratch_);
@@ -742,13 +757,26 @@ private:
         return false;
     }
 
-    // Merge erased intervals: one batch can cross the same segment several times.
-    void cutStroke(const Stroke& s, const std::vector<Vec2>& centers, float radius, Erasure& drag) {
-        if (s.points.size() == 1) return;
-        RectF area;
-        for (auto p : centers) area.include(p.x, p.y, radius);
+    // Scan each candidate once. Keep untouched runs as source indices
+    // until a cut is confirmed, then copy the surviving points in bulk.
+    bool eraseStroke(const Stroke& s, RectF area, const std::vector<Vec2>& centers,
+                     float radius, bool brush, Erasure& drag) {
+        const float zoom = camera.zoom;
+        const auto& first = s.points.front();
+        if (s.points.size() == 1) {
+            float reach = radius + std::max(kMinDotRadius, strokePointRadius(s, first, zoom)) / zoom;
+            return std::any_of(centers.begin(), centers.end(), [&](Vec2 p) {
+                return (p - Vec2{first.x, first.y}).lengthSq() < reach * reach;
+            });
+        }
+        const float pad = s.base_width * (s.tool == ToolType::Highlighter ? 2.25f : 1.1f);
+        area.x0 -= pad;
+        area.y0 -= pad;
+        area.x1 += pad;
+        area.y1 += pad;
         Stroke part;
-        part.points.reserve(s.points.size());
+        size_t run = 0;
+        bool hit = false;
         auto emit = [&] {
             if (part.points.empty()) return;
             part.layer_id = s.layer_id;
@@ -761,29 +789,29 @@ private:
             part = {};
         };
         auto& cuts = cuts_scratch_;
-        const float rr = radius * radius;
         for (size_t i = 1; i < s.points.size(); ++i) {
             const auto& a = s.points[i - 1];
             const auto& b = s.points[i];
+            if (std::max(a.x,b.x) < area.x0 || std::min(a.x,b.x) > area.x1 ||
+                std::max(a.y,b.y) < area.y0 || std::min(a.y,b.y) > area.y1) continue;
             Vec2 v{b.x - a.x, b.y - a.y};
-            float length2 = v.lengthSq();
-            if (length2 == 0) continue;
+            float ra = radius + strokePointRadius(s, a, zoom) / zoom;
+            float rb = radius + strokePointRadius(s, b, zoom) / zoom;
             cuts.clear();
-            if (std::max(a.x,b.x) >= area.x0 && std::min(a.x,b.x) <= area.x1 &&
-                std::max(a.y,b.y) >= area.y0 && std::min(a.y,b.y) <= area.y1) {
-                for (auto p : centers) {
-                    Vec2 d{p.x - a.x, p.y - a.y};
-                    float t = (v.x*d.x + v.y*d.y) / length2;
-                    if ((d - v * std::clamp(t, 0.f, 1.f)).lengthSq() >= rr) continue;
-                    float half = std::sqrt(std::max(0.f, rr - (d - v*t).lengthSq()) / length2);
-                    cuts.emplace_back(std::max(0.f, t - half), std::min(1.f, t + half));
-                }
+            for (auto p : centers) {
+                auto interval = eraseInterval(v, {p.x - a.x, p.y - a.y}, ra, rb);
+                if (interval.first >= interval.second) continue;
+                if (!brush) return true;
+                cuts.push_back(interval);
+                if (interval.first == 0 && interval.second == 1) break;
             }
-            if (cuts.empty()) {
-                if (part.points.empty()) part.points.push_back(a);
-                part.points.push_back(b);
-                continue;
+            if (cuts.empty()) continue;
+            hit = true;
+            if (run < i && (run < i - 1 || !part.points.empty())) {
+                auto start = s.points.begin() + run;
+                part.points.insert(part.points.end(), start, s.points.begin() + i);
             }
+            run = i;
             auto at = [&](float u) {
                 double time = std::lerp(double(a.timestamp_us), double(b.timestamp_us), double(u));
                 return StrokePoint{a.x + u*v.x, a.y + u*v.y,
@@ -805,31 +833,34 @@ private:
             if (start < 1) {
                 part.points.push_back(at(start));
                 part.points.push_back(b);
+                run = i + 1;
             }
         }
+        if (!hit) return false;
+        if (run < s.points.size() && (!part.points.empty() || run + 1 < s.points.size()))
+            part.points.insert(part.points.end(), s.points.begin() + run, s.points.end());
         emit();
+        return true;
     }
 
-    static bool hitTestStroke(const Stroke& s, Vec2 p, float radius) {
-        if (!s.bounds.intersects(RectF{p.x - radius, p.y - radius, p.x + radius, p.y + radius})) {
-            return false;
+    // Solve |a + t(b-a) - center| <= r0 + t(r1-r0). When one end
+    // circle contains the other, the overlap can only start or end once.
+    static std::pair<float, float> eraseInterval(Vec2 v, Vec2 d, double r0, double r1) {
+        const double dr = r1 - r0;
+        const double a = double(v.x)*v.x + double(v.y)*v.y - dr*dr;
+        const double b = double(v.x)*d.x + double(v.y)*d.y + r0*dr;
+        const double c = double(d.x)*d.x + double(d.y)*d.y - r0*r0;
+        const double end = a - 2*b + c;
+        if (c <= 0 && end <= 0) return {0, 1};
+        if (a <= 0 && c >= 0 && end >= 0) return {};
+        const double disc = b*b - a*c;
+        if (disc <= 0) return {};
+        const double root = std::sqrt(disc);
+        if (a <= 0) {
+            if (c < 0) return {0, float(c / (b - root))};
+            return {float(c / (b + root)), 1};
         }
-        float r = radius + s.base_width * 0.6f;
-        float r2 = r * r;
-        if (s.points.size() == 1) {
-            Vec2 a{s.points[0].x, s.points[0].y};
-            return (p - a).lengthSq() <= r2;
-        }
-        for (size_t i = 1; i < s.points.size(); ++i) {
-            Vec2 a{s.points[i - 1].x, s.points[i - 1].y};
-            Vec2 b{s.points[i].x, s.points[i].y};
-            Vec2 ab = b - a;
-            float len2 = ab.lengthSq();
-            float t = (len2 > 1e-5f) ? std::clamp(((p.x - a.x) * ab.x + (p.y - a.y) * ab.y) / len2, 0.0f, 1.0f) : 0.0f;
-            Vec2 closest = a + ab * t;
-            if ((p - closest).lengthSq() <= r2) return true;
-        }
-        return false;
+        return {float(std::max(0., (b - root)/a)), float(std::min(1., (b + root)/a))};
     }
 
     static bool pointInPolygon(Vec2 pt, const std::vector<Vec2>& poly) {

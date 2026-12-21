@@ -59,40 +59,61 @@ struct UiLayout {
 struct MaskAtlas {
     int w = 0;
     int h = 0;
-    std::vector<uint8_t> data;
-
+    // Only scale masks that appear on screen. All sources are static art assets.
     void prepare(const uint8_t* src, int count, int sw, int sh, int dw, int dh) {
-        if (w == dw && h == dh) return;
+        if (source == src && w == dw && h == dh && sourceW == sw && sourceH == sh &&
+            int(masks.size()) == count) return;
+        source = src;
+        sourceW = sw;
+        sourceH = sh;
         w = dw;
         h = dh;
-        data.resize(size_t(count) * w * h);
-        for (int k = 0; k < count; ++k) {
-            for (int y = 0; y < h; ++y) {
-                float v = std::max(0.0f, (y + 0.5f) * sh / h - 0.5f);
-                int j = int(v);
-                auto row = src + j * sw;
-                auto next = src + std::min(j + 1, sh - 1) * sw;
-                for (int x = 0; x < w; ++x) {
-                    float u = std::max(0.0f, (x + 0.5f) * sw / w - 0.5f);
-                    int i = int(u), right = std::min(i + 1, sw - 1);
-                    float a = row[i] + (row[right] - row[i]) * (u - i);
-                    float b = next[i] + (next[right] - next[i]) * (u - i);
-                    data[(k * h + y) * w + x] = uint8_t(a + (b - a) * (v - j) + 0.5f);
-                }
-            }
-            src += sw * sh;
+        masks.clear();
+        masks.resize(count);
+        columns.resize(w);
+        for (int x = 0; x < w; ++x) {
+            float u = std::max(0.f, (x + .5f) * sw / w - .5f);
+            columns[x] = {int(u), std::min(int(u)+1, sw-1), u-int(u)};
         }
     }
 
     void draw(Surface8& s, int x, int y, int index, bool inverse, bool dimmed = false) const {
-        auto src = data.data() + index * w * h;
+        if (index < 0 || size_t(index) >= masks.size() || w <= 0 || h <= 0) return;
+        auto& mask = masks[index];
+        if (mask.empty()) scaleMask(index, mask);
+        auto src = mask.data();
         for (int j = std::max(0, -y); j < std::min(h, s.height - y); ++j) {
             for (int i = std::max(0, -x); i < std::min(w, s.width - x); ++i) {
                 int a = src[j * w + i];
                 if (a) {
                     if (dimmed) a = (a * 72) >> 8; // Disabled icons use 28% opacity.
-                    s.pixels[(y + j) * s.width + x + i] = inverse ? a : 255 - a;
+                    auto& dst = s.pixels[(y + j) * s.width + x + i];
+                    dst = inverse ? dst + (255 - dst) * a / 255 : dst * (255 - a) / 255;
                 }
+            }
+        }
+    }
+
+private:
+    struct Column { int left, right; float weight; };
+    const uint8_t* source = nullptr;
+    int sourceW = 0, sourceH = 0;
+    std::vector<Column> columns;
+    mutable std::vector<std::vector<uint8_t>> masks;
+
+    void scaleMask(int index, std::vector<uint8_t>& mask) const {
+        auto src = source + size_t(index) * sourceW * sourceH;
+        mask.resize(size_t(w)*h);
+        for (int y = 0; y < h; ++y) {
+            float v = std::max(0.f, (y + .5f) * sourceH / h - .5f);
+            int j = int(v);
+            auto row = src + j * sourceW;
+            auto next = src + std::min(j+1, sourceH-1) * sourceW;
+            for (int x = 0; x < w; ++x) {
+                auto [left, right, weight] = columns[x];
+                float a = row[left] + (row[right]-row[left])*weight;
+                float b = next[left] + (next[right]-next[left])*weight;
+                mask[y*w+x] = uint8_t(a + (b-a)*(v-j) + .5f);
             }
         }
     }
@@ -130,12 +151,14 @@ public:
         nativeLabels.clear();
         layout.resize(w, h);
         layout.ox = layout.oy = 0;
-        if (prepareAtlas) {
-            int side = std::max(1, layout.px(iconUnits));
-            icons.prepare(art::masks, art::Count, 48, 48, side, side);
-            letters.prepare(art::masks + art::Count * 48 * 48, 95, 32, 38,
-                            std::max(1, layout.px(32)), std::max(1, layout.px(38)));
-        }
+        if (prepareAtlas) prepareGlyphs(iconUnits);
+    }
+
+    void prepareGlyphs(int iconUnits) {
+        int side = std::max(1, layout.px(iconUnits));
+        icons.prepare(art::masks, art::Count, 48, 48, side, side);
+        letters.prepare(art::masks + art::Count * 48 * 48, 95, 32, 38,
+                        std::max(1, layout.px(32)), std::max(1, layout.px(38)));
     }
 
     // Draw with another layout until the returned scope ends.
@@ -219,8 +242,8 @@ public:
 
     void floatingCard(Surface8& s, RectI r) const {
         RectI sh = layout.rect({r.x0 + 5, r.y0 + 5, r.x1 + 5, r.y1 + 5});
-        fillRoundedRect(s, sh, layout.px(18), 200);
-        box(s, r, false, 18);
+        fillRoundedRect(s, sh, layout.px(24), 136);
+        box(s, r, false, 24);
     }
 
     void box(Surface8& s, RectI r, bool solid, int cornerUnits = 14) const {
@@ -233,22 +256,32 @@ public:
         }
     }
 
-    void button(Surface8& s, int x, int y, int w, int id, const std::string& txt, bool inverse = false) {
+    void button(Surface8& s, int x, int y, int w, int id, const std::string& txt, bool inverse = false, bool dark = false) {
         addHit({x - w / 2, y - 40, x + w / 2, y + 40}, id);
-        box(s, {x - w / 2 + 6, y - 32, x + w / 2 - 6, y + 32}, inverse, 14);
+        auto bounds = layout.rect({x - w / 2 + 6, y - 33, x + w / 2 - 6, y + 33});
+        int radius = layout.px(19);
+        if (inverse && dark) fillRoundedRect(s, bounds.expanded(layout.px(3)), radius+layout.px(3), 255);
+        fillRoundedRect(s, bounds, radius, inverse ? 0 : 102);
+        if (!inverse) {
+            int edge = std::max(1, layout.px(2));
+            fillRoundedRect(s, bounds.expanded(-edge), radius - edge, 249);
+        }
         label(s, x, y, txt, inverse);
     }
 
     int hintBandHeight() const { return layout.px(128); }
 
     // Keep tips at the top, clear of the toolbar and its panels.
-    void drawTopBubble(Surface8& s, const std::string& text, int dismissAction) {
+    void drawTopBubble(Surface8& s, const std::string& text, int dismissAction, bool bottom = false) {
         if (text.empty()) return;
         int w = layout.span, center = w / 2;
         int tw = measure(text);
         int closeSpace = (dismissAction >= 0) ? 62 : 0;
         int half = std::min(w / 2 - 24, (tw + closeSpace) / 2 + 40);
-        RectI screenR = layout.topRect({center - half, 26, center + half, 102});
+        RectI screenR = bottom
+            ? RectI{layout.x(center - half), s.height - layout.px(110),
+                    layout.x(center + half), s.height - layout.px(34)}
+            : layout.topRect({center - half, 26, center + half, 102});
 
         int rad = layout.px(36);
         int sh = layout.px(4);

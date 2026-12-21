@@ -82,8 +82,13 @@ inline RectI rasterizeInk(Surface8& surf, const Stroke& s, const Camera& cam,
         float rb = strokePointRadius(s, pt, cam.zoom);
         if (i == start) { a = b; ra = rb; continue; }
         if (a.x == b.x && a.y == b.y) continue;
-        dirty.include(surf.drawCapsule(a.x, a.y, ra, b.x, b.y, rb,
-            highlight ? 195 : s.gray, highlight, clip, pencil));
+        // Long strokes can cross a small eraser patch. Reject distant
+        // segments before calculating capsule bounds and scanline spans.
+        const float pad = std::max(ra, rb) + 1;
+        if (!clip || (std::max(a.x, b.x) + pad > clip->x0 && std::min(a.x, b.x) - pad < clip->x1 &&
+                      std::max(a.y, b.y) + pad > clip->y0 && std::min(a.y, b.y) - pad < clip->y1))
+            dirty.include(surf.drawCapsule(a.x, a.y, ra, b.x, b.y, rb,
+                highlight ? 195 : s.gray, highlight, clip, pencil));
         drewSegment = true;
         a = b;
         ra = rb;

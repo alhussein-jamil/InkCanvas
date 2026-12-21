@@ -135,6 +135,12 @@ void InkViewMain(IvHandler handler) {
     handler(kEvtRepaint, 0, 0);
     assert(g_full_calls == 1 && g_partial_calls == 1);
     assert(g_fb_mem[42 * stride + 50] == 255);
+    auto tapHome = [&](int x, int y) {
+        handler(kEvtPointerDown, x, y);
+        handler(kEvtPointerUp, x, y);
+    };
+    tapHome(702, 687);
+    tapHome(981, 84);
     assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
 
     // A reset may arrive as a non-empty inactive single-pointer frame.  A

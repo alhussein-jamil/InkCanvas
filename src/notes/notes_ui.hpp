@@ -3,8 +3,10 @@
 #include "rasterizer.hpp"
 #include <algorithm>
 #include <cmath>
+#include <memory>
 #include <string>
 #include <vector>
+#include <unordered_set>
 
 namespace inkcanvas {
 
@@ -40,6 +42,9 @@ public:
         FingerDrawsToggle,
         WholeErase,
         BrushErase,
+        PressureCurve,
+        TiltResponse,
+        PredictPen,
         // Shapes
         ShapeLine = 140,
         ShapeArrow,
@@ -61,6 +66,9 @@ public:
         LassoDelete,
         LassoDone,
         ClearCanvas,
+        RotateInk,
+        SearchNotes,
+        ApplyWidth,
         // Notebook pages and layers
         DocumentPagePrev = 170,
         DocumentPageNext,
@@ -72,10 +80,17 @@ public:
         DocumentLayerPrev,
         DocumentLayerNext,
         // Leave room between action ranges for rows from long lists.
+        WelcomeDone = 180, Preferences, ShowGuide, ThemePaper, ThemeInk,
+        ZoomLock, Back, AsSVG, AsPNG, WriteExport, ExitHome,
         File = 200,
+        SortNotes = 210, JumpPage, ConfirmDelete,
+        NewFolder = 215, ExitFolder, RenameFolder, MoveSelected, DeleteSelected,
+        ConfirmDeleteKeepNotes, ConfirmDeleteWithNotes, MoveToRoot, FolderPrev, FolderNext,
+        FolderCard = 300,
+        FolderPickRow = 800,
         Note = 1000,
         RenameRow = 1 << 24,
-        DeleteRow = 2 << 24
+        DeleteRow = 1 << 25
     };
 
     enum class Panel {
@@ -95,16 +110,32 @@ public:
         Document
     };
 
+    enum class Screen { Library, Welcome, Settings, Delete, Format, Confirm, MoveFolder };
+    Screen screen = Screen::Library;
+    bool inkTheme = false;
+    bool zoomLocked = false;
+    int format = AsSVG;
+    std::string exportName;
     Panel panel = Panel::None;
     size_t pageNumber = 1, pageCount = 1, layerNumber = 1, layerCount = 1;
     bool layerVisible = true, layerLocked = false;
 
+    struct FolderRow {
+        std::string name;
+        size_t count = 0;
+    };
+
     struct NoteRow {
-        std::string id, title, meta;
+        std::string id, title, folder;
         std::shared_ptr<Surface8> thumb;
     };
     std::vector<NoteRow> notes;
-    std::string confirmDeleteId;
+    std::vector<FolderRow> folderCards;
+    std::vector<std::string> pickerFolders;
+    std::string currentFolder;
+    bool selecting = false;
+    bool selectingFolders = false;
+    std::unordered_set<std::string> selectedIds;
 
     struct FileRow {
         std::string name, path;
@@ -115,7 +146,6 @@ public:
     bool textItem = false;
     bool canUndo = false;
     bool canRedo = false;
-    bool showWhisper = false;
     bool confirmClear = false;
     int page = 0;
 
@@ -127,12 +157,35 @@ public:
     ToolType activeBrush = ToolType::Fineliner;
     ShapeKind activeShape = ShapeKind::Line;
     bool brushErase = false;
+    int pressureCurve = 0;
+    bool useTilt = false;
+    bool predictPen = false;
     bool fingerDraws = false; // Two-finger gestures work either way.
 
     int tool = art::Pen;
     bool hidden = true;
     bool badgeHidden = false;
     std::string hint;
+    std::string search;
+    size_t librarySize = 0;
+    bool alphabetic = false;
+    std::string deletingNote;
+    bool deletingFolders = false;
+    size_t deletingFolderNoteCount = 0;
+    bool canDeleteFolderContents = true;
+    int folderPage = 0;
+    static constexpr int folderPageSize = 6;
+
+    int folderPageCount() const {
+        return (int(folderCards.size()) + folderPageSize - 1) / folderPageSize;
+    }
+
+    int pageCountForScreen() const {
+        if (panel == Panel::Images) return (int(files.size()) + pageSize - 1) / pageSize;
+        if (screen == Screen::MoveFolder) return (int(pickerFolders.size()) + pageSize - 1) / pageSize;
+        if (screen == Screen::Library) return (int(notes.size()) + notesPageSize - 1) / notesPageSize;
+        return (int(files.size()) + pageSize - 1) / pageSize;
+    }
 
     // The tool button sits on either side edge; badgeY is its center as a fraction of the height.
     // The toolbar opens as a column on the same edge, clear of the reader's top and bottom swipes.
@@ -166,6 +219,8 @@ public:
         if (action >= DeleteRow) return "Delete note";
         if (action >= RenameRow) return "Rename note";
         if (action >= Note)      return "Open note";
+        if (action >= FolderPickRow && action < Note) return "Move here";
+        if (action >= FolderCard && action < FolderPickRow) return "Open folder";
         switch (action) {
             case art::Pen:          return "Brushes, shades and width";
             case art::Erase:        return "Choose an eraser";
@@ -175,7 +230,7 @@ public:
             case art::Redo:         return "Redo (tap with three fingers)";
             case art::Zoom:         return "Zoom & pan";
             case art::Gear:         return "Paper & settings";
-            case art::Menu:         return "Notes";
+            case art::Menu:         return "Home";
             case Hide:              return "Hide toolbar";
             case CornerToggle:      return "Show toolbar";
             case BrushFineliner:    return "Pen";
@@ -194,6 +249,7 @@ public:
             case AddText:           return "Insert text";
             case AddImage:          return "Insert image";
             case SelectItem:        return "Select and move items";
+            case ZoomLock:          return "Lock pinch zoom";
             case Smaller:           return "Zoom out";
             case Actual:            return "Reset zoom to 100%";
             case Larger:            return "Zoom in";
@@ -202,13 +258,27 @@ public:
             case FingerDrawsToggle: return "Toggle finger drawing";
             case Guide:             return "Gesture guide";
             case Refresh:           return "Refresh the screen";
-            case Export:            return "Export PDF, SVG and PNG";
+            case Export:            return "Export SVG or PNG";
             case Leave:             return "Save and exit";
             case New:               return "New note";
+            case NewFolder:         return "New folder";
+            case ExitFolder:        return "All notes";
+            case RenameFolder:      return "Rename folder";
+            case MoveSelected:      return "Move to folder";
+            case DeleteSelected:    return "Delete";
+            case MoveToRoot:        return "Move to Home";
+            case FolderPrev:        return "Previous folders";
+            case FolderNext:        return "Next folders";
+            case SortNotes:         return "Sort notes";
+            case SearchNotes:       return "Search notes";
+            case Preferences:       return "Settings";
+            case ExitHome:          return "Exit";
             case Cancel:            return "Cancel";
             case Remove:            return "Delete item";
             case EditText:          return "Edit text";
             case Accept:            return "Place item";
+            case ApplyWidth:        return "Apply current pen width";
+            case RotateInk:         return "Rotate ink 90 degrees";
             case LassoDup:          return "Duplicate selection";
             case LassoDelete:       return "Delete selection";
             case LassoDone:         return "Done";
@@ -229,7 +299,7 @@ public:
     static bool columnPanel(Panel p) { return p == Panel::Lasso || p == Panel::Pick || p == Panel::Place; }
 
     int columnCount(Panel p) const {
-        if (p == Panel::Lasso) return 3;
+        if (p == Panel::Lasso) return 5;
         if (p == Panel::Pick) return 2;
         if (p == Panel::Place) return 2 + (existing ? 1 : 0) + (textItem ? 1 : 0);
         return kDockCount;
@@ -269,9 +339,8 @@ public:
             case Panel::Eraser:      return {266, 148};
             case Panel::Shapes:      return {432, 124};
             case Panel::Insert:      return {154, 124};
-            case Panel::Scale:       return {350, 124};
-            case Panel::Settings:    return {500, 396};
-            case Panel::Menu:        return {486, notesDepth()};
+            case Panel::Scale:       return {406, 124};
+            case Panel::Settings:    return {500, 490};
             case Panel::Images:      return {500, imagesDepth()};
             case Panel::ConfirmExit: return {320, 204};
             case Panel::Document:    return {470, 302};
@@ -299,6 +368,7 @@ public:
 
     // Everything the UI covers for panel p: the toolbar and panel, or the tool button.
     RectI chromeRect(Panel p) const {
+        if (p == Panel::Menu) return {0, 0, layout.width, layout.height};
         if (hidden) return badgeHidden ? RectI{} : badgeRect().expanded(14).clipped(layout.width, layout.height);
         RectI r = dockRect(p);
         r.include(panelRect(p));
@@ -336,11 +406,6 @@ public:
     static int listDepth(size_t count, int header, int row) {
         return header + row * std::clamp(int(count), 1, pageSize) + (count > pageSize ? 104 : 0);
     }
-    int notesDepth() const {
-        int visible = std::clamp(int(notes.size()) - page * notesPageSize, 1, notesPageSize);
-        int rows = (visible + 2) / 3;
-        return 134 + rows * 316 + (int(notes.size()) > notesPageSize ? 92 : 16);
-    }
     int imagesDepth() const { return listDepth(files.size(), 176, 104); }
 
     RectI widthArea() const {
@@ -349,13 +414,17 @@ public:
     }
 
     void draw(Surface8& s, float zoom, TemplateType paper, const std::string& name) {
-        beginFrame(s.width, s.height, !hidden || !badgeHidden || !hint.empty() || showWhisper, 54);
-        if (showWhisper && hint.empty()) drawWhisper(s);
+        beginFrame(s.width, s.height, panel != Panel::Menu && (!hidden || !badgeHidden || !hint.empty()), 54);
+        if (panel == Panel::Menu) {
+            drawHome(s, name);
+            if (!hint.empty()) drawHint(s);
+            return;
+        }
         if (hidden) {
             if (!badgeHidden) drawBadge(s);
         } else {
             drawColumn(s, zoom);
-            drawPanel(s, paper, name);
+            drawPanel(s, paper);
         }
         if (!hint.empty()) drawHint(s);
     }
@@ -454,16 +523,6 @@ public:
     }
 
 private:
-    void drawWhisper(Surface8& s) {
-        std::string msg = "Pan or pinch with two fingers; tap with two to undo. Tap the tool button for tools.";
-        int cx = layout.span / 2 - measure(msg) / 2;
-        for (auto ch : msg) {
-            int i = glyph(ch);
-            letters.draw(s, layout.x(cx), layout.y(-64), i, false, true);
-            cx += art::advance[i];
-        }
-    }
-
     // The collapsed toolbar: one button drawn in its own badgeSize square.
     void drawBadge(Surface8& s) {
         RectI br = badgeRect();
@@ -513,6 +572,11 @@ private:
                 seg(s, cx + 18, cy + 18, cx - 6,  cy + 18, 2.4f, fg);
                 seg(s, cx - 6,  cy + 18, cx - 6,  cy - 4,  2.4f, fg);
             });
+            slot(ApplyWidth, false, [&](int x, int y, bool) {
+                for (int i = -1; i <= 1; ++i)
+                    seg(s, x - 18, y + 13*i, x + 18, y + 13*i, 3.f + 1.5f*i, 0);
+            });
+            iconSlot(art::Refresh, RotateInk);
             iconSlot(art::Trash, LassoDelete);
             iconSlot(art::Check, LassoDone, true);
             return;
@@ -542,7 +606,7 @@ private:
             art::Redo,
             art::Zoom,
             art::Gear,
-            art::Menu, // Notes
+            art::Menu, // Home
             art::Down  // Collapse; drawn as an arrow toward the tool button
         };
         for (int i = 0; i < kDockCount; ++i) {
@@ -556,8 +620,7 @@ private:
                         (icon == art::Circle && panel == Panel::Shapes) ||
                         (icon == art::Plus && (panel == Panel::Insert || panel == Panel::Images)) ||
                         (icon == art::Zoom && panel == Panel::Scale) ||
-                        (icon == art::Gear && panel == Panel::Settings) ||
-                        (icon == art::Menu && panel == Panel::Menu);
+                        (icon == art::Gear && panel == Panel::Settings);
             bool selected = (icon == art::Pen && tool == art::Pen) ||
                             (icon == art::Erase && tool == art::Erase) ||
                             (icon == art::Circle && tool == art::Line) ||
@@ -565,7 +628,16 @@ private:
                             open;
             int act = (icon == art::Down) ? int(Hide) : (icon == art::Select ? int(SelectItem) : icon);
             slot(act, selected, [&](int cx, int cy, bool inv) {
-                if (icon == art::Zoom) {
+                if (icon == art::Menu) {
+                    int color = inv ? 255 : 0;
+                    for (int d : {-1,1}) {
+                        seg(s, cx, cy-22, cx+24*d, cy-2, 2.5f, color);
+                        seg(s, cx+18*d, cy-6, cx+18*d, cy+20, 2.5f, color);
+                        seg(s, cx+18*d, cy+20, cx+6*d, cy+20, 2.5f, color);
+                        seg(s, cx+6*d, cy+20, cx+6*d, cy+4, 2.5f, color);
+                    }
+                    seg(s, cx-6, cy+4, cx+6, cy+4, 2.5f, color);
+                } else if (icon == art::Zoom) {
                     label(s, cx, cy, std::to_string(int(std::round(zoom * 100))) + "%", inv);
                 } else if (icon == art::Pen && !open) {
                     drawBrushGlyph(s, cx, cy, activeBrush, inv);
@@ -604,16 +676,635 @@ private:
         seg(s, rx, ry, tx, ty, 2.6f, fg);
     }
 
-    void drawPanel(Surface8& s, TemplateType paper, const std::string& name) {
+    MaskAtlas headings;
+
+    static int headingWidth(const std::string& text) {
+        int w = 0;
+        for (unsigned char ch : text) w += (art::advance[glyph(ch)] * 7 + 2) / 4;
+        return w;
+    }
+
+    void heading(Surface8& s, int x, int y, const std::string& text) {
+        headings.prepare(art::masks + art::Count * 48 * 48, 95, 32, 38, layout.px(56), layout.px(67));
+        for (auto ch : text) {
+            int i = glyph(ch);
+            headings.draw(s, layout.x(x), layout.y(y - 28), i, inkTheme);
+            x += (art::advance[i] * 7 + 2) / 4;
+        }
+    }
+
+    void wordmark(Surface8& s, int x, int y) {
+        // A looping pen stroke draws the mark at the same scale as the heading.
+        int color = inkTheme ? 255 : 0;
+        for (int i = 0; i < 80; ++i) {
+            auto point = [&](int n) {
+                float t = n / 80.f;
+                return Vec2{x + 125*t + 23*std::sin(t*12.56f), y + 25*std::cos(t*12.56f) - 25*t};
+            };
+            auto a = point(i), b = point(i+1);
+            seg(s, a.x, a.y, b.x, b.y, 1.5f + 4*std::sin(i*.039f), color);
+        }
+    }
+
+    void homeIcon(Surface8& s, int x, int y, int id, int icon) {
+        addHit({x - 44, y - 42, x + 44, y + 42}, id);
+        stamp(s, x, y, icon, inkTheme);
+    }
+
+    void drawFolderGlyph(Surface8& s, int cx, int cy, int hw, int hh, uint8_t fg, float lw = 2.2f) const {
+        const int x0 = cx - hw, x1 = cx + hw;
+        const int y0 = cy - hh, y1 = cy + hh;
+        const int tabH = std::max(4, hh / 3);
+        const int tabW = std::max(6, (hw * 4) / 5);
+        const int slant = std::max(2, tabH / 2);
+        seg(s, x0, y0, x0 + tabW, y0, lw, fg);
+        seg(s, x0 + tabW, y0, x0 + tabW + slant, y0 + tabH, lw, fg);
+        seg(s, x0 + tabW + slant, y0 + tabH, x1, y0 + tabH, lw, fg);
+        seg(s, x1, y0 + tabH, x1, y1, lw, fg);
+        seg(s, x1, y1, x0, y1, lw, fg);
+        seg(s, x0, y1, x0, y0, lw, fg);
+    }
+
+    void drawCheckbox(Surface8& s, int cx, int cy, bool checked, uint8_t fg, uint8_t bg, int half = 14) const {
+        RectI r = layout.rect({cx - half, cy - half, cx + half, cy + half});
+        int rad = layout.px(6);
+        fillRoundedRect(s, r, rad, fg);
+        if (!checked) {
+            int border = std::max(1, layout.px(2));
+            fillRoundedRect(s, r.expanded(-border), std::max(0, rad - border), bg);
+        } else {
+            seg(s, cx - 7, cy + 1, cx - 2, cy + 6, 2.7f, bg);
+            seg(s, cx - 2, cy + 6, cx + 8, cy - 6, 2.7f, bg);
+        }
+    }
+
+    static bool hasNonAscii(const std::string& text) {
+        return std::any_of(text.begin(), text.end(), [](unsigned char ch) { return ch >= 128; });
+    }
+
+    void fittedLabel(Surface8& s, int left, int right, int y, const std::string& value,
+                     bool inverse = false, bool centered = false) {
+        if (nativeText && hasNonAscii(value)) {
+            addLabel({left, y - 26, right, y + 26}, value, inverse);
+            return;
+        }
+        int width = right - left;
+        if (width <= 0) return;
+        if (measure(value) <= width) {
+            labelLeft(s, centered ? (left + right - measure(value)) / 2 : left, y, value, inverse);
+            return;
+        }
+        // Keep the extension or the distinguishing end of a long title.
+        size_t tail = value.size();
+        int remaining = width - measure("...");
+        while (tail && value.size() - tail < 6 && remaining > width / 2)
+            remaining -= art::advance[glyph(value[--tail])];
+        size_t prefix = 0;
+        while (prefix < tail && (remaining -= art::advance[glyph(value[prefix])]) >= 0) ++prefix;
+        labelLeft(s, left, y, value.substr(0, prefix) + "..." + value.substr(tail), inverse);
+    }
+
+    void field(Surface8& s, int x, int y, int width, int action, const std::string& value) {
+        button(s, x, y, width, action, "");
+        fittedLabel(s, x - width / 2 + 24, x + width / 2 - 24, y, value, false, true);
+    }
+
+    void pageControls(Surface8& s, int y) {
+        int count = pageCountForScreen();
+        if (count < 2) return;
+        auto arrow = [&](int x, int direction, int action) {
+            int color = inkTheme ? 255 : 0;
+            addHit({x - 70, y - 50, x + 70, y + 50}, action);
+            for (int dy : {-19, 19}) seg(s, x + 9 * direction, y, x - 10 * direction, y + dy, 3, color);
+        };
+        if (page) arrow(366, -1, Previous);
+        if (page + 1 < count) arrow(974, 1, Next);
+        button(s, 670, y, 360, JumpPage, std::to_string(page + 1) + "  /  " + std::to_string(count));
+    }
+
+    void drawHeaderTitle(Surface8& s, int x, int maxRight, int y, const std::string& value) {
+        if ((!nativeText || !hasNonAscii(value)) && headingWidth(value) <= maxRight - x) {
+            heading(s, x, y, value);
+        } else {
+            fittedLabel(s, x, maxRight, y, value, inkTheme, false);
+        }
+    }
+
+    void drawHome(Surface8& s, const std::string& name) {
+        auto home = layout;
+        home.scale = std::min(s.width / 1340.f, s.height / 1340.f);
+        home.span = 1340;
+        home = home.anchored(670, 0, s.width / 2, 0);
+        auto scope = withLayout(home);
+        prepareGlyphs(54);
+
+        const int vh = int(std::floor(s.height / home.scale));
+        const int c = 670, left = 72, right = 1268, top = 80;
+        const uint8_t bg = inkTheme ? 24 : 255;
+        const uint8_t fg = inkTheme ? 255 : 0;
+        const uint8_t cardBg = inkTheme ? 40 : 255;
+        const uint8_t ruleShade = inkTheme ? 165 : 190;
+        const uint8_t subRuleShade = inkTheme ? 96 : 215;
+
+        s.clear(bg);
+
+        auto text = [&](int y, const std::string& str) { label(s, c, y, str, inkTheme); };
+        auto title = [&](int y, const std::string& str) {
+            heading(s, c - headingWidth(str) / 2, y, str);
+        };
+        auto choice = [&](int y, int id, const std::string& caption, bool active = false) {
+            button(s, c, y, 860, id, caption, active, inkTheme);
+            if (active) stamp(s, 300, y, id == WriteExport || id == WelcomeDone ? art::Pen : art::Check, true);
+        };
+        auto headerBack = [&](int id, bool isClose) {
+            const int bx = left + 36;
+            addHit({bx - 44, top - 42, bx + 44, top + 42}, id);
+            if (isClose) {
+                stamp(s, bx, top, art::Close, inkTheme);
+            } else {
+                seg(s, bx - 16, top, bx + 18, top, 2.5f, fg);
+                seg(s, bx - 16, top, bx - 3, top - 13, 2.5f, fg);
+                seg(s, bx - 16, top, bx - 3, top + 13, 2.5f, fg);
+            }
+        };
+        auto drawNewButton = [&](int ix) {
+            RectI plusTile{ix - 34, top - 30, ix + 34, top + 30};
+            fillRoundedRect(s, layout.rect(plusTile), layout.px(14), fg);
+            seg(s, ix - 13, top, ix + 13, top, 2.8f, bg);
+            seg(s, ix, top - 13, ix, top + 13, 2.8f, bg);
+            addHit({ix - 44, top - 42, ix + 44, top + 42}, New);
+        };
+        auto drawNewFolderButton = [&](int ix) {
+            drawFolderGlyph(s, ix, top, 22, 17, fg, 2.3f);
+            seg(s, ix - 7, top + 3, ix + 7, top + 3, 2.2f, fg);
+            seg(s, ix, top - 4, ix, top + 10, 2.2f, fg);
+            addHit({ix - 44, top - 42, ix + 44, top + 42}, NewFolder);
+        };
+        auto drawMoveButton = [&](int ix) {
+            drawFolderGlyph(s, ix, top, 22, 17, fg, 2.3f);
+            seg(s, ix - 8, top + 3, ix + 8, top + 3, 2.2f, fg);
+            seg(s, ix + 8, top + 3, ix + 2, top - 3, 2.2f, fg);
+            seg(s, ix + 8, top + 3, ix + 2, top + 9, 2.2f, fg);
+            addHit({ix - 44, top - 42, ix + 44, top + 42}, MoveSelected);
+        };
+        auto drawSearchButton = [&](int ix) {
+            if (search.empty()) {
+                addHit({ix - 44, top - 42, ix + 44, top + 42}, SearchNotes);
+                s.fillCircle(float(layout.x(ix - 4)), float(layout.y(top - 4)), float(layout.px(17)), fg);
+                s.fillCircle(float(layout.x(ix - 4)), float(layout.y(top - 4)), float(layout.px(13)), bg);
+                seg(s, ix + 7, top + 7, ix + 18, top + 18, 2.6f, fg);
+            } else {
+                homeIcon(s, ix, top, SearchNotes, art::Close);
+            }
+        };
+        auto drawSortButton = [&](int ix) {
+            RectI tile{ix - 34, top - 30, ix + 34, top + 30};
+            if (alphabetic) fillRoundedRect(s, layout.rect(tile), layout.px(14), fg);
+            uint8_t bar = alphabetic ? bg : fg;
+            for (int i = 0; i < 3; ++i) {
+                int wBar = alphabetic ? (16 + i * 9) : (34 - i * 9);
+                seg(s, ix - 17, top - 11 + i * 11, ix - 17 + wBar, top - 11 + i * 11, 2.5f, bar);
+            }
+            addHit({ix - 44, top - 42, ix + 44, top + 42}, SortNotes);
+        };
+
+        // Top header bar
+        if (screen == Screen::Library && selecting) {
+            headerBack(Back, true);
+            std::string selTitle = std::to_string(selectedIds.size()) + " selected";
+            int ix = 1224;
+            if (!selectingFolders) {
+                if (selectedIds.size() < librarySize) {
+                    homeIcon(s, ix, top, DeleteSelected, art::Trash);
+                    ix -= 96;
+                }
+                drawMoveButton(ix);
+                ix -= 96;
+            } else {
+                homeIcon(s, ix, top, DeleteSelected, art::Trash);
+                ix -= 96;
+                if (selectedIds.size() == 1) {
+                    homeIcon(s, ix, top, RenameFolder, art::Pen);
+                    ix -= 96;
+                }
+            }
+            drawHeaderTitle(s, left + 96, ix + 28, top, selTitle);
+        } else if (screen == Screen::Library && !currentFolder.empty()) {
+            headerBack(ExitFolder, false);
+            int ix = 1224;
+            homeIcon(s, ix, top, ExitHome, art::Exit);
+            ix -= 96;
+            homeIcon(s, ix, top, Preferences, art::Gear);
+            ix -= 96;
+            if (!notes.empty() || !search.empty()) {
+                drawSearchButton(ix);
+                ix -= 96;
+            }
+            if (notes.size() > 1) {
+                drawSortButton(ix);
+                ix -= 96;
+            }
+            homeIcon(s, ix, top, RenameFolder, art::Pen);
+            ix -= 96;
+            drawNewButton(ix);
+            drawHeaderTitle(s, left + 96, ix - 68, top, currentFolder);
+        } else if (screen == Screen::MoveFolder) {
+            headerBack(Back, true);
+            std::string moveTitle = selectedIds.size() == 1
+                ? std::string("Move note")
+                : ("Move " + std::to_string(selectedIds.size()) + " notes");
+            drawHeaderTitle(s, left + 96, right - 24, top, moveTitle);
+        } else {
+            wordmark(s, left, top + 6);
+            heading(s, left + 150, top, "InkCanvas");
+            if (screen == Screen::Library) {
+                int ix = 1224;
+                homeIcon(s, ix, top, ExitHome, art::Exit);
+                ix -= 96;
+                homeIcon(s, ix, top, Preferences, art::Gear);
+                ix -= 96;
+                if (librarySize || !search.empty()) {
+                    drawSearchButton(ix);
+                    ix -= 96;
+                }
+                if (notes.size() > 1) {
+                    drawSortButton(ix);
+                    ix -= 96;
+                }
+                drawNewFolderButton(ix);
+                ix -= 96;
+                drawNewButton(ix);
+            } else if (screen != Screen::Welcome && screen != Screen::Delete) {
+                homeIcon(s, 1224, top, Back, art::Close);
+            }
+        }
+
+        // Hairline header rule
+        fill(s, {left, top + 56, right, top + 58}, ruleShade);
+
+        switch (screen) {
+        case Screen::Welcome:
+            title(top + 140, "Quick guide");
+            for (int i = 0; i < 3; ++i) {
+                int y = top + 240 + i * 100;
+                static constexpr int icon[] = {art::Pen, art::Move, art::Save};
+                static constexpr const char* tips[] = {
+                    "Draw with the pen.",
+                    "Pan with two fingers. Pinch to zoom.",
+                    "Notes save automatically."
+                };
+                stamp(s, 274, y, icon[i], inkTheme);
+                labelLeft(s, 344, y, tips[i], inkTheme);
+            }
+            choice(top + 576, WelcomeDone, "My notes", true);
+            return;
+        case Screen::Settings:
+            title(top + 140, "Home theme");
+            choice(top + 240, ThemePaper, "Paper", !inkTheme);
+            choice(top + 344, ThemeInk, "Ink", inkTheme);
+            fill(s, {c - 430, top + 430, c + 430, top + 432}, subRuleShade);
+            choice(top + 506, ShowGuide, "Quick guide");
+            return;
+        case Screen::Format:
+            title(top + 140, "Export");
+            choice(top + 250, AsSVG, "SVG     Current page");
+            choice(top + 354, AsPNG, "PNG     Visible area");
+            return;
+        case Screen::Confirm:
+            title(top + 140, "Export to InkCanvas");
+            fittedLabel(s, 150, 1190, top + 230, exportName, inkTheme, true);
+            choice(top + 340, WriteExport, "Export", true);
+            return;
+        case Screen::MoveFolder: {
+            bool showMoveToRoot = !currentFolder.empty();
+            if (!showMoveToRoot) {
+                for (const auto& row : notes) {
+                    if (!row.folder.empty() && selectedIds.count(row.id)) {
+                        showMoveToRoot = true;
+                        break;
+                    }
+                }
+            }
+            int actionY = top + 122;
+            if (showMoveToRoot) {
+                button(s, 450, actionY, 410, NewFolder, "New folder", false, inkTheme);
+                button(s, 890, actionY, 410, MoveToRoot, "Move to Home", false, inkTheme);
+            } else {
+                button(s, c, actionY, 420, NewFolder, "New folder", false, inkTheme);
+            }
+            fill(s, {left, top + 186, right, top + 188}, subRuleShade);
+            if (pickerFolders.empty()) {
+                text(top + 280, "No other folders");
+                return;
+            }
+            int rowStart = top + 250;
+            for (int i = 0; i < pageSize; ++i) {
+                int idx = page * pageSize + i;
+                if (idx >= int(pickerFolders.size())) break;
+                int ry = rowStart + i * 96;
+                button(s, c, ry, 860, FolderPickRow + i, "", false, inkTheme);
+                drawFolderGlyph(s, c - 388, ry, 16, 12, 0, 2.0f);
+                fittedLabel(s, c - 352, c + 402, ry, pickerFolders[idx], false, false);
+            }
+            pageControls(s, vh - 86);
+            return;
+        }
+        case Screen::Delete:
+            if (deletingFolders) {
+                int subY = top + 230;
+                int btnBase = top + 340;
+                if (selectedIds.size() == 1) {
+                    const std::string& fname = *selectedIds.begin();
+                    std::string fullTitle = "Delete \"" + fname + "\"?";
+                    if ((!nativeText || !hasNonAscii(fname)) && headingWidth(fullTitle) <= 1120) {
+                        title(top + 140, fullTitle);
+                    } else {
+                        title(top + 140, "Delete folder?");
+                        fittedLabel(s, 130, 1210, top + 206, fname, inkTheme, true);
+                        subY = top + 258;
+                        btnBase = top + 360;
+                    }
+                } else {
+                    title(top + 140, "Delete " + std::to_string(selectedIds.size()) + " folders?");
+                }
+                if (deletingFolderNoteCount > 0) {
+                    text(subY, std::to_string(deletingFolderNoteCount) +
+                               (deletingFolderNoteCount == 1 ? " note inside." : " notes inside."));
+                    button(s, c, btnBase, 620, ConfirmDeleteKeepNotes, "Keep notes (move to Home)", true, inkTheme);
+                    if (canDeleteFolderContents) {
+                        button(s, c, btnBase + 108, 620, ConfirmDeleteWithNotes, "Delete folder and notes", false, inkTheme);
+                        button(s, c, btnBase + 216, 620, Back, "Cancel", false, inkTheme);
+                    } else {
+                        text(btnBase + 108, "At least one note must remain.");
+                        button(s, c, btnBase + 188, 620, Back, "Cancel", false, inkTheme);
+                    }
+                } else {
+                    text(top + 224, selectedIds.size() == 1 ? "Empty folder." : "Empty folders.");
+                    button(s, 450, top + 336, 380, Back, "Cancel", false, inkTheme);
+                    button(s, 890, top + 336, 380, ConfirmDeleteKeepNotes, "Delete", true, inkTheme);
+                }
+                return;
+            }
+            if (selecting && !selectedIds.empty()) {
+                title(top + 140, "Delete " + std::to_string(selectedIds.size()) +
+                                 (selectedIds.size() == 1 ? " note?" : " notes?"));
+                text(top + 230, "This cannot be undone.");
+                button(s, 450, top + 342, 380, Back, "Cancel", false, inkTheme);
+                button(s, 890, top + 342, 380, ConfirmDelete, "Delete", true, inkTheme);
+                return;
+            }
+            title(top + 140, "Delete this note?");
+            if (!deletingNote.empty()) {
+                for (const auto& note : notes) {
+                    if (note.id != deletingNote) continue;
+                    fittedLabel(s, 130, 1210, top + 224, note.title, inkTheme, true);
+                    break;
+                }
+            }
+            text(top + 296, "This cannot be undone.");
+            button(s, 450, top + 408, 380, Back, "Cancel", false, inkTheme);
+            button(s, 890, top + 408, 380, ConfirmDelete, "Delete", true, inkTheme);
+            return;
+        case Screen::Library:
+            break;
+        }
+
+        // Library body
+        const bool showFolders = currentFolder.empty() && search.empty() && !folderCards.empty();
+        if (!librarySize && notes.empty() && !showFolders) {
+            drawEmptyLibrary(s, c, vh);
+            return;
+        }
+
+        int curY = top + 84; // 164
+        if (showFolders) {
+            const int fPages = folderPageCount();
+            const int fPage = std::clamp(folderPage, 0, std::max(0, fPages - 1));
+            const int fStart = fPage * folderPageSize;
+            const int fVisible = std::min(folderPageSize, int(folderCards.size()) - fStart);
+
+            labelLeft(s, left, curY, "Folders", inkTheme);
+            if (fPages > 1) {
+                auto miniArrow = [&](int x, int dir, int act) {
+                    addHit({x - 26, curY - 22, x + 26, curY + 22}, act);
+                    for (int dy : {-10, 10})
+                        seg(s, x + 5 * dir, curY, x - 5 * dir, curY + dy, 2.2f, fg);
+                };
+                if (fPage > 0) miniArrow(1082, -1, FolderPrev);
+                label(s, 1162, curY, std::to_string(fPage + 1) + "/" + std::to_string(fPages), inkTheme);
+                if (fPage + 1 < fPages) miniArrow(1242, 1, FolderNext);
+            }
+
+            const int fGapX = 24, fGapY = 16, fCardH = 82;
+            const int fCardW = (right - left - fGapX * 2) / 3; // 382
+            const int fGridTop = curY + 34; // 198
+            const int fRows = (fVisible + 2) / 3;
+            for (int i = 0; i < fVisible; ++i) {
+                int idx = fStart + i;
+                const auto& f = folderCards[idx];
+                int col = i % 3, rIdx = i / 3;
+                int x0 = left + col * (fCardW + fGapX);
+                int y0 = fGridTop + rIdx * (fCardH + fGapY);
+                RectI card{x0, y0, x0 + fCardW, y0 + fCardH};
+                int midY = y0 + fCardH / 2;
+
+                bool isSel = selectingFolders && selectedIds.count(f.name);
+                RectI edge = layout.rect(card);
+                int rad = layout.px(14);
+                int borderPx = std::max(1, layout.px(isSel ? 5 : 2));
+                uint8_t borderCol = isSel ? fg : (inkTheme ? 140 : 120);
+                fillRoundedRect(s, edge, rad, borderCol);
+                fillRoundedRect(s, edge.expanded(-borderPx), std::max(0, rad - borderPx), cardBg);
+
+                int textLeft = x0 + 74;
+                if (selectingFolders) {
+                    drawCheckbox(s, x0 + 36, midY, isSel, fg, cardBg, 13);
+                    drawFolderGlyph(s, x0 + 80, midY, 15, 11, fg, 2.0f);
+                    textLeft = x0 + 110;
+                } else {
+                    drawFolderGlyph(s, x0 + 40, midY, 16, 12, fg, 2.0f);
+                }
+
+                std::string countStr = std::to_string(f.count);
+                labelRight(s, x0 + fCardW - 22, midY, countStr, inkTheme);
+                int textRight = x0 + fCardW - 38 - measure(countStr);
+                fittedLabel(s, textLeft, textRight, midY, f.name, inkTheme, false);
+
+                addHit(card, FolderCard + idx);
+            }
+
+            curY = fGridTop + fRows * fCardH + (fRows - 1) * fGapY + 20;
+            fill(s, {left, curY, right, curY + 2}, subRuleShade);
+            curY += 32;
+        }
+
+        // Notes section header
+        std::string count = std::to_string(notes.size()) + (notes.size() == 1 ? " note" : " notes");
+        if (search.empty()) {
+            labelLeft(s, left, curY, count, inkTheme);
+        } else {
+            std::string matchLabel = count + " matching";
+            labelLeft(s, left, curY, matchLabel, inkTheme);
+            fittedLabel(s, left + measure(matchLabel) + 28, right, curY, search, inkTheme, false);
+        }
+
+        if (notes.empty()) {
+            int msgY = std::min(vh / 2, curY + 240);
+            if (!search.empty()) {
+                title(msgY, "No matches");
+                text(msgY + 74, "Clear the search to view all notes.");
+            } else {
+                text(msgY, currentFolder.empty() ? "No notes here yet." : "This folder is empty.");
+            }
+            return;
+        }
+
+        const int gridTop = curY + 34;
+        const int pageY = vh - 76;
+        drawCards(s, name, gridTop, pageY, showFolders, left, right);
+        pageControls(s, pageY);
+    }
+
+    void drawEmptyLibrary(Surface8& s, int c, int vh) {
+        uint8_t color = inkTheme ? 255 : 0;
+        int midY = std::min((vh + 138) / 2, 720);
+        int topEdge = midY - 110;
+        int botEdge = midY + 94;
+        // Open sketchbook with a stitched fold and a line of handwriting.
+        for (int d : {-1, 1}) {
+            int x = c + 162 * d;
+            seg(s, c, topEdge + 23, x, topEdge, 3, color);
+            seg(s, x, topEdge, x, botEdge, 3, color);
+            seg(s, x, botEdge, c, botEdge + 23, 3, color);
+            seg(s, c, botEdge + 36, x + 12 * d, botEdge + 12, 2, color);
+            seg(s, x + 12 * d, botEdge + 12, x + 12 * d, topEdge + 14, 2, color);
+        }
+        for (int y = topEdge + 26; y < botEdge + 16; y += 21) seg(s, c, y, c, y + 10, 2, color);
+        wordmark(s, c - 143, midY - 15);
+        for (int i = 0; i < 3; ++i)
+            seg(s, c + 26, midY - 41 + i * 40, c + 134 - 16 * i, midY - 56 + i * 40, 2, color);
+        label(s, c, botEdge + 96, "Tap + to create a note.", inkTheme);
+    }
+
+    void drawCards(Surface8& s, const std::string& name, int gridTop, int pageY,
+                   bool alignToFolderGrid, int left, int right) {
+        const int columns = alignToFolderGrid ? 3 : std::clamp(int(notes.size()), 1, 3);
+        const int gapX = (columns == 3) ? 24 : 28;
+        const int cardW = (columns == 3) ? (right - left - gapX * 2) / 3 : 482;
+        const int gridLeft = alignToFolderGrid
+            ? left
+            : (670 - (cardW * columns + gapX * (columns - 1)) / 2);
+
+        const int bottomLimit = (pageCountForScreen() > 1) ? (pageY - 58) : (pageY + 32);
+        const int availH = bottomLimit - gridTop;
+        const int gapY = 24;
+        const int layoutRows = (int(notes.size()) > columns) ? 2 : 1;
+        const int cardH = (layoutRows == 2)
+            ? std::clamp((availH - gapY) / 2, 220, 460)
+            : std::clamp(availH, 260, 500);
+
+        const bool canDelete = librarySize > 1;
+        const bool noteSelecting = selecting && !selectingFolders;
+        const uint8_t fg = inkTheme ? 255 : 0;
+        const uint8_t borderNormal = inkTheme ? 155 : 138;
+
+        for (int i = 0; i < notesPageSize; ++i) {
+            int index = page * notesPageSize + i;
+            if (index >= int(notes.size())) break;
+            const auto& row = notes[index];
+            bool isActive = (row.id == name);
+            bool isSel = noteSelecting && selectedIds.count(row.id);
+
+            int col = i % columns, rIdx = i / columns;
+            int x0 = gridLeft + col * (cardW + gapX);
+            int yCard = gridTop + rIdx * (cardH + gapY);
+            RectI card{x0, yCard, x0 + cardW, yCard + cardH};
+
+            const int footerH = 72;
+            int footer = yCard + cardH - footerH;
+            int fy = footer + footerH / 2;
+
+            RectI edge = layout.rect(card);
+            int radius = layout.px(16);
+            int borderUnits = isSel ? 5 : (isActive && !selecting ? 4 : 2);
+            int inset = std::max(1, layout.px(borderUnits));
+            uint8_t borderCol = (isSel || (isActive && !selecting)) ? fg : borderNormal;
+            fillRoundedRect(s, edge, radius, borderCol);
+            fillRoundedRect(s, edge.expanded(-inset), std::max(0, radius - inset), 255);
+
+            // Subtle sketchbook spine hairline along the left margin
+            fill(s, {x0 + 16, yCard + borderUnits, x0 + (isActive && !selecting ? 21 : 18), footer},
+                 isActive && !selecting ? 0 : 220);
+
+            // Centered thumbnail preview preserving portrait aspect
+            int thumbAvailH = std::max(40, (footer - 14) - (yCard + 14));
+            int thumbAvailW = std::max(40, cardW - 44);
+            int thumbW = std::min(thumbAvailW, (thumbAvailH * 3) / 4);
+            int thumbMidX = x0 + cardW / 2 + 5;
+            RectI thumbBox{thumbMidX - thumbW / 2, yCard + 14, thumbMidX + thumbW / 2, footer - 14};
+            if (row.thumb && !row.thumb->pixels.empty()) {
+                blitThumb(s, *row.thumb, thumbBox);
+            } else {
+                Camera cam;
+                cam.zoom = 0.35f * layout.scale;
+                s.drawTemplate(TemplateType::DotGrid, cam, layout.rect(thumbBox));
+            }
+
+            // Quiet monochrome folder tag on root search results
+            if (!search.empty() && currentFolder.empty() && !row.folder.empty()) {
+                int tagX0 = x0 + 28;
+                int tagY0 = yCard + 18;
+                int tagH = 40;
+                int maxTagW = cardW - 46;
+                int textW = (nativeText && hasNonAscii(row.folder))
+                    ? std::min(maxTagW - 44, 180)
+                    : std::min(maxTagW - 44, measure(row.folder));
+                int tagW = std::min(maxTagW, textW + 44);
+                RectI tagR = layout.rect({tagX0, tagY0, tagX0 + tagW, tagY0 + tagH});
+                int tagRad = layout.px(8);
+                int tagBorder = std::max(1, layout.px(1));
+                fillRoundedRect(s, tagR, tagRad, 130);
+                fillRoundedRect(s, tagR.expanded(-tagBorder), std::max(0, tagRad - tagBorder), 255);
+                drawFolderGlyph(s, tagX0 + 18, tagY0 + tagH / 2, 9, 7, 40, 1.5f);
+                fittedLabel(s, tagX0 + 34, tagX0 + tagW - 8, tagY0 + tagH / 2, row.folder, false, false);
+            }
+
+            // Selection checkbox overlay
+            if (noteSelecting) {
+                int cbX = x0 + 44, cbY = yCard + 40;
+                RectI backR = layout.rect({cbX - 18, cbY - 18, cbX + 18, cbY + 18});
+                fillRoundedRect(s, backR, layout.px(8), 255);
+                drawCheckbox(s, cbX, cbY, isSel, 0, 255, 14);
+            }
+
+            // Footer hairline rule
+            fill(s, {x0 + 14, footer, x0 + cardW - 14, footer + 2}, 205);
+
+            if (selecting) {
+                fittedLabel(s, x0 + 18, x0 + cardW - 18, fy, row.title, false, false);
+                addHit(card, Note + index);
+            } else {
+                addHit({x0, yCard, x0 + cardW, footer}, Note + index);
+                int renameEnd = canDelete ? x0 + cardW - 64 : x0 + cardW;
+                int titleEnd = canDelete ? x0 + cardW - 126 : x0 + cardW - 64;
+                fittedLabel(s, x0 + 18, titleEnd, fy, row.title, false, false);
+                stamp(s, canDelete ? x0 + cardW - 96 : x0 + cardW - 34, fy, art::Pen, false);
+                addHit({x0, footer, renameEnd, yCard + cardH}, RenameRow + index);
+                if (canDelete) {
+                    stamp(s, x0 + cardW - 34, fy, art::Trash, false);
+                    addHit({renameEnd, footer, x0 + cardW, yCard + cardH}, DeleteRow + index);
+                }
+            }
+        }
+    }
+
+    void drawPanel(Surface8& s, TemplateType paper) {
         if (!panelExtent(panel).depth) return;
         // Panels are drawn upward from virtual y = 0 at their bottom edge.
         auto scope = withLayout(panelLayout(panel));
         const int w = layout.span;
         const int cardBottom = 0;
 
-        // ############################################
-        // ##  What's in the toolbar?                ##
-        // ############################################
         if (panel == Panel::Brushes) {
             int c = w / 2;
             int y0 = cardBottom - 410;
@@ -705,9 +1396,9 @@ private:
             floatingCard(s, {c - 470, cardBottom - 302, c + 470, cardBottom});
             auto row = [&](int y, const std::string& title, size_t index, size_t count,
                            int prev, int next, int add) {
-                button(s, c - 384, y, 120, prev, "<");
+                if (index > 1) button(s, c - 384, y, 120, prev, "<");
                 label(s, c - 134, y, title + " " + std::to_string(index) + " / " + std::to_string(count));
-                button(s, c + 108, y, 120, next, ">");
+                if (index < count) button(s, c + 108, y, 120, next, ">");
                 button(s, c + 312, y, 258, add, "Add " + title);
             };
             row(cardBottom - 248, "Page", pageNumber, pageCount,
@@ -731,140 +1422,57 @@ private:
         } else if (panel == Panel::Images) {
             int c = w / 2, y = cardBottom - imagesDepth();
             floatingCard(s, {c - 500, y, c + 500, cardBottom});
-            label(s, c, y + 52, "Images");
-            label(s, c, y + 104, "PNG, JPG, BMP, PDF, INKC or INDB");
-            if (files.empty()) label(s, c, y + 196, "No images found");
+            label(s, c, y + 52, "Import a file");
+            label(s, c, y + 104, "PNG, JPG, BMP, INKC, INDB");
+            if (files.empty()) label(s, c, y + 196, "No supported files found");
             for (int i = 0; i < pageSize; ++i) {
                 int index = page * pageSize + i;
                 if (index >= int(files.size())) break;
-                auto fname = files[index].name;
-                int cy = y + 196 + i * 104;
-                if (nativeText && fname.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 /._-") != std::string::npos) {
-                    addLabel({c - 415, cy - 30, c + 415, cy + 30}, fname);
-                    fname.clear();
-                }
-                if (measure(fname) > 810) {
-                    while (fname.size() > 5 && measure(fname) > 760) fname.erase(fname.size() - 5, 1);
-                    fname.insert(fname.size() - 4, "...");
-                }
-                button(s, c, cy, 860, File + i, fname);
+                field(s, c, y+196+i*104, 860, File+i, files[index].name);
             }
             if (page) button(s, c - 290, cardBottom - 64, 230, ImagePrev, "Previous");
             if ((page + 1) * pageSize < int(files.size())) button(s, c + 290, cardBottom - 64, 230, ImageNext, "Next");
-            if (files.size() > pageSize) label(s, c, cardBottom - 64, std::to_string(page + 1) + " / " + std::to_string((files.size() + pageSize - 1) / pageSize));
+            if (files.size() > pageSize) button(s, c, cardBottom - 64, 340, JumpPage, std::to_string(page + 1) + " / " + std::to_string(pageCountForScreen()));
 
         } else if (panel == Panel::Scale) {
             int c = w / 2;
             int cy = cardBottom - 62;
-            floatingCard(s, {c - 350, cardBottom - 124, c + 350, cardBottom});
-            button(s, c - 266, cy, 120, Smaller, "-");
-            button(s, c - 134, cy, 132, Actual, "100%");
-            button(s, c - 2,   cy, 120, Larger, "+");
-            {
-                RectI r{c + 78, cy - 42, c + 190, cy + 42};
-                stamp(s, (r.x0 + r.x1) / 2, cy, art::Fit);
-                addHit(r.expanded(6), art::Fit);
+            floatingCard(s, {c - 406, cardBottom - 124, c + 406, cardBottom});
+            button(s, c - 325, cy, 120, Smaller, "-");
+            button(s, c - 195, cy, 132, Actual, "100%");
+            button(s, c - 65, cy, 120, Larger, "+");
+            auto slot = [&](int x, int action, bool active) {
+                RectI r{x-56, cy-42, x+56, cy+42};
+                if (active) box(s, r, true, 16);
+                addHit(r.expanded(6), action);
+            };
+            slot(c+65, art::Fit, false);
+            stamp(s, c+65, cy, art::Fit);
+            slot(c+195, art::Move, tool == art::Move);
+            stamp(s, c+195, cy, art::Move, tool == art::Move);
+            int x = c+325;
+            slot(x, ZoomLock, zoomLocked);
+            int ink = zoomLocked ? 255 : 0;
+            int shackle = zoomLocked ? x : x-22;
+            for (int i = 0; i < 12; ++i) {
+                float t = i * 3.141593f / 12, next = (i+1) * 3.141593f / 12;
+                seg(s, shackle+11*std::cos(t), cy-10-11*std::sin(t),
+                    shackle+11*std::cos(next), cy-10-11*std::sin(next), 2.4f, ink);
             }
-            {
-                RectI r{c + 206, cy - 42, c + 318, cy + 42};
-                if (tool == art::Move) box(s, r, true, 16);
-                stamp(s, (r.x0 + r.x1) / 2, cy, art::Move, tool == art::Move);
-                addHit(r.expanded(6), art::Move);
-            }
-
-        } else if (panel == Panel::Menu) {
-            int c = w / 2;
-            const int halfW = 486;
-            const int left = c - halfW, right = c + halfW;
-            const int y0 = cardBottom - notesDepth();
-            floatingCard(s, {left, y0, right, cardBottom});
-
-            std::string heading = "Notes (" + std::to_string(notes.size()) + ")";
-            labelLeft(s, left + 40, y0 + 58, heading);
-            {
-                RectI nb{right - 216, y0 + 24, right - 36, y0 + 92};
-                box(s, nb, true, 16);
-                label(s, (nb.x0 + nb.x1) / 2, (nb.y0 + nb.y1) / 2, "+ New", true);
-                addHit(nb.expanded(8), New);
-            }
-            fill(s, {left + 32, y0 + 114, right - 32, y0 + 116}, 205);
-
-            const int cardW = 286, cardH = 296, gapX = 24, gapY = 20;
-            const int gridLeft = c - (cardW * 3 + gapX * 2) / 2;
-            const int gridTop = y0 + 132;
-            for (int i = 0; i < notesPageSize; ++i) {
-                int index = page * notesPageSize + i;
-                if (index >= int(notes.size())) break;
-                const auto& row = notes[index];
-                bool isActive = (row.id == name);
-                bool confirming = (!confirmDeleteId.empty() && confirmDeleteId == row.id);
-                int col = i % 3, rIdx = i / 3;
-                int x0 = gridLeft + col * (cardW + gapX);
-                int yCard = gridTop + rIdx * (cardH + gapY);
-                RectI card{x0, yCard, x0 + cardW, yCard + cardH};
-
-                // The double border marks the open note.
-                box(s, card, false, 14);
-                if (isActive) {
-                    box(s, card.expanded(-3), false, 12);
-                }
-
-                RectI thumbBox{x0 + 14, yCard + 14, x0 + cardW - 14, yCard + 216};
-                if (row.thumb && !row.thumb->pixels.empty()) {
-                    blitThumb(s, *row.thumb, thumbBox);
-                } else {
-                    Camera cam;
-                    cam.zoom = 0.35f * layout.scale;
-                    s.drawTemplate(TemplateType::DotGrid, cam, layout.rect(thumbBox));
-                }
-                fill(s, {x0 + 14, yCard + 216, x0 + cardW - 14, yCard + 218}, 220);
-
-                addHit({x0, yCard, x0 + cardW, yCard + 220}, Note + index);
-
-                int fy = yCard + 256;
-                if (confirming) {
-                    RectI cf{x0 + 24, fy - 28, x0 + cardW - 24, fy + 28};
-                    box(s, cf, true, 12);
-                    label(s, (cf.x0 + cf.x1) / 2, fy, "Delete?", true);
-                    addHit(cf.expanded(6), DeleteRow + index);
-                } else {
-                    bool canDel = (notes.size() > 1);
-                    int actLeft = canDel ? (x0 + cardW - 118) : (x0 + cardW - 64);
-                    int maxTitleW = actLeft - (x0 + 16);
-                    std::string t = row.title;
-                    if (nativeText && std::any_of(t.begin(), t.end(), [](unsigned char ch) { return ch >= 128; })) {
-                        addLabel({x0 + 14, fy - 24, actLeft, fy + 24}, t);
-                        t.clear();
-                    } else if (measure(t) > maxTitleW) {
-                        while (!t.empty() && measure(t) > std::max(40, maxTitleW - 32)) t.pop_back();
-                        t += "...";
-                    }
-                    if (!t.empty()) labelLeft(s, x0 + 16, fy, t);
-
-                    int renX = canDel ? (x0 + cardW - 86) : (x0 + cardW - 36);
-                    stamp(s, renX, fy, art::Pen, false);
-                    addHit({renX - 28, yCard + 222, renX + 28, yCard + cardH}, RenameRow + index);
-                    if (canDel) {
-                        int delX = x0 + cardW - 32;
-                        stamp(s, delX, fy, art::Trash, false);
-                        addHit({delX - 28, yCard + 222, delX + 28, yCard + cardH}, DeleteRow + index);
-                    }
-                }
-            }
-
-            if (int(notes.size()) > notesPageSize) {
-                fill(s, {left + 32, cardBottom - 92, right - 32, cardBottom - 90}, 215);
-                if (page > 0) button(s, left + 136, cardBottom - 46, 180, Previous, "< Prev");
-                if ((page + 1) * notesPageSize < int(notes.size())) button(s, right - 136, cardBottom - 46, 180, Next, "Next >");
-                int pages = (int(notes.size()) + notesPageSize - 1) / notesPageSize;
-                label(s, c, cardBottom - 46, std::to_string(page + 1) + " / " + std::to_string(pages));
-            }
+            for (int dx : {-11,11}) seg(s, shackle+dx, cy-10, shackle+dx, cy-4, 2.4f, ink);
+            fillRoundedRect(s, layout.rect({x-20,cy-5,x+20,cy+23}), layout.px(6), ink);
+            seg(s, x, cy+5, x, cy+13, 3, 255-ink);
 
         } else if (panel == Panel::Settings) {
             int c = w / 2;
             int y0 = cardBottom - panelExtent(Panel::Settings).depth;
             floatingCard(s, {c - 500, y0, c + 500, cardBottom});
 
+            const char* curves[] = {"Normal", "Light", "Firm"};
+            button(s, c - 306, y0 + 60, 286, PressureCurve, std::string("Pen: ") + curves[pressureCurve]);
+            button(s, c, y0 + 60, 266, TiltResponse, "Tilt", useTilt);
+            button(s, c + 306, y0 + 60, 286, PredictPen, "Prediction", predictPen);
+            y0 += 94;
             for (int i = 0; i < 5; ++i) {
                 int cx = c + (i - 2) * 184;
                 RectI tile{cx - 76, y0 + 28, cx + 76, y0 + 150};
@@ -907,12 +1515,10 @@ private:
     }
 
     void drawHint(Surface8& s) {
-        drawTopBubble(s, hint, DismissHint);
+        drawTopBubble(s, hint, DismissHint, panel == Panel::Menu);
     }
 
-    // ############################################
-    // ##  Tiny ink drawings                     ##
-    // ############################################
+    // Procedural vector primitives for UI icons and glyphs.
     void seg(Surface8& s, int x0, int y0, int x1, int y1, float rUnits, uint8_t g, bool textured = false) const {
         float r = std::max(1.0f, rUnits * layout.scale);
         s.drawCapsule(float(layout.x(x0)), float(layout.y(y0)), r,

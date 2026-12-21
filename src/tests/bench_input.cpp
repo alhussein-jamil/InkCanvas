@@ -232,5 +232,21 @@ int main() {
         auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
         printf("%-7s wire60 %.0f settle %.0f us\n", "photo", us(t0, t1), us(t1, t2));
     }
+    // Model a library with default titles and no generated thumbnails.
+    auto library = std::filesystem::path(dir) / "library";
+    std::filesystem::create_directory(library);
+    std::ofstream(library / "welcomed") << "1";
+    for (int i = 0; i < 1000; ++i)
+        std::ofstream(library / ("notebook_" + std::to_string(i) + ".indb"));
+    std::vector<double> startup;
+    for (int i = 0; i < 9; ++i) {
+        NotesWorkspace app(true);
+        auto start = Clock::now();
+        app.init(1404, 1872, library.string());
+        startup.push_back(std::chrono::duration<double, std::micro>(Clock::now()-start).count());
+        if (app.ui.notes.size() != 1000) return 1;
+    }
+    std::sort(startup.begin(), startup.end());
+    printf("Home    1000 notes median %.0f us\n", startup[startup.size()/2]);
     std::filesystem::remove_all(dir);
 }

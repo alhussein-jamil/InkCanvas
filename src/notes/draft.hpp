@@ -210,8 +210,38 @@ public:
         };
 
         // A white halo keeps the black outline visible over dark photos.
-        drawClippedBox(border.x0 - 1, border.y0 - 1, border.x1 + 1, border.y1 + 1, 5, 255);
-        if (!restore) drawClippedBox(border.x0, border.y0, border.x1, border.y1, wireframeOnly ? 3 : 2, 0);
+        RectI outer = border.expanded(1);
+        if (wireframeOnly && outer.x0 >= 0 && outer.y0 >= 0 &&
+            outer.x1 <= surface.width && outer.y1 <= clipH) {
+            // Paint both vertical edges in one pass. Each five-byte strip
+            // includes the white halo and all three black pixels.
+            constexpr uint8_t edge[5] = {255, 0, 0, 0, 255};
+            const int stride = surface.width;
+            for (int y = outer.y0; y < outer.y1; ++y) {
+                size_t start = size_t(y) * stride + outer.x0;
+                auto* dst = surface.pixels.data() + start;
+                auto* src = restore ? restore->pixels.data() + start : nullptr;
+                int depth = std::min(y - outer.y0, outer.y1 - 1 - y);
+                if (depth < 5) {
+                    if (src) std::memcpy(dst, src, outer.width());
+                    else {
+                        std::memset(dst, edge[depth], outer.width());
+                        dst[0] = dst[outer.width()-1] = 255;
+                        if (depth == 4) {
+                            std::memcpy(dst, edge, 5);
+                            std::memcpy(dst + outer.width() - 5, edge, 5);
+                        }
+                    }
+                } else {
+                    int right = outer.width() - 5;
+                    std::memcpy(dst, src ? src : edge, 5);
+                    std::memcpy(dst + right, src ? src + right : edge, 5);
+                }
+            }
+        } else {
+            drawClippedBox(outer.x0, outer.y0, outer.x1, outer.y1, 5, 255);
+            if (!restore) drawClippedBox(border.x0, border.y0, border.x1, border.y1, wireframeOnly ? 3 : 2, 0);
+        }
 
         if (wireframeOnly) {
             // Mark the center so the outline is easier to line up.
