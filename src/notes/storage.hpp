@@ -78,8 +78,8 @@ public:
     static constexpr uint32_t kDocumentMagic = 0x42444E49u; // "INDB"
     static constexpr uint32_t kDocumentVersion = 1;
     static constexpr uint32_t kThumbMagic = 0x544B4E49u; // "INKT"
-    static constexpr uint32_t kMaxStrokePoints = 1000000;
-    static constexpr uint32_t kMaxStrokes = 2000000;
+    static constexpr uint32_t kMaxStrokePoints = Canvas::maxStrokePoints;
+    static constexpr uint32_t kMaxStrokes = Canvas::maxStrokes;
     static constexpr size_t kMaxFileBytes = size_t(1) << 30;
     // Wider than Camera::kWorldLimit so notes saved by older builds still load.
     static constexpr float kMaxCoord = Stroke::coordinateLimit;
@@ -89,6 +89,21 @@ public:
     static bool saneCoord(float v) { return std::isfinite(v) && std::abs(v) < kMaxCoord; }
 
     // Sync before replacing the old file so a power cut can't leave a partial write.
+    static bool syncFile(int fd) {
+        while (::fsync(fd) != 0) {
+            if (errno == EINTR) continue;
+            return errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP;
+        }
+        return true;
+    }
+
+    static bool syncDirectory(const std::string& dir) {
+        int fd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (fd < 0) return false;
+        bool synced = syncFile(fd);
+        return ::close(fd) == 0 && synced;
+    }
+
     class AtomicFile {
     public:
         explicit AtomicFile(const std::string& path) : path_(path), tmp_(path + ".tmp") {
@@ -126,12 +141,7 @@ public:
 
         bool commit() {
             if (fd_ < 0) return false;
-            int sync = ::fsync(fd_);
-            bool fsyncSupported = sync == 0;
-            if (sync != 0) {
-                fsyncSupported = (errno == EINVAL || errno == ENOTSUP || errno == EOPNOTSUPP || errno == EROFS);
-            }
-            bool good = ok_ && fsyncSupported;
+            bool good = ok_ && syncFile(fd_);
             good = (::close(fd_) == 0) && good;
             fd_ = -1;
             if (!good || ::rename(tmp_.c_str(), path_.c_str()) != 0) {
@@ -140,12 +150,7 @@ public:
             }
             // Sync the rename too, if the filesystem supports directory fsync.
             std::string dir = std::filesystem::path(path_).parent_path().string();
-            int dfd = ::open(dir.empty() ? "." : dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (dfd >= 0) {
-                ::fsync(dfd);
-                ::close(dfd);
-            }
-            return true;
+            return syncDirectory(dir);
         }
 
     private:
@@ -175,9 +180,23 @@ public:
         return value;
     }
 
-    static std::vector<std::string> loadFolders(const std::string& dir) {
+    static constexpr size_t folderRegistryLimit = 1024 * 1024;
+
+private:
+    static bool readFolderRegistry(const std::string& dir, std::string& bytes) {
+        const auto path = dir + "/folders";
+        if (readFile(path, bytes, folderRegistryLimit)) return true;
+        struct stat st {};
+        bytes.clear();
+        return ::lstat(path.c_str(), &st) < 0 && errno == ENOENT;
+    }
+
+public:
+    static std::vector<std::string> loadFolders(const std::string& dir, bool* ok = nullptr) {
         std::string bytes;
-        if (!readFile(dir + "/folders", bytes, 65536)) return {};
+        const bool readable = readFolderRegistry(dir, bytes);
+        if (ok) *ok = readable;
+        if (!readable || bytes.empty()) return {};
         std::vector<std::string> raw;
         size_t pos = 0;
         while (pos <= bytes.size()) {
@@ -193,9 +212,13 @@ public:
     }
 
     static bool saveFolders(const std::string& dir, const std::vector<std::string>& folders) {
-        auto clean = normalizeFolders(folders);
+        // Never overwrite an unreadable registry with a partial list from sidecars.
         std::string body;
+        if (!readFolderRegistry(dir, body)) return false;
+        body.clear();
+        auto clean = normalizeFolders(folders);
         for (const auto& name : clean) {
+            if (name.size() + 1 > folderRegistryLimit - body.size()) return false;
             body += name;
             body.push_back('\n');
         }
@@ -330,34 +353,51 @@ public:
         return snap;
     }
 
-    static std::string serializeSnapshot(const NotebookSnapshot& snap) {
-        if (!snap.valid) return {};
-        std::string bytes = snap.head;
-        auto put = [&](const auto& v) { bytes.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
-        put(uint32_t(snap.items.size()));
+    // One wire layout for sizing, fingerprinting and streaming. Large bitmaps
+    // stay in their shared buffers throughout the save.
+    template<class Write>
+    static bool emitSnapshot(const NotebookSnapshot& snap, Write write) {
+        if (!snap.valid || snap.head.empty() || !write(snap.head.data(), snap.head.size())) return false;
+        auto put = [&](const auto& v) { return write(&v, sizeof(v)); };
+        if (!put(uint32_t(snap.items.size()))) return false;
         for (const auto& item : snap.items) {
-            put(item.origin.x);
-            put(item.origin.y);
-            put(item.scale);
-            put(item.layer_id);
-            put(uint32_t(item.text.size()));
+            if (!put(item.origin.x) || !put(item.origin.y) || !put(item.scale) ||
+                !put(item.layer_id) || !put(uint32_t(item.text.size()))) return false;
             if (!item.text.empty()) {
-                bytes += item.text;
-            } else {
-                put(uint32_t(item.bitmap->width));
-                put(uint32_t(item.bitmap->height));
-                bytes.append(reinterpret_cast<const char*>(item.bitmap->pixels.data()),
-                             item.bitmap->pixels.size());
-            }
+                if (!write(item.text.data(), item.text.size())) return false;
+            } else if (!item.bitmap || !put(uint32_t(item.bitmap->width)) ||
+                       !put(uint32_t(item.bitmap->height)) ||
+                       !write(item.bitmap->pixels.data(), item.bitmap->pixels.size())) return false;
+        }
+        return true;
+    }
+
+    static size_t snapshotSize(const NotebookSnapshot& snap, size_t limit = kMaxFileBytes) {
+        size_t size = 0;
+        bool valid = emitSnapshot(snap, [&](const void*, size_t n) {
+            if (n > limit - size) return false;
+            size += n;
+            return true;
+        });
+        return valid ? size : 0;
+    }
+
+    static std::string serializeSnapshot(const NotebookSnapshot& snap) {
+        std::string bytes;
+        if (auto size = snapshotSize(snap)) {
+            bytes.reserve(size);
+            emitSnapshot(snap, [&](const void* ptr, size_t n) {
+                bytes.append(static_cast<const char*>(ptr), n);
+                return true;
+            });
         }
         return bytes;
     }
 
     static bool writeSnapshot(const std::string& path, const NotebookSnapshot& snap) {
-        std::string bytes = serializeSnapshot(snap);
-        if (bytes.empty() || bytes.size() > kMaxFileBytes) return false;
+        if (!snapshotSize(snap)) return false;
         AtomicFile out(path);
-        return out.write(bytes) && out.commit();
+        return emitSnapshot(snap, [&](const void* p, size_t n) { return out.write(p, n); }) && out.commit();
     }
 
     static bool saveNotebook(const std::string& path, const Canvas& canvas) {
@@ -499,19 +539,8 @@ public:
                     !put(static_cast<uint32_t>(bytes.size())) || !write(bytes.data(), bytes.size())) return false;
                 continue;
             }
-            if (!page.note->valid) return false;
-            if (page.note->items.empty()) {
-                const auto& head = page.note->head;
-                if (head.empty() || head.size() > kMaxFileBytes - sizeof(uint32_t) ||
-                    !put(static_cast<uint32_t>(head.size() + sizeof(uint32_t))) ||
-                    !write(head.data(), head.size()) || !put(uint32_t{0})) return false;
-                continue;
-            }
-            std::string pageBytes = serializeSnapshot(*page.note);
-            if (pageBytes.empty()) return false;
-            if (pageBytes.size() > kMaxFileBytes ||
-                !put(static_cast<uint32_t>(pageBytes.size())) ||
-                !write(pageBytes.data(), pageBytes.size())) return false;
+            const auto size = snapshotSize(*page.note, remaining);
+            if (!size || !put(uint32_t(size)) || !emitSnapshot(*page.note, write)) return false;
         }
         // Version 1 ends with a reserved section count.
         if (!put(uint32_t{0})) return false;
@@ -545,13 +574,18 @@ public:
 
     static bool writeCheckpoint(const std::string& path, const PageSnapshot& page) {
         uint64_t identity;
-        if (page.encoded || !page.note->valid || page.note->head.size() > checkpointLimit ||
+        if (page.encoded || !snapshotSize(*page.note, checkpointLimit) ||
             !baseFingerprint(path, identity)) return false;
-        auto bytes = serializeSnapshot(*page.note);
-        if (bytes.empty() || bytes.size() > checkpointLimit) return false;
-        uint64_t header[] = {identity, page.id, fingerprint(bytes)};
+        uint64_t hash = fingerprint({});
+        emitSnapshot(*page.note, [&](const void* p, size_t n) {
+            hash = fingerprint({static_cast<const char*>(p), n}, hash);
+            return true;
+        });
+        uint64_t header[] = {identity, page.id, hash};
         AtomicFile out(path + ".journal");
-        return out.write(header, sizeof header) && out.write(bytes) && out.commit();
+        return out.write(header, sizeof header) &&
+               emitSnapshot(*page.note, [&](const void* p, size_t n) { return out.write(p, n); }) &&
+               out.commit();
     }
 
     static bool recoverCheckpoint(const std::string& path, NotebookDocument& doc) {
@@ -561,12 +595,16 @@ public:
             bytes.size() <= sizeof header || !doc.activePage()) return false;
         std::memcpy(header, bytes.data(), sizeof header);
         auto payload = std::string_view(bytes).substr(sizeof header);
-        if (header[1] != doc.activePage()->id || header[2] != fingerprint(payload)) return false;
+        auto target = std::find_if(doc.pages.begin(), doc.pages.end(),
+                                   [&](const auto& page) { return header[1] == page.id; });
+        if (target == doc.pages.end() || header[2] != fingerprint(payload)) return false;
         uint64_t identity;
         if (!baseFingerprint(path, identity) || identity != header[0]) return false;
         Canvas recovered;
         if (!parseNotebook(payload, recovered, true)) return false;
-        doc.activePage()->canvas = std::move(recovered);
+        doc.active = size_t(target - doc.pages.begin());
+        target->encoded.reset();
+        target->canvas = std::move(recovered);
         doc.dirty = true;
         return true;
     }
@@ -795,6 +833,7 @@ public:
         }
         if (withItems && left()) return false;
         canvas.dirty_flag = false;
+        canvas.revision = 0;
         return true;
     }
 
@@ -1036,7 +1075,7 @@ public:
         if (ec) return false;
         fs::remove(base + ".indb", ec);
         if (ec) return false;
-        for (auto extension : {".title", ".thumb", ".pin", ".folder", ".indb.journal"}) {
+        for (auto extension : {".title", ".thumb", ".pin", ".page", ".folder", ".indb.journal"}) {
             const auto path = base + extension;
             fs::remove(path, ec);
             if (ec) std::fprintf(stderr, "InkCanvas: could not delete %s: %s\n", path.c_str(), ec.message().c_str());

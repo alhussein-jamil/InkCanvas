@@ -53,10 +53,7 @@ public:
 
     bool switchTo(size_t index) {
         if (index >= pages.size()) return false;
-        if (index != active) {
-            record(Change::Navigate);
-            active = index;
-        }
+        active = index;
         return true;
     }
 
@@ -74,8 +71,17 @@ public:
         while (std::any_of(pages.begin(), pages.end(), [id](const auto& p) { return p.id == id; }))
             ++id;
         record(Change::Page, pages.size());
-        pages.push_back({id, name.empty() ? "Page " + std::to_string(pages.size()+1) : name,
-                         std::move(canvas)});
+        std::string pageName = name;
+        if (pageName.empty()) {
+            size_t suffix = pages.size() + 1;
+            auto exists = [&](const std::string& candidate) {
+                return std::any_of(pages.begin(), pages.end(), [&](const auto& p) {
+                    return p.name == candidate;
+                });
+            };
+            do { pageName = "Page " + std::to_string(suffix++); } while (exists(pageName));
+        }
+        pages.push_back({id, std::move(pageName), std::move(canvas)});
         active = pages.size()-1;
         return &pages.back();
     }
@@ -109,7 +115,7 @@ public:
 
 private:
     // Only a removed page owns a canvas in history. Navigation never copies ink.
-    enum class Change { Navigate, Page, Rename };
+    enum class Change { Page, Rename };
     struct Edit {
         Change change;
         size_t active, index;
