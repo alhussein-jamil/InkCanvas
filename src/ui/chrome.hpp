@@ -176,7 +176,7 @@ public:
     [[nodiscard]] LayoutScope withLayout(const UiLayout& next) { return LayoutScope(layout, next); }
 
     // Hit targets and labels are stored in screen pixels, mapped by the layout in use.
-    void addHit(RectI virtualRect, int action) { buttons.push_back({layout.rect(virtualRect), action}); }
+    void addHit(RectI virtualRect, int action) { buttons.push_back({layout.rect(virtualRect).clipped(layout.width, layout.height), action}); }
     void addScreenHit(RectI screenRect, int action) { buttons.push_back({screenRect, action}); }
     void addLabel(RectI virtualRect, std::string title, bool selected = false) {
         nativeLabels.push_back({layout.rect(virtualRect), std::move(title), selected});

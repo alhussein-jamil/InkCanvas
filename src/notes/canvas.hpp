@@ -6,6 +6,7 @@
 #include "spatial_index.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bitset>
 #include <cmath>
 #include <cstdint>
@@ -32,7 +33,7 @@ struct HistoryAction {
     Kind kind = Kind::AddStrokes;
     std::vector<Stroke> strokes;
     std::vector<Stroke> fragments; // replacement pieces after a brush erasure
-    size_t transformBytes = 0;
+    size_t inkBytes = 0;
     std::vector<LayerInfo> layers;
     uint32_t activeLayer = 1;
     std::vector<std::pair<uint32_t, uint32_t>> strokeLayers;
@@ -233,7 +234,7 @@ public:
             act.strokes.reserve(stroke_order_.size());
             for (uint32_t id : stroke_order_) {
                 auto it = strokes_.find(id);
-                if (it != strokes_.end()) act.strokes.push_back(it->second);
+                if (it != strokes_.end()) act.strokes.push_back(std::move(it->second));
             }
             pushUndo(std::move(act));
         }
@@ -279,14 +280,13 @@ public:
         uint32_t id = s.id;
         index_.insert(id, s.bounds);
         if (layerVisible(s.layer_id)) strokeBounds_.include(s.bounds);
-        if (record_undo) strokes_[id] = s;
-        else strokes_[id] = std::move(s);
+        strokes_[id] = std::move(s);
         stroke_pos_[id] = stroke_order_.size();
         stroke_order_.push_back(id);
         if (record_undo) {
             HistoryAction act;
             act.kind = HistoryAction::Kind::AddStrokes;
-            act.strokes.push_back(std::move(s));
+            trackAddition(act, id);
             pushUndo(std::move(act));
         }
         dirty_flag = true;
@@ -451,8 +451,6 @@ public:
             Stroke& s = strokes_.at(id);
             act.repaintBounds.include(s.bounds);
             act.strokes.push_back(s);
-            act.transformBytes += sizeof(Stroke) + s.points.size() * sizeof(StrokePoint)
-                                + s.samples.size() * sizeof(uint32_t);
             for (auto& p : s.points) {
                 const auto pos = transform({p.x, p.y});
                 p.x = pos.x;
@@ -534,7 +532,7 @@ public:
             uint32_t nid = addStroke(std::move(copy), false);
             if (nid) {
                 new_sel.insert(nid);
-                act.strokes.push_back(strokes_[nid]);
+                trackAddition(act, nid);
             }
         }
         selected_ids_ = std::move(new_sel);
@@ -552,6 +550,29 @@ public:
                 for (const auto& s : stack.back().strokes) r.include(s.bounds);
         }
         return r;
+    }
+
+    // Keep the most recent action on the editing page even for a large clear.
+    size_t trimHistory(size_t available, bool keepLatest = false) {
+        size_t used = 0;
+        std::unordered_set<const Surface8*> seen;
+        for (auto* stack : {&undo_stack_, &redo_stack_}) {
+            for (size_t n = stack->size(); n > 0; --n) {
+                const auto& action = (*stack)[n-1];
+                size_t bytes = action.inkBytes;
+                if (action.items) {
+                    for (const auto& item : *action.items)
+                        if (item.bitmap && seen.insert(item.bitmap.get()).second)
+                            bytes += item.bitmap->pixels.size();
+                }
+                if (used + bytes > available && !(keepLatest && n == stack->size())) {
+                    stack->erase(stack->begin(), stack->begin()+n);
+                    break;
+                }
+                used += bytes;
+            }
+        }
+        return used;
     }
 
     bool undo() { return replayHistory(false); }
@@ -687,6 +708,17 @@ public:
     }
 
 private:
+    // Live additions only need a handle. On undo the history entry takes
+    // ownership of the points, then transfers them back on redo.
+    void trackAddition(HistoryAction& act, uint32_t id) {
+        const auto& ink = strokes_.at(id);
+        auto& handle = act.strokes.emplace_back();
+        handle.id = id;
+        handle.bounds = ink.bounds;
+        act.inkBytes += ink.points.capacity() * sizeof(StrokePoint)
+                      + ink.samples.capacity() * sizeof(uint32_t);
+    }
+
     bool replayHistory(bool redo) {
         auto& from = redo ? redo_stack_ : undo_stack_;
         auto& to = redo ? undo_stack_ : redo_stack_;
@@ -701,9 +733,19 @@ private:
             swapLayerAssignments(act);
             break;
         case HistoryAction::Kind::AddStrokes:
-            for (const auto& s : act.strokes) {
-                if (redo) restoreStrokeInternal(s);
-                else removeStrokeInternal(s.id);
+            for (auto& s : act.strokes) {
+                if (redo) {
+                    const uint32_t id = s.id;
+                    restoreStrokeInternal(std::move(s));
+                    s = {};
+                    s.id = id;
+                    s.bounds = strokes_.at(id).bounds;
+                } else {
+                    auto it = strokes_.find(s.id);
+                    if (it == strokes_.end()) continue;
+                    s = std::move(it->second);
+                    removeStrokeInternal(s.id);
+                }
             }
             break;
         case HistoryAction::Kind::RemoveStrokes:
@@ -723,9 +765,21 @@ private:
 
     void sortForPainting(std::vector<const Stroke*>& ink, const Stroke* active_stroke) const {
         // Highlighter stays below ordinary ink within each layer.
+        if (ink.size() < 2) return;
+        // Layer IDs from old documents may be sparse.
+        std::array<uint8_t, 65> ranks{};
+        if (layers.size() > 1)
+            for (size_t i = 0; i < layers.size(); ++i)
+                if (layers[i].id < ranks.size()) ranks[layers[i].id] = uint8_t(i);
         auto key = [&](const Stroke* st) {
-            auto layer = std::find_if(layers.begin(), layers.end(),
-                [&](const LayerInfo& l) { return l.id == st->layer_id; });
+            size_t layer = 0;
+            if (layers.size() > 1) {
+                if (st->layer_id < ranks.size()) layer = ranks[st->layer_id];
+                else {
+                    auto* entry = findLayer(st->layer_id);
+                    layer = entry ? size_t(entry - layers.data()) : layers.size();
+                }
+            }
             return std::tuple(layer, st->tool != ToolType::Highlighter,
                               st == active_stroke ? UINT32_MAX : st->order, st->id);
         };
@@ -901,17 +955,16 @@ private:
         }
     }
 
-    void restoreStrokeInternal(const Stroke& s) {
-        Stroke copy = s;
-        copy.recomputeBounds();
-        index_.insert(copy.id, copy.bounds);
+    void restoreStrokeInternal(Stroke copy) {
+        const uint32_t id = copy.id;
+        index_.insert(id, copy.bounds);
         if (layerVisible(copy.layer_id)) strokeBounds_.include(copy.bounds);
-        strokes_[s.id] = std::move(copy);
-        if (stroke_pos_.find(s.id) == stroke_pos_.end()) {
-            stroke_pos_[s.id] = stroke_order_.size();
-            stroke_order_.push_back(s.id);
+        strokes_[id] = std::move(copy);
+        if (!stroke_pos_.contains(id)) {
+            stroke_pos_[id] = stroke_order_.size();
+            stroke_order_.push_back(id);
         }
-        next_id_ = std::max(next_id_, s.id + 1);
+        next_id_ = std::max(next_id_, id + 1);
     }
 
     void swapTransformedStrokes(std::vector<Stroke>& snapshot) {
@@ -947,34 +1000,15 @@ private:
         }
         undo_stack_.push_back(std::move(act));
         redo_stack_.clear();
-        if (undo_stack_.back().transformBytes > 0) {
-            constexpr size_t budget = 16 * 1024 * 1024;
-            size_t bytes = undo_stack_.back().transformBytes;
-            for (size_t n = undo_stack_.size() - 1; n > 0; --n) {
-                bytes += undo_stack_[n-1].transformBytes;
-                if (bytes > budget) {
-                    undo_stack_.erase(undo_stack_.begin(), undo_stack_.begin() + n);
-                    break;
-                }
-            }
+        auto& latest = undo_stack_.back();
+        latest.inkBytes += latest.strokeLayers.capacity() * sizeof(std::pair<uint32_t,uint32_t>);
+        for (const auto* group : {&latest.strokes, &latest.fragments}) {
+            latest.inkBytes += group->capacity() * sizeof(Stroke);
+            for (const auto& stroke : *group)
+                latest.inkBytes += stroke.points.capacity() * sizeof(StrokePoint)
+                                 + stroke.samples.capacity() * sizeof(uint32_t);
         }
-        // Cap history so deleted photos can't pile up in memory.
-        if (undo_stack_.back().items) {
-            std::unordered_set<const Surface8*> seen;
-            size_t bytes = 0;
-            auto account = [&](const auto& list) {
-                for (auto& item : list)
-                    if (seen.insert(item.bitmap.get()).second) bytes += item.bitmap->pixels.size();
-            };
-            account(items);
-            for (size_t n = undo_stack_.size(); n > 0; --n) {
-                if (auto& saved = undo_stack_[n-1].items) account(*saved);
-                if (bytes > maxPixels * 2) {
-                    undo_stack_.erase(undo_stack_.begin(), undo_stack_.begin() + n);
-                    break;
-                }
-            }
-        }
+        trimHistory(16 * 1024 * 1024, true);
     }
 
     uint32_t next_id_ = 1;

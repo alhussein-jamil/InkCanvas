@@ -5,6 +5,8 @@
 #include "ink_preview.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +67,29 @@ int64_t nowUs() {
     return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 }
 
+// Power-of-two upper bounds keep event collection allocation-free.
+struct Timings {
+    std::array<uint32_t, 32> counts{};
+    uint64_t samples = 0;
+    void add(uint64_t us) {
+        ++counts[std::min<size_t>(31, std::bit_width(us ? us - 1 : 0))];
+        ++samples;
+    }
+    unsigned percentile(unsigned pct) const {
+        uint64_t seen = 0;
+        for (size_t i = 0; i < counts.size(); ++i)
+            if ((seen += counts[i]) * 100 >= samples * pct) return 1u << i;
+        return 0;
+    }
+    void report(const char* name) {
+        if (!samples) return;
+        std::fprintf(stderr, "InkCanvas: %s n=%llu upper_us p50=%u p95=%u p99=%u\n",
+                     name, (unsigned long long)samples, percentile(50), percentile(95), percentile(99));
+        *this = {};
+    }
+};
+Timings eventAge, inputTime, frameTime, retryTime, firstInk;
+
 // Log pen-down timings on hide or exit so a stroke never has to wait on disk I/O.
 struct PenDownStats {
     unsigned count = 0;
@@ -73,6 +98,7 @@ struct PenDownStats {
     int64_t hardwareSumUs = 0, hardwareMaxUs = 0;
     void add(int64_t us, int64_t hardwareUs = 0) {
         ++count;
+        firstInk.add(us);
         sumUs += us;
         maxUs = std::max(maxUs, us);
         if (hardwareUs > 0) {
@@ -105,6 +131,7 @@ class ScreenUpdates {
     RectI leadDamage;
     RectI fastDamage;
     RectI retry;
+    int64_t retryStarted = 0;
     int64_t busySince = 0;
     int64_t replayAt = 0;
     static constexpr int64_t quietMs = 1000;
@@ -124,6 +151,7 @@ class ScreenUpdates {
     int64_t partialCostUs = 0;
     struct UpdateStats {
         uint64_t count = 0, pixels = 0, elapsed = 0, longest = 0;
+        Timings calls;
     };
     UpdateStats stats[5]{};
 
@@ -155,6 +183,7 @@ class ScreenUpdates {
 
         const uint64_t elapsed = nowUs() - start;
         auto& sample = stats[static_cast<unsigned>(kind)];
+        sample.calls.add(elapsed);
         ++sample.count;
         sample.pixels += uint64_t(r.width()) * r.height();
         sample.elapsed += elapsed;
@@ -174,6 +203,11 @@ class ScreenUpdates {
 
 public:
     void report() {
+        eventAge.report("event-age");
+        inputTime.report("input+render");
+        frameTime.report("framebuffer");
+        retryTime.report("retry");
+        firstInk.report("pen-down");
         const char* names[] = {"none", "ink", "fast", "partial", "full"};
         for (size_t i = 1; i < std::size(stats); ++i) {
             auto& s = stats[i];
@@ -181,6 +215,7 @@ public:
             std::fprintf(stderr, "InkCanvas: %s updates=%llu pixels=%llu avg_us=%llu max_us=%llu\n",
                          names[i], (unsigned long long)s.count, (unsigned long long)s.pixels,
                          (unsigned long long)(s.elapsed / s.count), (unsigned long long)s.longest);
+            s.calls.report(names[i]);
             s = {};
         }
     }
@@ -268,6 +303,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
         fb->scanline < int64_t(fb->width) * (fb->depth / 8)) {
         // Reattach on retry. An invalid attachment may never become usable.
         releaseFramebuffer();
+        if (retry.empty()) retryStarted = nowUs();
         retry.include(req.rect);
         return;
     }
@@ -295,6 +331,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
         }
     }
     if (recovering) {
+        retryTime.add(nowUs() - retryStarted);
         r.include(retry.clipped(fb->width, fb->height));
         retry = {};
         policy = Presentation::Force;
@@ -302,6 +339,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     if (r.empty())
         return;
 
+    const int64_t copyStart = nowUs();
     const auto& labels = g_shell.nativeLabels();
     auto kind = recovering && req.kind != RefreshKind::Full ? RefreshKind::Partial : req.kind;
     if (kind == RefreshKind::Full) replayAt = 0;
@@ -326,6 +364,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
                 ink.track(r, nowMs());
                 r = InkPreview::restore(*surf, fb->addr, fb->scanline, r);
             }
+            frameTime.add(nowUs() - copyStart);
             if (!r.empty()) submit(kind, r);
             return;
         }
@@ -362,6 +401,7 @@ void ScreenUpdates::present(const RefreshRequest& req, Presentation policy) {
     }
 
     if (kind == RefreshKind::Handwrite && g_iv.SetWeakTimer) ink.track(r, nowMs());
+    frameTime.add(nowUs() - copyStart);
     submit(kind, r);
 }
 
@@ -531,6 +571,10 @@ int mainHandler(int type, int par1, int par2) {
                                                           : PointerSource::InkViewMt;
                     int64_t receiveUs = nowUs();
                     int64_t hardwareUs = p.timems > 0 && p.timems <= INT64_MAX / 1000 ? p.timems * 1000LL : 0;
+                    // Some firmware timestamps use another epoch. Report only
+                    // plausible ages in the monotonic receive clock.
+                    if (hardwareUs > 0 && hardwareUs <= receiveUs && receiveUs-hardwareUs < 10000000)
+                        eventAge.add(receiveUs-hardwareUs);
                     frame.push_back({slot, true, float(p.x), float(p.y), p.pressure, p.tilt_x, p.tilt_y,
                                      static_cast<InputDevKind>(p.devtype), p.tools, t,
                                      hardwareUs, receiveUs, source});
@@ -546,7 +590,9 @@ int mainHandler(int type, int par1, int par2) {
                     g_edges.observe(frame, surface->height, layout.px(32));
                 }
             }
+            const auto renderStart = nowUs();
             g_shell.onPointerFrame(frame, t);
+            inputTime.add(nowUs() - renderStart);
             if (!contactDown) g_edges.release(g_iv);
         };
         unsigned idx = static_cast<unsigned>(par1);

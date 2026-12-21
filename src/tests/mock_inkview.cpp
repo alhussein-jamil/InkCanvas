@@ -140,7 +140,7 @@ void InkViewMain(IvHandler handler) {
         handler(kEvtPointerUp, x, y);
     };
     tapHome(702, 687);
-    tapHome(981, 84);
+    tapHome(780, 84);
     assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
 
     // A reset may arrive as a non-empty inactive single-pointer frame.  A
@@ -329,7 +329,7 @@ void InkViewMain(IvHandler handler) {
 
     // Open and close the brush and settings panels from the toolbar, swiping after each tap.
     handler(kEvtKeyPress, 23, 0);
-    const int penSlotY = 448, gearSlotY = 1222;
+    const int penSlotY = 309, gearSlotY = 1362;
     usleep(250 * 1000); // Finger taps are ignored for 220 ms after the pen lifts.
     for (int y : {penSlotY, penSlotY, gearSlotY, gearSlotY}) {
         int updates = g_fast_calls + g_partial_calls;
@@ -344,7 +344,7 @@ void InkViewMain(IvHandler handler) {
     finger(0, kW - 57, penSlotY);
     handler(kEvtMtSync, 0, 0);
     lift();
-    finger(0, 635, 810);
+    finger(0, 535, 810);
     handler(kEvtMtSync, 0, 0);
     lift();
     const int beforePencil = g_partial_calls;

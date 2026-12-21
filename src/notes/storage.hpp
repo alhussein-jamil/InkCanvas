@@ -13,6 +13,8 @@
 #include <fstream>
 #include <iomanip>
 #include <mutex>
+#include <memory>
+#include <unordered_map>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -394,7 +396,12 @@ public:
     struct PageSnapshot {
         uint32_t id;
         std::string name;
-        NotebookSnapshot note;
+        std::shared_ptr<const NotebookSnapshot> note;
+        std::shared_ptr<const std::string> encoded;
+
+        PageSnapshot(uint32_t id, std::string name, NotebookSnapshot value)
+            : id(id), name(std::move(name)),
+              note(std::make_shared<const NotebookSnapshot>(std::move(value))) {}
     };
 
     struct DocumentSnapshot {
@@ -402,14 +409,64 @@ public:
         size_t active = 0;
     };
 
+    static PageSnapshot capturePage(const NotebookPage& page) {
+        PageSnapshot copy(page.id, page.name, page.encoded ? NotebookSnapshot{} : snapshot(page.canvas));
+        copy.encoded = page.encoded;
+        return copy;
+    }
+
     static DocumentSnapshot snapshotDocument(const NotebookDocument& document) {
         DocumentSnapshot result;
         result.active = document.active;
         result.pages.reserve(document.pages.size());
         for (const auto& page : document.pages)
-            result.pages.push_back({page.id, page.name, snapshot(page.canvas)});
+            result.pages.push_back(capturePage(page));
         return result;
     }
+
+    // Only the checked-out page can change. Drop its reference before editing.
+    // The writer owns its own references, including when a job is superseded.
+    class InactivePages {
+        std::unordered_map<uint32_t, PageSnapshot> cached;
+        size_t used = 0;
+        size_t limit;
+    public:
+        explicit InactivePages(size_t bytes = 40 * 1024 * 1024) : limit(bytes) {}
+        void clear() { cached.clear(); used = 0; }
+        void checkout(uint32_t id) {
+            auto it = cached.find(id);
+            if (it == cached.end()) return;
+            used -= it->second.note->head.capacity();
+            cached.erase(it);
+        }
+        DocumentSnapshot capture(const NotebookDocument& doc) {
+            DocumentSnapshot result;
+            result.active = doc.active;
+            result.pages.reserve(doc.pages.size());
+            for (const auto& page : doc.pages) {
+                if (page.encoded) {
+                    result.pages.push_back(capturePage(page));
+                    continue;
+                }
+                bool active = &page == doc.activePage();
+                if (active) checkout(page.id);
+                auto it = cached.find(page.id);
+                if (it != cached.end()) {
+                    auto& copy = result.pages.emplace_back(it->second);
+                    copy.name = page.name;
+                    continue;
+                }
+                auto& copy = result.pages.emplace_back(page.id, page.name, snapshot(page.canvas));
+                // Avoid keeping deleted bitmaps alive after crossing the cache budget.
+                size_t bytes = copy.note->head.capacity();
+                if (!active && copy.note->valid && copy.note->items.empty() && bytes <= limit - used) {
+                    cached.emplace(page.id, copy);
+                    used += bytes;
+                }
+            }
+            return result;
+        }
+    };
 
     static bool saveDocument(const std::string& path, const NotebookDocument& document) {
         return writeDocument(path, snapshotDocument(document));
@@ -436,7 +493,21 @@ public:
             if (!put(page.id) ||
                 !put(static_cast<uint32_t>(page.name.size())) ||
                 !write(page.name.data(), page.name.size())) return false;
-            std::string pageBytes = serializeSnapshot(page.note);
+            if (page.encoded) {
+                const auto& bytes = *page.encoded;
+                if (bytes.empty() || bytes.size() > kMaxFileBytes ||
+                    !put(static_cast<uint32_t>(bytes.size())) || !write(bytes.data(), bytes.size())) return false;
+                continue;
+            }
+            if (!page.note->valid) return false;
+            if (page.note->items.empty()) {
+                const auto& head = page.note->head;
+                if (head.empty() || head.size() > kMaxFileBytes - sizeof(uint32_t) ||
+                    !put(static_cast<uint32_t>(head.size() + sizeof(uint32_t))) ||
+                    !write(head.data(), head.size()) || !put(uint32_t{0})) return false;
+                continue;
+            }
+            std::string pageBytes = serializeSnapshot(*page.note);
             if (pageBytes.empty()) return false;
             if (pageBytes.size() > kMaxFileBytes ||
                 !put(static_cast<uint32_t>(pageBytes.size())) ||
@@ -451,19 +522,32 @@ public:
     // document bytes so a replaced or newer notebook cannot inherit old ink.
     static constexpr size_t checkpointLimit = 32 * 1024 * 1024;
 
-    static uint64_t fingerprint(std::string_view bytes) {
-        uint64_t hash = 14695981039346656037ULL;
+    static uint64_t fingerprint(std::string_view bytes, uint64_t hash = 14695981039346656037ULL) {
         for (unsigned char c : bytes) hash = (hash ^ c) * 1099511628211ULL;
         return hash;
     }
 
+    static bool baseFingerprint(const std::string& path, uint64_t& hash) {
+        std::ifstream input(path, std::ios::binary);
+        if (!input) return false;
+        std::array<char, 32768> chunk;
+        size_t remaining = kMaxFileBytes;
+        hash = fingerprint({});
+        while (input) {
+            input.read(chunk.data(), chunk.size());
+            size_t count = input.gcount();
+            if (count > remaining) return false;
+            remaining -= count;
+            hash = fingerprint({chunk.data(), count}, hash);
+        }
+        return input.eof() && !input.bad() && remaining < kMaxFileBytes;
+    }
+
     static bool writeCheckpoint(const std::string& path, const PageSnapshot& page) {
-        std::string base;
-        if (!readFile(path, base, checkpointLimit)) return false;
-        uint64_t identity = fingerprint(base);
-        base.clear();
-        base.shrink_to_fit();
-        auto bytes = serializeSnapshot(page.note);
+        uint64_t identity;
+        if (page.encoded || !page.note->valid || page.note->head.size() > checkpointLimit ||
+            !baseFingerprint(path, identity)) return false;
+        auto bytes = serializeSnapshot(*page.note);
         if (bytes.empty() || bytes.size() > checkpointLimit) return false;
         uint64_t header[] = {identity, page.id, fingerprint(bytes)};
         AtomicFile out(path + ".journal");
@@ -478,8 +562,8 @@ public:
         std::memcpy(header, bytes.data(), sizeof header);
         auto payload = std::string_view(bytes).substr(sizeof header);
         if (header[1] != doc.activePage()->id || header[2] != fingerprint(payload)) return false;
-        std::string base;
-        if (!readFile(path, base, checkpointLimit) || fingerprint(base) != header[0]) return false;
+        uint64_t identity;
+        if (!baseFingerprint(path, identity) || identity != header[0]) return false;
         Canvas recovered;
         if (!parseNotebook(payload, recovered, true)) return false;
         doc.activePage()->canvas = std::move(recovered);
@@ -488,61 +572,72 @@ public:
     }
 
     // An older standalone page must never replace a damaged notebook.
-    static bool openBoard(const std::string& base, NotebookDocument& result) {
+    static bool openBoard(const std::string& base, NotebookDocument& result, bool compact = false) {
         std::error_code ec;
         if (std::filesystem::exists(base + ".indb", ec))
-            return loadDocument(base + ".indb", result);
+            return loadDocument(base + ".indb", result, compact);
         NotebookDocument standalone;
         if (ec || !loadNotebook(base + ".inkc", standalone.pages.front().canvas)) return false;
         result = std::move(standalone);
         return true;
     }
 
-    static bool loadDocument(const std::string& path, NotebookDocument& document) {
-        std::string bytes;
-        if (!readFile(path, bytes, kMaxFileBytes)) return false;
-        size_t pos = 0;
-        auto read = [&](void* dst, size_t n) {
-            if (n > bytes.size() - pos) return false;
-            std::memcpy(dst, bytes.data() + pos, n);
-            pos += n;
+    // Validate the envelope as we go. Reuse a single page buffer.
+    template<class Visit>
+    static bool readPages(const std::string& path, size_t& activeIndex, Visit visit) {
+        std::error_code ec;
+        auto left = std::filesystem::file_size(path, ec);
+        if (ec || left > kMaxFileBytes) return false;
+        std::ifstream input(path, std::ios::binary);
+        auto read = [&](char* dst, size_t n) {
+            if (n > left || !input.read(dst, n)) return false;
+            left -= n;
             return true;
         };
-        auto readPod = [&](auto& v) { return read(&v, sizeof(v)); };
-        auto left = [&] { return bytes.size() - pos; };
+        auto word = [&](uint32_t& v) { return read(reinterpret_cast<char*>(&v), sizeof(v)); };
+        uint32_t magic, version, count, active;
+        if (!word(magic) || magic != kDocumentMagic || !word(version) || version != kDocumentVersion ||
+            !word(count) || count == 0 || count > 512 || !word(active) || active >= count) return false;
+        activeIndex = active;
+        std::unordered_set<uint32_t> ids;
+        std::string payload;
+        for (size_t i = 0; i < count; ++i) {
+            uint32_t id, n;
+            if (!word(id) || !id || !ids.insert(id).second || !word(n) || !n || n > 512) return false;
+            std::string name(n, '\0');
+            if (!read(name.data(), n) || !word(n) || !n || n > left) return false;
+            payload.resize(n);
+            if (!read(payload.data(), n) || !visit(i, id, std::move(name), payload)) return false;
+        }
+        uint32_t sections;
+        return word(sections) && !sections && !left && input.peek() == EOF;
+    }
 
-        uint32_t magic = 0, version = 0, pageCount = 0, active = 0;
-        if (!readPod(magic) || magic != kDocumentMagic ||
-            !readPod(version) || version != kDocumentVersion ||
-            !readPod(pageCount) || pageCount == 0 || pageCount > 512 ||
-            !readPod(active) || active >= pageCount) return false;
-
+    static bool loadDocument(const std::string& path, NotebookDocument& document, bool compact = false) {
         NotebookDocument loaded;
         loaded.pages.clear();
-        loaded.active = active;
-        std::unordered_set<uint32_t> ids;
-        for (uint32_t i = 0; i < pageCount; ++i) {
-            NotebookPage page;
-            uint32_t nameLen = 0, pageBytesLen = 0;
-            if (!readPod(page.id) || !page.id || !ids.insert(page.id).second ||
-                !readPod(nameLen) || nameLen == 0 || nameLen > 512 || nameLen > left())
-                return false;
-            page.name.assign(bytes.data() + pos, nameLen);
-            pos += nameLen;
-            if (!readPod(pageBytesLen) || pageBytesLen == 0 ||
-                pageBytesLen > left() || pageBytesLen > size_t(1) << 30)
-                return false;
-            std::string_view pageBytes(bytes.data() + pos, pageBytesLen);
-            pos += pageBytesLen;
-            if (!parseNotebook(pageBytes, page.canvas, true)) return false;
-            loaded.pages.push_back(std::move(page));
-        }
-
-        // Never overwrite a notebook containing unsupported sections.
-        uint32_t sections = 0;
-        if (!readPod(sections) || sections || pos != bytes.size()) return false;
+        if (!readPages(path, loaded.active, [&](size_t index, uint32_t id, std::string name, std::string& bytes) {
+            auto& page = loaded.pages.emplace_back();
+            page.id = id;
+            page.name = std::move(name);
+            // Reject damaged pages before allowing an edit to replace the book.
+            if (!parseNotebook(bytes, page.canvas, true)) return false;
+            if (compact && index != loaded.active && bytes.size() >= 4096) {
+                page.encoded = std::make_shared<const std::string>(std::move(bytes));
+                page.canvas = {};
+            }
+            return true;
+        })) return false;
         document = std::move(loaded);
-        document.dirty = false;
+        return true;
+    }
+
+    static bool unpack(NotebookPage& page) {
+        if (!page.encoded) return true;
+        Canvas decoded;
+        if (!parseNotebook(*page.encoded, decoded, true)) return false;
+        page.canvas = std::move(decoded);
+        page.encoded.reset();
         return true;
     }
 
@@ -955,30 +1050,34 @@ public:
         Surface8 thumb;
         thumb.resize(kThumbW, kThumbH);
 
-        Camera view;
-        RectF bb = canvas.contentBounds();
-        if (!bb.empty()) {
-            float availW = static_cast<float>(kThumbW - 20);
-            float availH = static_cast<float>(kThumbH - 20);
-            float zx = availW / std::max(32.0f, bb.width());
-            float zy = availH / std::max(32.0f, bb.height());
-            view.zoom = std::clamp(std::min(zx, zy), 0.005f, 1.5f);
-            float cx = (bb.x0 + bb.x1) * 0.5f;
-            float cy = (bb.y0 + bb.y1) * 0.5f;
-            view.x = cx - static_cast<float>(kThumbW) * 0.5f / view.zoom;
-            view.y = cy - static_cast<float>(kThumbH) * 0.5f / view.zoom;
-        } else {
-            view.zoom = static_cast<float>(kThumbW) / 1404.0f;
-        }
         if (cancelled && cancelled->load()) return true;
-        canvas.renderAt(thumb, {0, 0, kThumbW, kThumbH}, view);
+        renderFitted(canvas, thumb);
         if (cancelled && cancelled->load()) return true;
-
         AtomicFile out(path);
         uint32_t hdr[3] = {kThumbMagic, static_cast<uint32_t>(kThumbW), static_cast<uint32_t>(kThumbH)};
         out.write(hdr, sizeof(hdr));
         out.write(thumb.pixels.data(), thumb.pixels.size());
         return out.commit();
+    }
+
+    static void renderFitted(const Canvas& canvas, Surface8& thumb) {
+        const int width = thumb.width, height = thumb.height;
+        Camera view;
+        RectF bb = canvas.contentBounds();
+        if (!bb.empty()) {
+            float availW = static_cast<float>(width - 20);
+            float availH = static_cast<float>(height - 20);
+            float zx = availW / std::max(32.0f, bb.width());
+            float zy = availH / std::max(32.0f, bb.height());
+            view.zoom = std::clamp(std::min(zx, zy), 1.0f / Stroke::coordinateLimit, 1.5f);
+            float cx = (bb.x0 + bb.x1) * 0.5f;
+            float cy = (bb.y0 + bb.y1) * 0.5f;
+            view.x = cx - static_cast<float>(width) * 0.5f / view.zoom;
+            view.y = cy - static_cast<float>(height) * 0.5f / view.zoom;
+        } else {
+            view.zoom = static_cast<float>(width) / 1404.0f;
+        }
+        canvas.renderAt(thumb, {0, 0, width, height}, view);
     }
 
     static std::shared_ptr<Surface8> loadThumbnail(const std::string& path) {
@@ -1060,10 +1159,19 @@ public:
         cv_.notify_one();
     }
 
+    bool busy() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return in_flight_ || has_pending_;
+    }
+
     void flush() {
         std::unique_lock<std::mutex> lk(mu_);
         done_cv_.wait(lk, [&] { return !has_pending_ && !in_flight_; });
     }
+
+    // Only the writer acknowledges persistence. A checkpoint never acknowledges
+    // a full save. New edits keep their own dirty flags while a job runs.
+    bool takeCommit() { return committed_.exchange(false); }
 
     bool takeFailure() {
         std::lock_guard<std::mutex> lk(mu_);
@@ -1110,12 +1218,13 @@ private:
                 failed = true;
                 std::fprintf(stderr, "InkCanvas: background note save failed: %s\n", job.documentPath.c_str());
             } else {
+                committed_ = true;
                 ::unlink((job.documentPath + ".journal").c_str());
                 if (!job.thumbPath.empty() && !cancelThumbnail_) {
                     Canvas view;
-                    auto& note = doc.pages[doc.active].note;
+                    const auto& note = *doc.pages[doc.active].note;
                     bool ok = Storage::parseNotebook(note.head, view, false);
-                    view.items = std::move(note.items);
+                    view.items = note.items;
                     if (!ok || !Storage::saveFittedThumbnail(job.thumbPath, view, &cancelThumbnail_))
                         std::fprintf(stderr, "InkCanvas: thumbnail save failed: %s\n", job.thumbPath.c_str());
                 }
@@ -1139,7 +1248,7 @@ private:
     std::thread worker_;
     Job pending_;
     std::string activePath_;
-    std::atomic<bool> cancelThumbnail_{false};
+    std::atomic<bool> cancelThumbnail_{false}, committed_{false};
     bool has_pending_ = false;
     bool in_flight_ = false;
     bool failed_ = false;

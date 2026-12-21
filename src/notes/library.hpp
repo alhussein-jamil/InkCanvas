@@ -25,8 +25,15 @@ private:
     std::vector<Entry> entries;
 
     static std::string fold(std::string value) {
-        for (char& ch : value)
-            if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+        for (size_t i = 0; i < value.size(); ++i) {
+            auto ch = static_cast<unsigned char>(value[i]);
+            if (ch >= 'A' && ch <= 'Z') value[i] += 'a' - 'A';
+            // Latin-1 capitals in UTF-8, excluding the multiplication sign.
+            if (ch == 0xc3 && i+1 < value.size()) {
+                auto next = static_cast<unsigned char>(value[i+1]);
+                if (next >= 0x80 && next <= 0x9e && next != 0x97) value[i+1] = char(next+32);
+            }
+        }
         return value;
     }
 
@@ -78,6 +85,10 @@ public:
             return a.name < b.name;
         });
         return !files.incomplete;
+    }
+
+    bool contains(const std::string& id) const {
+        return std::any_of(entries.begin(), entries.end(), [&](const Entry& e) { return e.id == id; });
     }
 
     size_t size() const { return entries.size(); }

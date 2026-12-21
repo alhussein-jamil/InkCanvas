@@ -2,6 +2,7 @@
 
 #include "note_types.hpp"
 
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <unordered_map>
@@ -132,11 +133,32 @@ public:
                 out_ids.insert(out_ids.end(), cit->second.begin(), cit->second.end());
             }
         }
+        // Dense queries often collect the same stroke from several cells.
+        // Emit set bits in ID order so erasure and paint order remain stable.
+        // Very sparse IDs from old files stay on the comparison-sort path.
+        if (out_ids.size() >= 128) {
+            uint32_t last = *std::max_element(out_ids.begin(), out_ids.end());
+            size_t words = last / 32 + 1;
+            if (words <= 32768 && words <= out_ids.size()) {
+                visits_.assign(words, 0);
+                for (uint32_t id : out_ids) visits_[id / 32] |= uint32_t(1) << (id % 32);
+                out_ids.clear();
+                for (uint32_t i = 0; i < words; ++i) {
+                    uint32_t word = visits_[i];
+                    while (word) {
+                        out_ids.push_back(i * 32 + std::countr_zero(word));
+                        word &= word - 1;
+                    }
+                }
+                return;
+            }
+        }
         std::sort(out_ids.begin(), out_ids.end());
         out_ids.erase(std::unique(out_ids.begin(), out_ids.end()), out_ids.end());
     }
 
 private:
+    mutable std::vector<uint32_t> visits_;
     std::unordered_map<uint32_t, RectF> large_;
 
     static int cellCoord(float v) {

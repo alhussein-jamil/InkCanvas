@@ -32,6 +32,8 @@ struct NotebookPage {
     uint32_t id = 1;
     std::string name = "Page 1";
     Canvas canvas;
+    // The workspace can retain validated, unopened pages in their on-disk form.
+    std::shared_ptr<const std::string> encoded{};
 };
 
 class NotebookDocument {
@@ -95,6 +97,10 @@ public:
             page->name = name;
         }
         return true;
+    }
+
+    bool canRestorePage() const {
+        return !undo_.empty() && undo_.back().page.has_value();
     }
 
     bool undo() { return replay(undo_, redo_); }

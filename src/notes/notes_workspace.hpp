@@ -6,6 +6,8 @@
 #include "draft.hpp"
 #include "navigation_preview.hpp"
 #include "library.hpp"
+#include "trash.hpp"
+#include "export.hpp"
 #include "notes_ui.hpp"
 #include "rasterizer.hpp"
 #include "shapes.hpp"
@@ -36,6 +38,7 @@ public:
         PromptPage,
         PromptNewFolder,
         PromptRenameFolder,
+        PromptDocumentPage, PromptPageName, PromptPDFRange, PromptLayerName,
     };
 
     Canvas canvas;
@@ -50,7 +53,43 @@ public:
     const std::vector<NativeLabel>& nativeLabels() const override { return ui.nativeLabels; }
 
     void onTextInput(int prompt_id, const std::string& value, bool accepted) override {
-        if (prompt_id == PromptPage) {
+        if (prompt_id == PromptLayerName) {
+            if (accepted && !canvas.renameLayer(canvas.activeLayerId, Storage::cleanName(value)))
+                ui.hint = "Enter a layer name.";
+            rebuildFull();
+        } else if (prompt_id == PromptPDFRange) {
+            if (accepted) {
+                size_t first = 0, last = 0;
+                auto end = value.data()+value.size();
+                auto a = std::from_chars(value.data(), end, first);
+                bool valid = a.ec == std::errc{};
+                if (a.ptr == end) last = first;
+                else if (*a.ptr == '-') {
+                    auto b = std::from_chars(a.ptr+1, end, last);
+                    valid = valid && b.ec == std::errc{} && b.ptr == end;
+                } else valid = false;
+                if (valid && first && last >= first && last <= document.pageCount()) {
+                    ui.pdfFirst = first;
+                    ui.pdfLast = last;
+                    previewPDF();
+                    ui.hint.clear();
+                } else ui.hint = "Enter a page or range, for example 1-3.";
+            }
+            rebuildFull();
+        } else if (prompt_id == PromptDocumentPage || prompt_id == PromptPageName) {
+            if (accepted && prompt_id == PromptDocumentPage) {
+                size_t page = 0;
+                auto end = value.data() + value.size();
+                auto parsed = std::from_chars(value.data(), end, page);
+                if (parsed.ec == std::errc{} && parsed.ptr == end && page && page <= document.pageCount()) {
+                    withDocument([&](auto& doc) { return doc.switchTo(page - 1); });
+                    ui.showLayers = false;
+                } else ui.hint = "Enter a page number from 1 to " + std::to_string(document.pageCount());
+            } else if (accepted && !document.renameActive(Storage::cleanName(value))) {
+                ui.hint = "Enter a page name.";
+            }
+            rebuildFull();
+        } else if (prompt_id == PromptPage) {
             if (accepted) {
                 int target = 0;
                 auto end = value.data() + value.size();
@@ -222,6 +261,13 @@ public:
             ui.useTilt = (profile / 3) & 1;
             ui.predictPen = profile >= 6;
         }
+        for (int i = 0; i < 2; ++i) {
+            int tool, width, shade;
+            if (std::ifstream(data + "/preset-" + std::to_string(i)) >> tool >> width >> shade &&
+                ((tool >= 0 && tool <= 2) || tool == 6 || tool == 7) &&
+                width >= Controls::minWidth && width <= Controls::maxWidth && shade >= 0 && shade <= 255)
+                ui.presets[i] = {ToolType(tool), width, shade};
+        }
         int savedWidth = 6;
         if (std::ifstream(data + "/ink-width") >> savedWidth &&
             savedWidth >= Controls::minWidth && savedWidth <= Controls::maxWidth) {
@@ -309,6 +355,7 @@ public:
         if (current.empty()) return true;
         saver.flush();
         if (saver.takeFailure()) canvas.dirty_flag = true;
+        else if (saver.takeCommit()) saved = true;
         if (rememberPen && Storage::writeTextAtomic(data + "/digitizer", "1")) rememberPen = false;
         if (canvas.dirty_flag || document.dirty || !saved) {
             queueSave();
@@ -317,12 +364,17 @@ public:
                 saveFailed();
                 return false;
             }
+            if (saver.takeCommit()) saved = true;
         }
         return true;
     }
 
     void onTick(int64_t now) override {
         if (atHome()) {
+            if (ui.screen == Controls::Screen::Working && fileJob.ready() && homePress_ == -1) {
+                finishFileJob();
+                return;
+            }
             if (expire && now >= expire && !ui.hint.empty()) {
                 ui.hint.clear();
                 expire = 0;
@@ -406,13 +458,17 @@ public:
             }
         }
 
+        if ((document.dirty || canvas.dirty_flag) && !saveDeadline) saveDeadline = now + 10000;
         if (mode != Mode::Idle && mode != Mode::Ignore)
             return;
         if (saver.takeFailure()) {
             lastInput = now;
             saveFailed();
+            return;
         }
-        if ((canvas.dirty_flag || document.dirty) && now - lastInput >= 2000) {
+        if (saver.takeCommit()) saved = true;
+        if ((canvas.dirty_flag || document.dirty) && !saver.busy() &&
+            (now - lastInput >= 2000 || (saveDeadline && now >= saveDeadline))) {
             lastInput = now;
             queueSave();
         } else if (canvas.dirty_flag && !document.dirty && saved && now >= nextCheckpoint &&
@@ -460,7 +516,10 @@ public:
         if (atHome()) {
             if (homePress_ != -1) return;
             if (key == 27) execute(Controls::Back);
-            else if (ui.screen == Controls::Screen::Library || ui.screen == Controls::Screen::MoveFolder) {
+            else if (ui.screen == Controls::Screen::Trash) {
+                if (key == 24) execute(Controls::Previous);
+                if (key == 25) execute(Controls::Next);
+            } else if (ui.screen == Controls::Screen::Library || ui.screen == Controls::Screen::MoveFolder) {
                 if (key == 24 && ui.page > 0) execute(Controls::Previous);
                 if (key == 25 && ui.page+1 < ui.pageCountForScreen()) execute(Controls::Next);
             }
@@ -545,8 +604,10 @@ public:
             waitForClear = (first != nullptr);
             if (mode == Mode::TouchButton)
                 releaseButton(now);
-            else
+            else {
                 finish(true);
+                saveAtStrokeBoundary(now);
+            }
             return;
         }
 
@@ -578,6 +639,7 @@ public:
                 return;
             }
             finish(true);
+            saveAtStrokeBoundary(now);
             return;
         }
 
@@ -795,6 +857,8 @@ private:
     Canvas::Erasure erasure;
     Surface8 background;
     AsyncSaver saver;
+    Storage::InactivePages inactivePages;
+    int64_t saveDeadline = 0;
     RefreshRequest pending;
     RectI hintRefresh, grayInk;
     int64_t nextGrayFrame = 0;
@@ -919,49 +983,85 @@ private:
     // While editing, the workspace owns the active canvas. Return it to its
     // page for document operations, then take the selected page back.
     template<class Operation>
-    auto withDocument(Operation operation) {
+    bool withDocument(Operation operation) {
+        ui.tiles.clear();
+        size_t previous = document.active;
         document.activePage()->canvas = std::move(canvas);
         auto result = operation(document);
+        if (document.active != previous || document.canRestorePage()) {
+            size_t budget = 32 * 1024 * 1024;
+            for (size_t i = 0; i < document.pageCount(); ++i) {
+                size_t index = (previous + document.pageCount() - i) % document.pageCount();
+                if (index != document.active)
+                    budget -= document.pages[index].canvas.trimHistory(budget);
+            }
+        }
+        // The payload was validated during load and remains immutable.
+        if (!Storage::unpack(*document.activePage())) {
+            document.undo();
+            result = false;
+            ui.hint = "Could not read page.";
+        }
+        inactivePages.checkout(document.activePage()->id);
         canvas = std::move(document.activePage()->canvas);
         return result;
     }
 
+    void saveAtStrokeBoundary(int64_t now) {
+        if (atHome() || mode != Mode::Idle || !(canvas.dirty_flag || document.dirty)) return;
+        if (!saveDeadline) saveDeadline = now + 10000;
+        if (now >= saveDeadline && !saver.busy()) queueSave();
+    }
+
     void queueSave() {
-        AsyncSaver::TextFiles texts{{data + "/last-board", current}};
+        AsyncSaver::TextFiles texts;
+        if (!saved) texts.emplace_back(data + "/last-board", current);
         if (rememberPen) {
             texts.push_back({data + "/digitizer", "1"});
             rememberPen = false;
         }
-        saver.enqueue(documentPath(), withDocument(Storage::snapshotDocument), thumbPath(), std::move(texts));
-        saved = true;
+        document.activePage()->canvas = std::move(canvas);
+        auto snapshot = inactivePages.capture(document);
+        canvas = std::move(document.activePage()->canvas);
+        saver.enqueue(documentPath(), std::move(snapshot), thumbPath(), std::move(texts));
+        saveDeadline = 0;
         canvas.dirty_flag = document.dirty = false;
     }
 
     void saveFailed() {
         canvas.dirty_flag = true;
-        ui.panel = Controls::Panel::None;
         ui.hidden = false;
-        ui.hint = "Save failed. Check the reader's free space and try again.";
+        ui.panel = Controls::Panel::Menu;
+        ui.screen = Controls::Screen::SaveError;
+        saveDeadline = 0;
+        ui.hint = "Save failed";
         expire = 0;
         rebuildFull();
     }
 
     void activateBoard(std::string name, NotebookDocument next, bool persisted) {
-        nextCheckpoint = 0;
+        inactivePages.clear();
+        ui.tiles.clear();
+        saveDeadline = nextCheckpoint = 0;
         current = std::move(name);
         document = std::move(next);
         canvas = std::move(document.activePage()->canvas);
         saved = persisted;
+        saver.takeCommit();
         ui.tool = art::Pen;
         ui.confirmClear = false;
         navigationPreview.invalidate();
         panTiles.reset(canvas.camera);
-        if (saved) Storage::writeTextAtomic(data + "/last-board", current);
+        if (saved) {
+            std::string last;
+            if (!Storage::readFile(data + "/last-board", last, 256) || last != current)
+                Storage::writeTextAtomic(data + "/last-board", current);
+        }
     }
 
     bool loadBoard(const std::string& name) {
         NotebookDocument next;
-        if (!Storage::openBoard(data + "/" + name, next)) return false;
+        if (!Storage::openBoard(data + "/" + name, next, true)) return false;
         bool recovered = Storage::recoverCheckpoint(data + "/" + name + ".indb", next);
         activateBoard(name, std::move(next), true);
         if (recovered) ui.hint = "Recovered unsaved changes.";
@@ -976,15 +1076,50 @@ private:
         return canvas.render(surface, clip, activeStroke());
     }
 
+    size_t tileStart = 0;
+    void renderPagePreview(size_t index, Surface8& image) const {
+        const auto& page = document.pages[index];
+        if (page.encoded) {
+            Canvas decoded;
+            if (Storage::parseNotebook(*page.encoded, decoded, true)) Storage::renderFitted(decoded, image);
+        } else Storage::renderFitted(index == document.active ? canvas : page.canvas, image);
+    }
+
     void overlay() {
+        ui.pageNumber = document.active + 1;
+        ui.pageCount = document.pageCount();
         if (ui.panel == Controls::Panel::Document) {
-            ui.pageNumber = document.active + 1;
-            ui.pageCount = document.pageCount();
+            ui.pageTitle = document.activePage()->name;
+            ui.canRestorePage = document.canRestorePage();
             ui.layerCount = canvas.layers.size();
             if (const auto* layer = canvas.findLayer(canvas.activeLayerId)) {
                 ui.layerNumber = size_t(layer - canvas.layers.data()) + 1;
-                ui.layerVisible = layer->visible;
-                ui.layerLocked = layer->locked;
+            }
+            // Keep the active item in view and fill both ends of a three-item strip.
+            auto firstVisible = [](size_t current, size_t count) -> size_t {
+                return current < 2 || count <= 3 ? 0 : std::min(current - 2, count - 3);
+            };
+            ui.layerStart = firstVisible(ui.layerNumber, ui.layerCount);
+            ui.gridStart = firstVisible(ui.pageNumber, ui.pageCount);
+            ui.layerRows.clear();
+            if (ui.showLayers) {
+                for (size_t i = ui.layerStart; i < std::min(ui.layerStart + 3, canvas.layers.size()); ++i) {
+                    const auto& layer = canvas.layers[i];
+                    ui.layerRows.push_back({layer.name, layer.visible, layer.locked});
+                }
+            } else {
+                if (tileStart != ui.gridStart) ui.tiles.clear();
+                tileStart = ui.gridStart;
+                ui.tiles.resize(std::min<size_t>(3, document.pageCount()-ui.gridStart));
+                for (size_t n = 0; n < ui.tiles.size(); ++n) {
+                    size_t i = ui.gridStart+n;
+                    auto& tile = ui.tiles[n];
+                    tile.name = document.pages[i].name;
+                    if (tile.image.pixels.empty() || i == document.active) {
+                        tile.image.resize(Storage::kThumbW, Storage::kThumbH);
+                        renderPagePreview(i, tile.image);
+                    }
+                }
             }
         }
         ui.canUndo = canvas.canUndo();
@@ -1174,6 +1309,21 @@ private:
         std::vector<NoteLibrary::FolderInfo> folders;
         if (!library.scan(data, folders)) ui.hint = "Some notes could not be listed.";
         ui.librarySize = library.size();
+        ui.resumeId = current;
+        if (current.empty()) Storage::readFile(data + "/last-board", ui.resumeId, 256);
+        if (!library.contains(ui.resumeId)) ui.resumeId.clear();
+        if (!ui.resumeId.empty()) {
+            ui.resumeTitle = NoteLibrary::title(data, ui.resumeId);
+            std::string folder;
+            if (Storage::readFile(data + "/" + ui.resumeId + ".folder", folder, 48) && !folder.empty())
+                ui.resumeTitle = folder + " / " + ui.resumeTitle;
+            uint32_t header[4];
+            std::ifstream input(data + "/" + ui.resumeId + ".indb", std::ios::binary);
+            if (input.read(reinterpret_cast<char*>(header), sizeof header) &&
+                header[0] == Storage::kDocumentMagic && header[1] == Storage::kDocumentVersion &&
+                header[2] > 1 && header[2] <= 512 && header[3] < header[2])
+                ui.resumeTitle += "    " + std::to_string(header[3]+1) + "/" + std::to_string(header[2]);
+        }
         ui.folderCards.clear();
         ui.folderCards.reserve(folders.size());
         bool currentFolderExists = ui.currentFolder.empty();
@@ -1190,7 +1340,7 @@ private:
         ui.notes.clear();
         ui.page = 0;
         thumbnailPage = -1;
-        library.filter(ui.currentFolder, ui.search, ui.alphabetic,
+        library.filter(ui.globalSearch && !ui.search.empty() ? "" : ui.currentFolder, ui.search, ui.alphabetic,
                        [&](const auto& id, const auto& title, const auto& folder) {
                            if (id == focus) ui.page = int(ui.notes.size()) / Controls::notesPageSize;
                            ui.notes.push_back({id, title, folder, {}});
@@ -1246,6 +1396,7 @@ private:
             if (loadBoard(name)) return;
         // Stay on Home when every remaining file is unreadable.
         current.clear();
+        inactivePages.clear();
         document = {};
         canvas = {};
         saved = false;
@@ -1381,7 +1532,39 @@ private:
         bool repaintPage = false;
         const auto* layer = canvas.findLayer(canvas.activeLayerId);
         if (!layer) return;
+        bool confirmed = ui.confirmRemoval;
+        ui.confirmRemoval = false;
         switch (action) {
+            case C::LayersTab:
+                ui.showLayers = !ui.showLayers;
+                break;
+            case C::RenameLayer:
+                if (!askText(PromptLayerName, "Layer name", layer->name, 48)) ui.hint = "Keyboard unavailable.";
+                break;
+            case C::LayerRow: case C::LayerRow+1: case C::LayerRow+2: {
+                size_t index = ui.layerStart + action - C::LayerRow;
+                if (index < canvas.layers.size()) canvas.setActiveLayer(canvas.layers[index].id);
+                break;
+            }
+            case C::JumpDocument:
+            case C::RenamePage: {
+                bool jump = action == C::JumpDocument;
+                if (!askText(jump ? PromptDocumentPage : PromptPageName, jump ? "Go to page" : "Page name",
+                             jump ? std::to_string(document.active+1) : ui.pageTitle, jump ? 3 : 48))
+                    ui.hint = "Keyboard unavailable.";
+                break;
+            }
+            case C::GridPage: case C::GridPage+1: case C::GridPage+2:
+                repaintPage = withDocument([&](auto& doc) { return doc.switchTo(ui.gridStart + action - C::GridPage); });
+                ui.panel = C::Panel::None;
+                break;
+            case C::RemovePage: ui.confirmRemoval = !confirmed; break;
+            case C::ConfirmRemove:
+                if (confirmed) repaintPage = withDocument([](auto& doc) { return doc.removeActive(); });
+                break;
+            case C::RestorePage:
+                if (document.canRestorePage()) repaintPage = withDocument([](auto& doc) { return doc.undo(); });
+                break;
             case C::DocumentPagePrev:
             case C::DocumentPageNext: {
                 bool next = action == C::DocumentPageNext;
@@ -1409,12 +1592,16 @@ private:
             case C::DocumentAddLayer:
                 if (!canvas.addLayer()) ui.hint = "Page has reached the layer limit.";
                 break;
-            case C::DocumentToggleLayerVisible:
-                repaintPage = canvas.setLayerVisible(layer->id, !layer->visible);
+            case C::LayerEye: case C::LayerEye+1: case C::LayerEye+2:
+            case C::LayerLock: case C::LayerLock+1: case C::LayerLock+2: {
+                bool lock = action >= C::LayerLock;
+                size_t index = ui.layerStart + action - (lock ? C::LayerLock : C::LayerEye);
+                if (index >= canvas.layers.size()) break;
+                const auto& row = canvas.layers[index];
+                if (lock) canvas.setLayerLocked(row.id, !row.locked);
+                else repaintPage = canvas.setLayerVisible(row.id, !row.visible);
                 break;
-            case C::DocumentToggleLayerLocked:
-                canvas.setLayerLocked(layer->id, !layer->locked);
-                break;
+            }
         }
         if (!ui.hint.empty()) expire = lastInput + 1800;
         if (repaintPage) {
@@ -1427,13 +1614,27 @@ private:
         pending.merge(RefreshKind::Partial, dirty);
     }
 
+    FileJob fileJob;
+
+    void previewPDF() {
+        ui.exportPreview.resize(180, 240);
+        size_t index = ui.pdfFirst - 1;
+        renderPagePreview(index, ui.exportPreview);
+    }
+
     void chooseExport(int format) {
         ui.format = format;
-        const char* extension = format == Controls::AsSVG ? ".svg" : ".png";
+        const char* extension = format == Controls::AsSVG ? ".svg" : format == Controls::AsPDF ? ".pdf"
+                                : format == Controls::AsNotebook ? ".indb" : ".png";
+        if (format == Controls::AsPDF) {
+            ui.pdfFirst = 1;
+            ui.pdfLast = document.pageCount();
+            previewPDF();
+        }
         std::error_code ec;
         for (int copy = 1; copy <= 9999; ++copy) {
             auto suffix = copy == 1 ? std::string{} : "-" + std::to_string(copy);
-            auto filename = current + suffix + extension;
+            auto filename = (format == Controls::AsNotebook ? "Images/" : "") + current + suffix + extension;
             if (std::filesystem::exists(data + "/" + filename, ec)) continue;
             if (ec) break;
             ui.exportName = std::move(filename);
@@ -1443,6 +1644,36 @@ private:
         ui.hint = "Cannot create another copy.";
     }
 
+    void finishFileJob() {
+        fileJob.finish();
+        ui.panel = Controls::Panel::None;
+        ui.screen = Controls::Screen::Library;
+        ui.hint.clear();
+        if (ui.importing && fileJob.ok && !fileJob.cancelled()) {
+            startDraft({{}, 1.0f, {}, std::move(fileJob.image)}, canvas.items.size());
+        } else if (!ui.importing && fileJob.ok) {
+            ui.hint = "Saved " + ui.exportName;
+        } else if (!fileJob.cancelled()) {
+            ui.hint = ui.importing ? "Could not open the image. Try a smaller PNG, JPG or BMP."
+                                   : "Export failed. Check free space.";
+        }
+        fileJob.image.reset();
+        expire = lastInput + 2800;
+        rebuildFull();
+    }
+
+    template<class Work>
+    void startFileJob(bool importing, Work work) {
+        ui.importing = importing;
+        ui.panel = Controls::Panel::Menu;
+        ui.screen = Controls::Screen::Working;
+        ui.hint.clear();
+        bool background = host_ && host_->periodicTicks;
+        fileJob.start(std::move(work), background);
+        if (!background) finishFileJob();
+        else rebuildFull();
+    }
+
     void exportCopy() {
         const auto path = data + "/" + ui.exportName;
         std::error_code ec;
@@ -1450,18 +1681,49 @@ private:
             ui.hint = "File already exists. Choose the format again.";
             return;
         }
-        bool ok = false;
-        if (ui.format == Controls::AsSVG) {
-            ok = Storage::exportSVG(path, canvas);
-        } else {
-            canvas.render(surface, {0,0,surface.width,surface.height});
-            ok = Storage::exportPNG(path, surface);
-        }
-        if (ok) {
-            ui.panel = Controls::Panel::None;
-            ui.hint = "Saved " + ui.exportName;
-            expire = lastInput + 2800;
-        } else ui.hint = "Export failed. Check free space.";
+        int format = ui.format;
+        Storage::NotebookSnapshot snap;
+        if (format == Controls::AsSVG || format == Controls::AsPNG) snap = Storage::snapshot(canvas);
+        startFileJob(false, [path, format, snap = std::move(snap), source = documentPath(),
+                             first = ui.pdfFirst, last = ui.pdfLast, w = surface.width, h = surface.height]
+                             (const std::atomic<bool>& cancel) mutable {
+            auto temp = path + ".exporting";
+            bool ok = false;
+            if (format == Controls::AsPDF) ok = exportPDF(temp, source, first, last, cancel);
+            else if (format == Controls::AsNotebook) ok = copyNotebook(source, temp, cancel);
+            else {
+                Canvas page;
+                if (!snap.valid || !Storage::parseNotebook(snap.head, page, false)) return false;
+                page.items = std::move(snap.items);
+                if (format == Controls::AsSVG) ok = Storage::exportSVG(temp, page);
+                else {
+                    Surface8 view;
+                    view.resize(w, h);
+                    page.render(view, {0,0,w,h});
+                    ok = Storage::exportPNG(temp, view);
+                }
+            }
+            if (!ok) return false;
+            std::error_code ec;
+            if (!cancel && !std::filesystem::exists(path, ec) && !ec && ::rename(temp.c_str(), path.c_str()) == 0)
+                return true;
+            ::unlink(temp.c_str());
+            return false;
+        });
+    }
+
+    std::vector<std::string> trashed;
+
+    void browseTrash() {
+        ui.screen = Controls::Screen::Trash;
+        trashed = Trash::list(data);
+        ui.trashCount = trashed.size();
+        if (trashed.empty()) return;
+        ui.trashIndex = std::min(ui.trashIndex, trashed.size() - 1);
+        const auto& id = trashed[ui.trashIndex];
+        if (!Storage::readFile(data + "/.trash/" + id + ".title", ui.trashTitle, 256))
+            ui.trashTitle = id.substr(id.find('-') + 1);
+        ui.trashBytes = Trash::bytes(data, id);
     }
 
     bool homeAction(int action) {
@@ -1470,6 +1732,37 @@ private:
         ui.hint.clear();
         expire = 0;
         switch (action) {
+        case C::ContinueNote:
+            if (current == ui.resumeId || switchBoard(ui.resumeId, false)) ui.panel = C::Panel::None;
+            break;
+        case C::SearchScope:
+            ui.globalSearch = !ui.globalSearch;
+            filterNotes();
+            break;
+        case C::ShowTrash:
+            ui.trashIndex = 0;
+            browseTrash();
+            break;
+        case C::PurgeNote: ui.screen = S::Purge; break;
+        case C::ConfirmPurge:
+            if (ui.screen == S::Purge && ui.trashIndex < trashed.size()) {
+                if (!Storage::deleteNotebook(data + "/.trash", trashed[ui.trashIndex]))
+                    ui.hint = "Could not delete note.";
+                browseTrash();
+            }
+            break;
+        case C::RestoreNote:
+            if (ui.screen == S::Trash && ui.trashIndex < trashed.size()) {
+                if (Trash::restore(data, trashed[ui.trashIndex], unusedName())) {
+                    ui.screen = S::Library;
+                    ui.currentFolder.clear();
+                    ui.search.clear();
+                    listNotes();
+                    ui.hint = "Note restored";
+                    expire = lastInput + 2200;
+                } else ui.hint = "Could not restore note.";
+            }
+            break;
         case C::DismissHint: break;
         case art::Menu:
             if (!current.empty()) ui.panel = C::Panel::None;
@@ -1480,8 +1773,39 @@ private:
             ui.screen = S::Library;
             listNotes();
             break;
+        case C::RetrySave:
+            if (forceSave()) {
+                ui.panel = C::Panel::None;
+                ui.hint = "Saved";
+                expire = lastInput + 2000;
+            }
+            break;
+        case C::RescueCopy: {
+            auto name = unusedName();
+            if (!name.empty() && withDocument([&](auto& doc) {
+                    return Storage::saveDocument(data + "/" + name + ".indb", doc);
+                })) {
+                current = name;
+                saved = true;
+                canvas.dirty_flag = document.dirty = false;
+                saveDeadline = 0;
+                Storage::writeTextAtomic(data + "/last-board", current);
+                ui.panel = C::Panel::None;
+                ui.hint = "Saved as " + name;
+                expire = lastInput + 2600;
+            } else ui.hint = "Could not save a copy.";
+            break;
+        }
         case C::Back:
-            if (ui.screen == S::MoveFolder) {
+            if (ui.screen == S::Working) { fileJob.requestCancel(); break; }
+            if (ui.screen == S::SaveError) {
+                ui.panel = C::Panel::None;
+                ui.hint = "Unsaved changes";
+                break;
+            }
+            if (ui.screen == S::Purge) ui.screen = S::Trash;
+            else if (ui.screen == S::Trash) ui.screen = S::Settings;
+            else if (ui.screen == S::MoveFolder) {
                 ui.screen = S::Library;
                 changePage(savedNotePage_);
             } else if (ui.screen == S::Delete) {
@@ -1536,6 +1860,10 @@ private:
             break;
         }
         case C::MoveSelected:
+            if (ui.screen == S::Actions && ui.menuIndex < ui.notes.size()) {
+                ui.selecting = true;
+                ui.selectedIds = {ui.notes[ui.menuIndex].id};
+            }
             if (ui.selecting && !ui.selectingFolders && !ui.selectedIds.empty()) {
                 ui.pickerFolders.clear();
                 for (const auto& f : ui.folderCards)
@@ -1620,7 +1948,7 @@ private:
                 std::unordered_set<std::string> failedFolders;
                 for (const auto& folder : ui.selectedIds) {
                     for (const auto& id : library.notesInFolder(folder)) {
-                        if (!Storage::deleteNotebook(data, id)) {
+                        if (!Trash::put(data, id)) {
                             ++failed;
                             failedFolders.insert(folder);
                         } else if (id == current) {
@@ -1670,6 +1998,7 @@ private:
             filterNotes(current);
             break;
         case C::SearchNotes:
+            ui.globalSearch = false;
             if (!ui.search.empty()) {
                 ui.search.clear();
                 filterNotes(current);
@@ -1682,7 +2011,7 @@ private:
                     auto id = std::move(ui.deletingNote);
                     ui.deletingNote.clear();
                     saver.flush();
-                    if (!Storage::deleteNotebook(data, id)) ui.hint = "Could not delete note.";
+                    if (!Trash::put(data, id)) ui.hint = "Could not delete note.";
                     else if (id == current) openNextValidNote();
                     clearSelection();
                     ui.deletingFolders = false;
@@ -1695,7 +2024,7 @@ private:
                     bool deletedCurrent = false;
                     size_t failed = 0;
                     for (const auto& id : ui.selectedIds) {
-                        if (!Storage::deleteNotebook(data, id)) ++failed;
+                        if (!Trash::put(data, id)) ++failed;
                         else if (id == current) deletedCurrent = true;
                     }
                     if (deletedCurrent) openNextValidNote();
@@ -1714,6 +2043,12 @@ private:
             break;
         case C::Previous:
         case C::Next:
+            if (ui.screen == S::Trash) {
+                if (action == C::Previous && ui.trashIndex) --ui.trashIndex;
+                if (action == C::Next) ++ui.trashIndex;
+                browseTrash();
+                break;
+            }
             changePage(ui.page + (action == C::Previous ? -1 : 1));
             break;
         case C::New:
@@ -1728,7 +2063,11 @@ private:
                 ui.screen = S::Library;
             }
             break;
-        case C::AsSVG: case C::AsPNG:
+        case C::PDFRange:
+            if (!askText(PromptPDFRange, "Page or range", std::to_string(ui.pdfFirst) + "-" +
+                         std::to_string(ui.pdfLast), 12)) ui.hint = "Keyboard unavailable.";
+            break;
+        case C::AsSVG: case C::AsPNG: case C::AsPDF: case C::AsNotebook:
             chooseExport(action);
             break;
         case C::WriteExport: exportCopy(); break;
@@ -1864,9 +2203,12 @@ private:
                 ui.panel = Panel::None;
                 const auto kind = classifyImport(ui.files[idx].path);
                 if (kind == ImportKind::Image) {
-                    auto img = importImage(ui.files[idx].path);
-                    if (img) startDraft({{}, 1.0f, {}, img}, canvas.items.size());
-                    else ui.hint = "Could not open the image. Try a smaller PNG, JPG or BMP.";
+                    startFileJob(true, [job = &fileJob, path = ui.files[idx].path](const auto& cancel) {
+                        if (cancel) return false;
+                        job->image = importImage(path);
+                        return bool(job->image);
+                    });
+                    return;
                 } else if (kind == ImportKind::Page) {
                     Canvas imported;
                     if (Storage::loadNotebook(ui.files[idx].path, imported)) {
@@ -1884,7 +2226,7 @@ private:
                     if (!forceSave()) return;
                     NotebookDocument imported;
                     const auto& path = ui.files[idx].path;
-                    bool loaded = Storage::loadDocument(path, imported);
+                    bool loaded = Storage::loadDocument(path, imported, true);
                     auto nextName = loaded ? unusedName() : std::string{};
                     if (loaded && nextName.empty()) {
                         ui.panel = old;
@@ -1909,6 +2251,13 @@ private:
 
         if (action != Controls::ClearCanvas) ui.confirmClear = false;
 
+        if (action >= Controls::MoreRow) {
+            ui.menuIndex = action - Controls::MoreRow;
+            ui.panel = Panel::Menu;
+            ui.screen = Controls::Screen::Actions;
+            rebuildFull();
+            return;
+        }
         if (action >= Controls::DeleteRow) {
             int idx = action - Controls::DeleteRow;
             if (idx >= 0 && idx < int(ui.notes.size()) && ui.librarySize > 1) {
@@ -1923,6 +2272,7 @@ private:
         if (action >= Controls::RenameRow) {
             int idx = action - Controls::RenameRow;
             if (idx >= 0 && idx < int(ui.notes.size())) {
+                ui.screen = Controls::Screen::Library;
                 renameTarget = ui.notes[idx].id;
                 ui.panel = Panel::Menu;
                 if (!askText(PromptNoteTitle, "Rename note", NoteLibrary::title(data, renameTarget), 48)) {
@@ -2028,17 +2378,47 @@ private:
             case art::Gear:
                 if (old != Panel::Settings) ui.panel = Panel::Settings;
                 break;
-            case Controls::DocumentOpen:
-                ui.panel = Panel::Document;
+            case Controls::PresetA:
+            case Controls::PresetB: {
+                auto preset = ui.presets[action - Controls::PresetA];
+                ui.tool = art::Pen;
+                ui.activeBrush = preset.brush;
+                ui.halfPixels = preset.width;
+                ui.inkShade = preset.shade;
                 break;
+            }
+            case Controls::StoreA:
+            case Controls::StoreB: {
+                int i = action - Controls::StoreA;
+                auto value = std::to_string(int(ui.activeBrush)) + " " + std::to_string(ui.halfPixels)
+                           + " " + std::to_string(ui.inkShade);
+                if (Storage::writeTextAtomic(data + "/preset-" + std::to_string(i), value)) {
+                    ui.presets[i] = {ui.activeBrush, ui.halfPixels, ui.inkShade};
+                    ui.hint = i ? "Pen B saved" : "Pen A saved";
+                } else ui.hint = "Could not save pen.";
+                expire = lastInput + 1800;
+                ui.panel = Panel::Brushes;
+                break;
+            }
+            case Controls::DocumentOpen:
+                ui.showLayers = false;
+                ui.confirmRemoval = false;
+                if (old != Panel::Document) ui.panel = Panel::Document;
+                break;
+            case Controls::LayersTab: case Controls::RenameLayer:
+            case Controls::LayerRow: case Controls::LayerRow+1: case Controls::LayerRow+2:
+            case Controls::GridPage: case Controls::GridPage + 1:
+            case Controls::GridPage + 2:
+            case Controls::JumpDocument: case Controls::RenamePage:
+            case Controls::RemovePage: case Controls::ConfirmRemove: case Controls::RestorePage:
             case Controls::DocumentPagePrev:
             case Controls::DocumentPageNext:
             case Controls::DocumentAddPage:
             case Controls::DocumentLayerPrev:
             case Controls::DocumentLayerNext:
             case Controls::DocumentAddLayer:
-            case Controls::DocumentToggleLayerVisible:
-            case Controls::DocumentToggleLayerLocked:
+            case Controls::LayerEye: case Controls::LayerEye+1: case Controls::LayerEye+2:
+            case Controls::LayerLock: case Controls::LayerLock+1: case Controls::LayerLock+2:
                 editDocument(action, oldChrome);
                 return;
             case art::Menu:
@@ -2184,12 +2564,15 @@ private:
                 ui.badgeHidden = false;
                 break;
 
-            case Controls::Export:
+            case Controls::Export: {
+                std::error_code ec;
+                if (!std::filesystem::exists(documentPath(), ec)) saved = false;
                 if (!forceSave()) return;
                 ui.panel = Panel::Menu;
                 ui.screen = Controls::Screen::Format;
                 rebuildFull();
                 return;
+            }
             case Controls::Leave:
                 if (old != Panel::ConfirmExit) {
                     ui.panel = Panel::ConfirmExit;
@@ -2811,8 +3194,12 @@ private:
             auto bounds = lasso.transformed();
             bool valid = Storage::saneCoord(bounds.x0) && Storage::saneCoord(bounds.y0) &&
                          Storage::saneCoord(bounds.x1) && Storage::saneCoord(bounds.y1);
-            RectI dirty = selectionBox(lasso.bounds).expanded(DraftController::kWireRefreshPad);
-            dirty.include(lasso.painted);
+            // The cached preview already erased the source. Restore only the
+            // wire handles before painting the destination, even for long moves.
+            RectI dirty;
+            if (lasso.cached)
+                DraftController::drawHandles(surface, lasso.wireBox, surface.height, true, &background);
+            else dirty = selectionBox(lasso.bounds).expanded(DraftController::kWireRefreshPad);
             RectI settle = lasso.swept;
             valid = valid && canvas.transformSelection(lasso.anchor, lasso.delta, lasso.scale);
             lasso = {};
