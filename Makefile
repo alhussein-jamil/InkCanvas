@@ -11,7 +11,7 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 DIST_DIR = $(BUILD_DIR)/dist
 DIST_NAME = InkCanvas-$(VERSION)-pb1030
 
-.PHONY: all test bench audit pb1030 qemu-test icons check-icons screenshots dist clean
+.PHONY: all test bench audit audit-workflows pb1030 qemu-test icons check-icons screenshots dist clean
 
 all: test qemu-test check-icons
 
@@ -21,6 +21,10 @@ $(BUILD_DIR):
 audit: $(BUILD_DIR)
 	$(CXX_HOST) $(CXXFLAGS_COMMON) docs/audit/probe.cpp src/notes/image.cpp -o $(BUILD_DIR)/audit
 	$(BUILD_DIR)/audit --compare
+
+audit-workflows: $(BUILD_DIR)
+	$(CXX_HOST) $(CXXFLAGS_COMMON) docs/audit/workflows.cpp src/notes/image.cpp -o $(BUILD_DIR)/workflows
+	$(BUILD_DIR)/workflows
 
 bench: $(BUILD_DIR)
 	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/bench_input.cpp src/notes/image.cpp -o $(BUILD_DIR)/bench_input
