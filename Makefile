@@ -11,20 +11,32 @@ VERSION ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
 DIST_DIR = $(BUILD_DIR)/dist
 DIST_NAME = InkCanvas-$(VERSION)-pb1030
 
-.PHONY: all test bench pb1030 qemu-test icons check-icons dist clean
+.PHONY: all test bench audit pb1030 qemu-test icons check-icons screenshots dist clean
 
 all: test qemu-test check-icons
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
 
+audit: $(BUILD_DIR)
+	$(CXX_HOST) $(CXXFLAGS_COMMON) docs/audit/probe.cpp src/notes/image.cpp -o $(BUILD_DIR)/audit
+	$(BUILD_DIR)/audit --compare
+
 bench: $(BUILD_DIR)
 	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/bench_input.cpp src/notes/image.cpp -o $(BUILD_DIR)/bench_input
 	$(BUILD_DIR)/bench_input
 
 test: $(BUILD_DIR)
+	@if [ -n "$$INK_DASHBOARD_PREVIEWS" ]; then mkdir -p "$$INK_DASHBOARD_PREVIEWS"; fi
 	$(CXX_HOST) $(CXXFLAGS_COMMON) src/tests/test_core.cpp src/notes/image.cpp -o $(BUILD_DIR)/test_core
 	$(BUILD_DIR)/test_core
+
+screenshots: export INK_DASHBOARD_PREVIEWS := $(abspath $(BUILD_DIR))/previews
+screenshots: test
+	@set -e; for view in notes brushes presets pages layers; do \
+		ffmpeg -loglevel error -y -i "$$INK_DASHBOARD_PREVIEWS/$$view.png" \
+			-compression_level 9 -pred mixed "docs/images/$$view.png"; \
+	done
 
 pb1030: $(BUILD_DIR)
 	$(CXX_ARM) $(CXXFLAGS_ARM) -DINKCANVAS_VERSION='"$(VERSION)"' src/platform/main_pocketbook.cpp src/notes/image.cpp -o $(BUILD_DIR)/InkCanvas.bin -ldl -lm

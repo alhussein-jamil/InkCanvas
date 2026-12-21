@@ -1,44 +1,37 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 260" width="960" height="260">
-  <rect x="1" y="1" width="958" height="258" rx="14" fill="#fafafa" stroke="#222222" stroke-width="2"/>
-  <text x="480" y="34" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#141414">From stylus to screen (ARMv7 NEON, InkView 6.11)</text>
-
-  <g font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" text-anchor="middle">
-    <rect x="28" y="62" width="164" height="112" rx="10" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <text x="110" y="92" font-size="14" font-weight="700" fill="#141414">InkView input</text>
-    <text x="110" y="116" font-size="12" fill="#444444">EVT_MTSYNC</text>
-    <text x="110" y="136" font-size="12" fill="#444444">TP_DIGITIZER</text>
-    <text x="110" y="156" font-size="12" fill="#444444">Pressure: 0 to 4095</text>
-
-    <line x1="192" y1="118" x2="220" y2="118" stroke="#141414" stroke-width="2.5"/>
-    <polygon points="220,112 232,118 220,124" fill="#141414"/>
-
-    <rect x="234" y="62" width="164" height="112" rx="10" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <text x="316" y="92" font-size="14" font-weight="700" fill="#141414">AppShell and input</text>
-    <text x="316" y="116" font-size="12" fill="#444444">PlatformHost</text>
-    <text x="316" y="136" font-size="12" fill="#444444">StylusClassifier</text>
-    <text x="316" y="156" font-size="12" fill="#444444">220 ms post-lift debounce</text>
-
-    <line x1="398" y1="118" x2="426" y2="118" stroke="#141414" stroke-width="2.5"/>
-    <polygon points="426,112 438,118 426,124" fill="#141414"/>
-
-    <rect x="440" y="62" width="188" height="112" rx="10" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <text x="534" y="92" font-size="14" font-weight="700" fill="#141414">WorkspaceView</text>
-    <text x="534" y="116" font-size="12" fill="#444444">NotesWorkspace + UiChrome</text>
-    <text x="534" y="136" font-size="12" fill="#444444">SpatialIndex and wireframe</text>
-    <text x="534" y="156" font-size="12" fill="#444444">Surface8 and 16.16 blit</text>
-
-    <line x1="628" y1="118" x2="656" y2="118" stroke="#141414" stroke-width="2.5"/>
-    <polygon points="656,112 668,118 656,124" fill="#141414"/>
-
-    <rect x="670" y="62" width="262" height="112" rx="10" fill="#141414"/>
-    <text x="801" y="92" font-size="14" font-weight="700" fill="#ffffff">Framebuffer and E Ink updates</text>
-    <text x="801" y="116" font-size="12" fill="#dddddd">GetTaskFramebuffer() memcpy</text>
-    <text x="801" y="136" font-size="12" fill="#dddddd">PartialUpdateHandwrite (ink or outline)</text>
-    <text x="801" y="156" font-size="12" fill="#dddddd">DynamicUpdateA2, then PartialUpdate</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1140" height="418" viewBox="0 0 1140 418" role="img" aria-labelledby="title description">
+  <title id="title">InkCanvas input, display and storage paths</title>
+  <desc id="description">InkView sends pen and finger events through AppShell to NotesWorkspace. The canvas renders dirty regions for the screen. A worker saves snapshots separately.</desc>
+  <defs>
+    <marker id="tip" markerWidth="8" markerHeight="8" refX="6" refY="4" orient="auto">
+      <path d="M0 0L7 4 0 8Z" fill="#146662"/>
+    </marker>
+  </defs>
+  <rect width="1140" height="418" fill="#f6f5ee" rx="20"/>
+  <g stroke="#146662" stroke-width="3" fill="none" marker-end="url(#tip)">
+    <path d="M253 209H300"/><path d="M520 209H547V108H582"/>
+    <path d="M520 209H547V310H582"/><path d="M828 108H878"/><path d="M828 310H878"/>
   </g>
-
-  <rect x="28" y="194" width="904" height="44" rx="8" fill="#ffffff" stroke="#cccccc" stroke-width="1.5"/>
-  <text x="480" y="221" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="13" fill="#333333">
-    Atomic notebook saves (.indb) · Vector PDF and SVG, grayscale PNG · Loads libinkview.so with dlopen
-  </text>
+  <g fill="#fff" stroke="#bccbc4" stroke-width="2">
+    <rect x="34" y="134" width="219" height="150" rx="16"/>
+    <rect x="304" y="134" width="216" height="150" rx="16" fill="#143f40" stroke="#143f40"/>
+    <rect x="586" y="42" width="242" height="132" rx="16"/>
+    <rect x="586" y="244" width="242" height="132" rx="16"/>
+    <rect x="882" y="42" width="224" height="132" rx="16"/>
+    <rect x="882" y="244" width="224" height="132" rx="16"/>
+  </g>
+  <g font-family="Lato,sans-serif" text-anchor="middle" fill="#132f31">
+    <g font-size="24" font-weight="700">
+      <text x="144" y="187">InkView</text><text x="412" y="187" fill="white">NotesWorkspace</text>
+      <text x="707" y="94">Rasterizer</text><text x="994" y="94">Screen</text>
+      <text x="707" y="296">Snapshot</text><text x="994" y="296">Save worker</text>
+    </g>
+    <g font-size="20">
+      <text x="144" y="225">Pen and touch</text><text x="144" y="251">via AppShell</text>
+      <g fill="#e1f3eb">
+        <text x="412" y="225">Gestures, tools</text><text x="412" y="251">and edits</text>
+      </g>
+      <text x="707" y="132">8-bit surface</text><text x="994" y="132">InkView refresh</text>
+      <text x="707" y="334">Immutable page data</text><text x="994" y="334">Atomic file replace</text>
+    </g>
+  </g>
 </svg>

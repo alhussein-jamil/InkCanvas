@@ -1,38 +1,36 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 250" width="960" height="250">
-  <rect x="1" y="1" width="958" height="248" rx="14" fill="#ffffff" stroke="#222222" stroke-width="2"/>
-  <text x="480" y="34" text-anchor="middle" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="18" font-weight="700" fill="#141414">Gestures and shortcuts</text>
-
-  <g font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
-    <rect x="24" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
-    <rect x="64" y="74" width="136" height="84" rx="6" fill="#ffffff" stroke="#141414" stroke-width="2"/>
-    <rect x="170" y="130" width="22" height="22" rx="6" fill="#141414"/>
-    <text x="132" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Show the toolbar</text>
-    <text x="132" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap the tool button. Drawing hides it.</text>
-
-    <rect x="256" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
-    <circle cx="340" cy="116" r="14" fill="#141414"/>
-    <circle cx="388" cy="116" r="14" fill="#141414"/>
-    <line x1="306" y1="116" x2="322" y2="116" stroke="#141414" stroke-width="2.5"/>
-    <line x1="406" y1="116" x2="422" y2="116" stroke="#141414" stroke-width="2.5"/>
-    <text x="364" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Pan or zoom 15–600%</text>
-    <text x="364" y="206" text-anchor="middle" font-size="12" fill="#444444">Drag or pinch with two fingers</text>
-
-    <rect x="488" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
-    <circle cx="556" cy="116" r="11" fill="#141414"/>
-    <circle cx="584" cy="116" r="11" fill="#141414"/>
-    <circle cx="624" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
-    <circle cx="648" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
-    <circle cx="672" cy="116" r="9" fill="none" stroke="#141414" stroke-width="2.5"/>
-    <text x="596" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Undo or redo</text>
-    <text x="596" y="206" text-anchor="middle" font-size="12" fill="#444444">Tap with two to undo, three to redo</text>
-
-    <rect x="720" y="54" width="216" height="172" rx="10" fill="#f7f7f7" stroke="#141414" stroke-width="1.5"/>
-    <rect x="772" y="76" width="112" height="76" fill="#ffffff" stroke="#141414" stroke-width="2" stroke-dasharray="5,4"/>
-    <rect x="765" y="69" width="14" height="14" fill="#ffffff" stroke="#141414" stroke-width="2.5"/>
-    <rect x="877" y="69" width="14" height="14" fill="#ffffff" stroke="#141414" stroke-width="2.5"/>
-    <rect x="765" y="145" width="14" height="14" fill="#ffffff" stroke="#141414" stroke-width="2.5"/>
-    <rect x="877" y="145" width="14" height="14" fill="#141414" stroke="#141414" stroke-width="2.5"/>
-    <text x="828" y="184" text-anchor="middle" font-size="14" font-weight="700" fill="#141414">Move or resize a photo</text>
-    <text x="828" y="206" text-anchor="middle" font-size="12" fill="#444444">Drag the photo or grab a corner</text>
+<svg xmlns="http://www.w3.org/2000/svg" width="1080" height="238" viewBox="0 0 1080 238" role="img" aria-labelledby="title">
+  <title id="title">Two fingers drag to pan, pinch to zoom or tap to undo. Three fingers tap to redo.</title>
+  <defs>
+    <g id="touch">
+      <circle r="23" fill="#d5e6de"/>
+      <circle r="13" fill="#146662"/>
+    </g>
+    <g id="tap">
+      <use href="#touch"/>
+      <path d="M-20-24Q0-40 20-24M-20 24Q0 40 20 24" fill="none" stroke="#146662" stroke-width="3" stroke-linecap="round"/>
+    </g>
+    <path id="arrow" d="M0 0H43M29-14L43 0 29 14" stroke="#c64d24" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  </defs>
+  <rect width="1080" height="238" rx="20" fill="#f6f5ee"/>
+  <path d="M270 36V202M540 36V202M810 36V202" stroke="#bac8c0" stroke-width="2"/>
+  <g transform="translate(135 79)">
+    <use href="#touch" x="-26" y="-25"/><use href="#touch" x="-26" y="25"/>
+    <use href="#arrow" x="16" y="-25"/><use href="#arrow" x="16" y="25"/>
+  </g>
+  <g transform="translate(405 79) rotate(-30)">
+    <use href="#touch" x="29"/><use href="#touch" x="-29"/>
+    <use href="#arrow" x="64"/><use href="#arrow" x="64" transform="rotate(180)"/>
+  </g>
+  <use href="#tap" x="646" y="79"/><use href="#tap" x="704" y="79"/>
+  <use href="#tap" x="887" y="79"/><use href="#tap" x="945" y="79"/><use href="#tap" x="1003" y="79"/>
+  <g text-anchor="middle" font-family="Lato,sans-serif" fill="#132f31">
+    <g font-size="30" font-weight="700">
+      <text x="135" y="163">Pan</text><text x="405" y="163">Zoom</text>
+      <text x="675" y="163">Undo</text><text x="945" y="163">Redo</text>
+    </g>
+    <g font-size="21">
+      <text x="135" y="199">Drag together</text><text x="405" y="199">Pinch or spread</text>
+      <text x="675" y="199">Tap with two</text><text x="945" y="199">Tap with three</text>
+    </g>
   </g>
 </svg>

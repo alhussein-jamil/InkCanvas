@@ -24,4 +24,4 @@ jobs:
         run: ./scripts/build_pb1030.sh
 
       - name: Benchmark drawing and input
-        run: make bench
+        run: make bench audit
