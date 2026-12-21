@@ -2,6 +2,8 @@
 
 On the 32-page host workload, reusing unchanged page data cut median snapshot capture from 8.949 ms to 0.282 ms. The writer still commits the whole notebook. End-to-end save time in the same test fell from 29.449 ms to 20.558 ms. These measurements cover the host, not the physical reader.
 
+The [reader experience audit](experience.md) covers editing, navigation, recovery and display behavior. Run `make audit-workflows` to replay the interaction checks on disposable notebooks.
+
 ## Scope
 
 | Area | Applied changes | Limits |
