@@ -83,7 +83,7 @@ InkCanvas queues a save after two seconds of inactivity or at a stroke boundary 
 
 ## Development
 
-The C++20 app loads `libinkview.so` at runtime. Only the platform bridge depends on InkView. Host tests exercise the notebook, renderer and UI. QEMU runs the ARMv7 hard-float binary against a mock InkView library.
+The C++20 app loads `libinkview.so` at runtime. Only the platform bridge depends on InkView. Host unit tests live in `tests/unit/`, launcher tests in `tests/launcher/test_launcher.py`, and benchmarks/audits in `benchmarks/` (`bench_input.cpp`, `storage_probe.cpp`, `workflow_audit.cpp`). Both the ARMv7 hard-float binary under QEMU (`make qemu-test`) and the host binary (`make emu-test`) run against the unified PB1030 hardware emulator in `emulator/headless.cpp`, while the interactive SDL2 desktop emulator lives in `emulator/gui.cpp`. See the [engineering notes](docs/engineering.md#module-layout) for the refactored source layout.
 
 ![InkView input reaches the workspace, which renders screen updates and sends snapshots to a save worker](docs/images/architecture.svg)
 
@@ -98,10 +98,14 @@ make bench audit audit-workflows
 | Command | Result |
 | --- | --- |
 | `make test` | Host tests for ink, input, notebook workflows, storage and recovery |
-| `make qemu-test` | ARM build and simulated reader tests |
+| `make qemu-test` | ARM build and unified PB1030 emulator tests (under QEMU, including VFP `d8`–`d15` guard) |
+| `make emu-test` | Host PB1030 emulator tests (poisoned 4-buffer `/dev/ebc`, platform regressions, palm/sleeve/finger chaos) |
+| `make emu` | Interactive SDL2 PB1030 emulator with live EBC DMA pool thumbnails, waveform overlays, and chaos hotkeys |
 | `./scripts/build_pb1030.sh --dist` | Tested archive and checksum in `build/dist/`, plus an ABI report |
 | `make screenshots` | Refresh the five screenshots from host tests using FFmpeg |
 | `make icons` | Rebuild the atlas, launcher icons and [icon reference](docs/images/icon-reference.svg) with `python3-cairosvg`, `python3-pil` and `fonts-lato` |
+
+In the interactive emulator (`./scripts/run_emulator.sh`), drag with the left button to draw, right-drag for two-finger pan, and scroll to pinch zoom. Hotkeys toggle chaos scenarios and hardware keys: `[P]` bare palm (1–4 shifting contacts), `[S]` t-shirt sleeve flicker, `[T]` finger taps, `[F]` stylus/finger mode, `[E]` eraser tip, `[V]` EBC rect and contact overlay, `[G]` real/fast timing, `[O]` poison EBC pool and resume, `[C]` `kEvtPointerCancel`, `[R]` `kEvtRepaint` burst, `[U]`/`[Y]` two/three-finger undo/redo, `[1]`/`[2]`/`[3]`/`[Esc]` hardware keys.
 
 See the [reader experience audit](docs/audit/experience.md) for reproduced bugs, navigation timings and proposed fixes.
 

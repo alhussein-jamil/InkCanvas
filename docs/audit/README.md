@@ -8,7 +8,7 @@ The [reader experience audit](experience.md) covers editing, navigation, recover
 
 | Area | Applied changes | Limits |
 |---|---|---|
-| Save and recovery | [Immutable page snapshots](../../src/notes/storage.hpp), 40 MiB ink cache, streamed fingerprints, 10 s save deadline, retry and rescue copy | The writer still commits a whole notebook. The 32 MiB journal limit applies to the edited page. Recovery stops at the last successful save or checkpoint. |
+| Save and recovery | [Immutable page snapshots](../../src/notes/storage.hpp) (`src/notes/storage/{atomic_io,format,svg_export,async_saver}.hpp`), 40 MiB ink cache, streamed fingerprints, 10 s save deadline, retry and rescue copy | The writer still commits a whole notebook. The 32 MiB journal limit applies to the edited page. Recovery stops at the last successful save or checkpoint. |
 | Memory | Streamed reads, compact inactive pages, move-based stroke undo, bounded inactive history | Validation still reads all pages at open. Large pages, the most recent action and jobs in flight need additional RAM. |
 | Input and display | Dense index queries, layer ranks, narrower lasso redraw and latency histograms | Final grayscale repair remains enabled. Firmware timing and visible ink require separate measurements. |
 | Navigation | [Home](../images/notes.png), folder search scope, [page previews](../images/pages.png), [layer list](../images/layers.png), [pen presets](../images/presets.png) | Search folds ASCII and Latin-1 capitals. On-device text shaping and accessibility still need review. |
@@ -16,7 +16,7 @@ The [reader experience audit](experience.md) covers editing, navigation, recover
 
 ## Host measurements
 
-The [probe](probe.cpp) compares a full rebuild and a warm cache in the same binary. It edits one page per pair and reverses the order each time. Median of three runs of ten pairs on local ext4 NVMe storage, pinned to CPU 8. All 30 pairs produced identical notebook bytes. The 39,592,141-byte workload now also passes checkpoint recovery and compact-page round trips.
+The [probe](../../benchmarks/storage_probe.cpp) compares a full rebuild and a warm cache in the same binary. It edits one page per pair and reverses the order each time. Median of three runs of ten pairs on local ext4 NVMe storage, pinned to CPU 8. All 30 pairs produced identical notebook bytes. The 39,592,141-byte workload now also passes checkpoint recovery and compact-page round trips.
 
 | 32-page notebook | Full rebuild | Cached | Time saved |
 |---|---:|---:|---:|
@@ -42,7 +42,7 @@ An isolated 10,000-query replay with 1,800 strokes took 313.2 ms with sort and d
 
 ## Reproduce the checks
 
-Run `make bench audit` from the repository root. The [drawing benchmark](../../src/tests/bench_input.cpp) checks preview counts and hashes. The [save probe](probe.cpp) creates synthetic notebooks, compares full and cached bytes, reopens compact pages and verifies checkpoint recovery. It removes its temporary files on exit.
+Run `make bench audit` from the repository root. The [drawing benchmark](../../benchmarks/bench_input.cpp) checks preview counts and hashes. The [save probe](../../benchmarks/storage_probe.cpp) creates synthetic notebooks, compares full and cached bytes, reopens compact pages and verifies checkpoint recovery. It removes its temporary files on exit.
 
 For a timing comparison, use the same host, build flags, CPU core and storage for both runs. Check sibling-core load and available memory. Timing comparisons in CI are sensitive to other jobs, so CI checks correctness without a wall-clock threshold.
 
@@ -56,11 +56,11 @@ A paired run writes about 0.8 GB. Repeat runs before comparing medians. A change
 
 ## Menu transitions
 
-The ARM mock holds the display busy through Home, notebook and toolbar changes. It checks the entire shared framebuffer during the busy interval and after release. Intermediate menus must never replace a frame still in use. Once the controller is available, the final screen should appear in one grayscale update and stay unchanged through the idle timer.
+The unified headless PB1030 emulator (`emulator/headless.cpp`) holds the display busy through Home, notebook and toolbar changes. It checks the entire shared framebuffer during the busy interval and after release. Intermediate menus must never replace a frame still in use. `DisplayPresenter` (`src/platform/display_presenter.hpp`) defers settled UI updates for up to 250 ms while busy, coalesces consecutive `Partial` requests, and drains in-flight updates across mode changes before writing. Once the controller is available, the final screen should appear in one grayscale update and stay unchanged through the idle timer.
 
 ## Physical reader checks
 
-- Switch quickly between notebooks, settings and brushes. Look for fragments from a previous view during the transition and again after a pause. Verify that dismissing a panel does not trigger a clearing flash.
+- Switch quickly between notebooks, settings and brushes, and return from sleep, orientation changes, and OS overlays. Look for fragments from a previous view or another app during the transition and again after the 4-pass idle `/dev/ebc` scrub finishes. Verify that dismissing a panel does not trigger a clearing flash.
 
 - Record firmware, build, power state and notebook size. Check pen latency and missing ink on the panel after rapid strokes, distant edits and idle refresh.
 - Try finger navigation with a resting palm and pen strokes at each edge. Check both toolbar positions and orientations.

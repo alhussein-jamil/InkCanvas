@@ -12,7 +12,7 @@ The remaining sections include proposed work and hardware validation criteria. T
 
 ## What broke
 
-The [replay](workflows.cpp) uses disposable data. It drives actual targets for clear, folders, brush settings and timed navigation. It calls the model directly for history, page names and folder storage. These observations describe the audited revision. Each proposed test should assert the intended behavior after repair.
+The [replay](../../benchmarks/workflow_audit.cpp) uses disposable data. It drives actual targets for clear, folders, brush settings and timed navigation. It calls the model directly for history, page names and folder storage. These observations describe the audited revision. Each proposed test should assert the intended behavior after repair.
 
 | Priority | Reproduction and result | Change and regression test |
 |---|---|---|
@@ -99,7 +99,7 @@ These risks come from code review. The replay above does not simulate power loss
 
 ## Physical reader checks
 
-The intermittent flash of old menus remains **unverified on hardware**. [ScreenUpdates](https://github.com/alhussein-jamil/InkCanvas/blob/68d32bbb8e7f0205dc282b798b689f98f0c2af2f/src/platform/main_pocketbook.cpp#L302) can queue a settled view for up to 250 ms while busy. Active ink and forced refreshes follow different paths. An accurate memory buffer alone cannot establish what the panel displayed.
+The intermittent flash of old menus and foreign-app patches remains **unverified on hardware**. At revision `68d32bb`, [ScreenUpdates](https://github.com/alhussein-jamil/InkCanvas/blob/68d32bbb8e7f0205dc282b798b689f98f0c2af2f/src/platform/main_pocketbook.cpp#L302) queued settled views for up to 250 ms while busy, and active ink and forced refreshes followed different paths. Current source replaces that logic with `DisplayPresenter` (`src/platform/display_presenter.hpp`), adding waveform-mode barriers, single-flight `Partial` updates, disjoint `Handwrite` waits, and 4-pass `/dev/ebc` pool scrubbing; see [Display synchronization](../engineering.md#display-synchronization-rockchip-ebc). An accurate memory buffer alone cannot establish what the panel displayed.
 
 1. On a PB1030 with disposable notes, alternate a dark Home screen, white canvas, Shapes, Layers, Settings and Home. Repeat with fast dismissals, immediate writing, sleep and resume. Record high-frame-rate video. Include a stationary pause after each sequence to see whether a stale patch persists.
 2. In a bounded diagnostic buffer record a monotonic timestamp, view generation, input source, requested rectangle, changed bounds, busy state, submitted mode and completion. Compare the intended image, framebuffer and video at the same transition. Keep note contents out of logs.
@@ -123,4 +123,4 @@ INK_DASHBOARD_PREVIEWS="$work/ui" nice -n 12 make -j1 BUILD_DIR="$work" test ben
 nice -n 12 make -j1 BUILD_DIR="$work" audit-workflows
 ```
 
-The baseline audit passed 42 host checks. Six ARM mock checks passed under QEMU using the existing local ARM binary. The updated host suite passed 43 checks. A fresh ARM build passed all seven QEMU checks, including the final saved-file check. For a fresh cross-build with the reader toolchain installed, run `make -j1 qemu-test`. The workflow probe checks all six regressions and exits with an error on failure. Timings are informational.
+The baseline audit passed 42 host checks. Six ARM emulator checks passed under QEMU using the existing local ARM binary. The updated host suite passed 43 checks. A fresh ARM build passed all seven QEMU checks, including the final saved-file check. For a fresh cross-build with the reader toolchain installed, run `make -j1 qemu-test`. The workflow probe checks all six regressions and exits with an error on failure. Timings are informational.

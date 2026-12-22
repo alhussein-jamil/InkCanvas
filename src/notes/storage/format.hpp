@@ -1,0 +1,827 @@
+#pragma once
+
+#include "../canvas.hpp"
+#include "../document.hpp"
+#include "atomic_io.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace inkcanvas::storage_detail {
+
+struct LegacyStrokePoint {
+    float x, y;
+    uint16_t pressure, dt_ms;
+};
+static_assert(sizeof(LegacyStrokePoint) == 12);
+static_assert(sizeof(StrokePoint) == 24);
+
+inline constexpr uint32_t kMagic = 0x434B4E49u; // "INKC"
+inline constexpr uint32_t kVersion = 5;
+inline constexpr uint32_t kDocumentMagic = 0x42444E49u; // "INDB"
+inline constexpr uint32_t kDocumentVersion = 1;
+inline constexpr uint32_t kThumbMagic = 0x544B4E49u; // "INKT"
+inline constexpr uint32_t kMaxStrokePoints = Canvas::maxStrokePoints;
+inline constexpr uint32_t kMaxStrokes = Canvas::maxStrokes;
+inline constexpr size_t kMaxFileBytes = size_t(1) << 30;
+// Wider than Camera::kWorldLimit so notes saved by older builds still load.
+inline constexpr float kMaxCoord = Stroke::coordinateLimit;
+inline constexpr int kThumbW = 180;
+inline constexpr int kThumbH = 240;
+inline constexpr size_t folderRegistryLimit = 1024 * 1024;
+// A checkpoint contains just the edited page. Bind it to the precise
+// document bytes so a replaced or newer notebook cannot inherit old ink.
+inline constexpr size_t checkpointLimit = 32 * 1024 * 1024;
+
+inline bool saneCoord(float v) { return std::isfinite(v) && std::abs(v) < kMaxCoord; }
+
+inline bool validPoint(const StrokePoint& p) {
+    return saneCoord(p.x) && saneCoord(p.y) && p.pressure <= 4095 &&
+           p.tilt_x >= -9000 && p.tilt_x <= 9000 &&
+           p.tilt_y >= -9000 && p.tilt_y <= 9000 && p.timestamp_us >= 0;
+}
+
+inline std::string foldAscii(std::string value) {
+    for (char& ch : value)
+        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
+    return value;
+}
+
+inline std::vector<std::string> normalizeFolders(const std::vector<std::string>& input) {
+    std::vector<std::string> out;
+    std::unordered_set<std::string> seen;
+    out.reserve(input.size());
+    for (const auto& raw : input) {
+        std::string name = cleanName(raw);
+        if (!name.empty() && seen.insert(name).second)
+            out.push_back(std::move(name));
+    }
+    std::sort(out.begin(), out.end(), [](const std::string& a, const std::string& b) {
+        std::string fa = foldAscii(a);
+        std::string fb = foldAscii(b);
+        if (fa != fb) return fa < fb;
+        return a < b;
+    });
+    return out;
+}
+
+inline bool readFolderRegistry(const std::string& dir, std::string& bytes) {
+    const auto path = dir + "/folders";
+    if (readFile(path, bytes, folderRegistryLimit)) return true;
+    struct stat st {};
+    bytes.clear();
+    return ::lstat(path.c_str(), &st) < 0 && errno == ENOENT;
+}
+
+inline std::vector<std::string> loadFolders(const std::string& dir, bool* ok = nullptr) {
+    std::string bytes;
+    const bool readable = readFolderRegistry(dir, bytes);
+    if (ok) *ok = readable;
+    if (!readable || bytes.empty()) return {};
+    std::vector<std::string> raw;
+    size_t pos = 0;
+    while (pos <= bytes.size()) {
+        size_t nl = bytes.find('\n', pos);
+        size_t end = (nl == std::string::npos) ? bytes.size() : nl;
+        std::string line = bytes.substr(pos, end - pos);
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        raw.push_back(std::move(line));
+        if (nl == std::string::npos) break;
+        pos = nl + 1;
+    }
+    return normalizeFolders(raw);
+}
+
+inline bool saveFolders(const std::string& dir, const std::vector<std::string>& folders) {
+    // Never overwrite an unreadable registry with a partial list from sidecars.
+    std::string body;
+    if (!readFolderRegistry(dir, body)) return false;
+    body.clear();
+    auto clean = normalizeFolders(folders);
+    for (const auto& name : clean) {
+        if (name.size() + 1 > folderRegistryLimit - body.size()) return false;
+        body += name;
+        body.push_back('\n');
+    }
+    return writeTextAtomic(dir + "/folders", body);
+}
+
+// Copy bytes through the stroke table on the UI thread. Share item payloads and write on the worker.
+struct NotebookSnapshot {
+    std::string head;
+    std::vector<BoardItem> items;
+    bool valid = true;
+};
+
+inline NotebookSnapshot snapshot(const Canvas& canvas) {
+    NotebookSnapshot snap;
+    snap.items = canvas.items;
+    if (canvas.bookmarks.size() > 1024 || canvas.strokeCount() > kMaxStrokes ||
+        !saneCoord(canvas.camera.x) || !saneCoord(canvas.camera.y) ||
+        !std::isfinite(canvas.camera.zoom) ||
+        canvas.camera.zoom < Camera::kMinZoom || canvas.camera.zoom > Camera::kMaxZoom ||
+        canvas.items.size() > Canvas::maxItems) {
+        snap.valid = false;
+        return snap;
+    }
+    for (const auto& bm : canvas.bookmarks) {
+        if (bm.name.size() > 512 || !saneCoord(bm.cam_x) || !saneCoord(bm.cam_y) ||
+            !std::isfinite(bm.zoom)) {
+            snap.valid = false;
+            return snap;
+        }
+    }
+    if (canvas.layers.empty() || canvas.layers.size() > 64 ||
+        !canvas.findLayer(canvas.activeLayerId)) {
+        snap.valid = false;
+        return snap;
+    }
+    for (size_t i = 0; i < canvas.layers.size(); ++i) {
+        const auto& layer = canvas.layers[i];
+        if (layer.id == 0 || layer.name.empty() || layer.name.size() > 64) {
+            snap.valid = false;
+            return snap;
+        }
+        for (size_t j = i + 1; j < canvas.layers.size(); ++j)
+            if (canvas.layers[j].id == layer.id) {
+                snap.valid = false;
+                return snap;
+            }
+    }
+    size_t itemPixels = 0;
+    for (const auto& item : canvas.items) {
+        if (!item.bitmap || item.text.size() > 512 ||
+            !saneCoord(item.origin.x) || !saneCoord(item.origin.y) ||
+            !(item.scale > 0.0f && item.scale <= BoardItem::kMaxScale) ||
+            !canvas.findLayer(item.layer_id)) {
+            snap.valid = false;
+            return snap;
+        }
+        itemPixels += item.bitmap->pixels.size();
+        if (itemPixels > Canvas::maxPixels) {
+            snap.valid = false;
+            return snap;
+        }
+    }
+
+    // Validate and count points in draw order (ascending ID).
+    std::vector<uint32_t> ordered_ids = canvas.strokeOrder();
+    if (!std::is_sorted(ordered_ids.begin(), ordered_ids.end()))
+        std::sort(ordered_ids.begin(), ordered_ids.end());
+
+    size_t points = 0;
+    std::vector<const Stroke*> strokes;
+    strokes.reserve(ordered_ids.size());
+    for (uint32_t id : ordered_ids) {
+        const Stroke* s = canvas.findStroke(id);
+        if (!s) continue;
+        if (!s->id || s->id == UINT32_MAX || !s->order || s->order > s->id ||
+            s->tool > ToolType::Marker || s->points.empty() || s->points.size() > kMaxStrokePoints ||
+            !std::isfinite(s->base_width) || s->base_width < Stroke::minWidth || s->base_width > Stroke::maxWidth ||
+            !canvas.findLayer(s->layer_id)) {
+            snap.valid = false;
+            return snap;
+        }
+        if (s->points.size() > kMaxFileBytes / sizeof(StrokePoint) - points ||
+            !std::all_of(s->points.begin(), s->points.end(), validPoint)) {
+            snap.valid = false;
+            return snap;
+        }
+        points += s->points.size();
+        strokes.push_back(s);
+    }
+
+    std::string& out = snap.head;
+    out.reserve(64 + strokes.size() * 23 + points * sizeof(StrokePoint));
+    auto put = [&](const auto& v) { out.append(reinterpret_cast<const char*>(&v), sizeof(v)); };
+
+    put(kMagic);
+    put(kVersion);
+    put(canvas.camera.x);
+    put(canvas.camera.y);
+    put(canvas.camera.zoom);
+    put(static_cast<uint8_t>(canvas.bg_template));
+    put(static_cast<uint32_t>(canvas.bookmarks.size()));
+    for (const auto& bm : canvas.bookmarks) {
+        put(static_cast<uint32_t>(bm.name.size()));
+        out += bm.name;
+        put(bm.cam_x);
+        put(bm.cam_y);
+        put(bm.zoom);
+    }
+    put(canvas.activeLayerId);
+    put(static_cast<uint32_t>(canvas.layers.size()));
+    for (const auto& layer : canvas.layers) {
+        put(layer.id);
+        put(static_cast<uint32_t>(layer.name.size()));
+        out += layer.name;
+        put(uint8_t(layer.visible));
+        put(uint8_t(layer.locked));
+    }
+
+    put(static_cast<uint32_t>(strokes.size()));
+    for (const Stroke* s : strokes) {
+        put(s->id);
+        put(static_cast<uint8_t>(s->tool));
+        put(s->gray);
+        put(s->base_width);
+        put(s->layer_id);
+        put(uint8_t(s->polyline));
+        put(s->order);
+        put(static_cast<uint32_t>(s->points.size()));
+        out.append(reinterpret_cast<const char*>(s->points.data()), s->points.size() * sizeof(StrokePoint));
+    }
+    return snap;
+}
+
+// One wire layout for sizing, fingerprinting and streaming. Large bitmaps
+// stay in their shared buffers throughout the save.
+template<class Write>
+inline bool emitSnapshot(const NotebookSnapshot& snap, Write write) {
+    if (!snap.valid || snap.head.empty() || !write(snap.head.data(), snap.head.size())) return false;
+    auto put = [&](const auto& v) { return write(&v, sizeof(v)); };
+    if (!put(uint32_t(snap.items.size()))) return false;
+    for (const auto& item : snap.items) {
+        if (!put(item.origin.x) || !put(item.origin.y) || !put(item.scale) ||
+            !put(item.layer_id) || !put(uint32_t(item.text.size()))) return false;
+        if (!item.text.empty()) {
+            if (!write(item.text.data(), item.text.size())) return false;
+        } else if (!item.bitmap || !put(uint32_t(item.bitmap->width)) ||
+                   !put(uint32_t(item.bitmap->height)) ||
+                   !write(item.bitmap->pixels.data(), item.bitmap->pixels.size())) return false;
+    }
+    return true;
+}
+
+inline size_t snapshotSize(const NotebookSnapshot& snap, size_t limit = kMaxFileBytes) {
+    size_t size = 0;
+    bool valid = emitSnapshot(snap, [&](const void*, size_t n) {
+        if (n > limit - size) return false;
+        size += n;
+        return true;
+    });
+    return valid ? size : 0;
+}
+
+inline std::string serializeSnapshot(const NotebookSnapshot& snap) {
+    std::string bytes;
+    if (auto size = snapshotSize(snap)) {
+        bytes.reserve(size);
+        emitSnapshot(snap, [&](const void* ptr, size_t n) {
+            bytes.append(static_cast<const char*>(ptr), n);
+            return true;
+        });
+    }
+    return bytes;
+}
+
+inline bool writeSnapshot(const std::string& path, const NotebookSnapshot& snap) {
+    if (!snapshotSize(snap)) return false;
+    AtomicFile out(path);
+    return emitSnapshot(snap, [&](const void* p, size_t n) { return out.write(p, n); }) && out.commit();
+}
+
+inline bool saveNotebook(const std::string& path, const Canvas& canvas) {
+    return writeSnapshot(path, snapshot(canvas));
+}
+
+// Check counts against the remaining input before allocating.
+inline bool parseNotebook(std::string_view bytes, Canvas& canvas, bool withItems) {
+    size_t pos = 0;
+    auto read = [&](void* dst, size_t n) {
+        if (n > bytes.size() - pos) return false;
+        std::memcpy(dst, bytes.data() + pos, n);
+        pos += n;
+        return true;
+    };
+    auto readPod = [&](auto& v) { return read(&v, sizeof(v)); };
+    auto left = [&] { return bytes.size() - pos; };
+
+    uint32_t magic = 0, version = 0;
+    if (!readPod(magic) || magic != kMagic) return false;
+    if (!readPod(version) || (version < 1 || version > kVersion)) return false;
+
+    canvas.resetEmpty();
+    if (!readPod(canvas.camera.x) || !readPod(canvas.camera.y) || !readPod(canvas.camera.zoom)) {
+        return false;
+    }
+    if (!saneCoord(canvas.camera.x) || !saneCoord(canvas.camera.y) || !std::isfinite(canvas.camera.zoom)) {
+        return false;
+    }
+    canvas.camera.zoom = std::clamp(canvas.camera.zoom, Camera::kMinZoom, Camera::kMaxZoom);
+
+    uint8_t tpl = 0;
+    if (!readPod(tpl) || tpl > static_cast<uint8_t>(TemplateType::Isometric)) return false;
+    canvas.bg_template = static_cast<TemplateType>(tpl);
+
+    uint32_t bm_count = 0;
+    if (!readPod(bm_count) || bm_count > 1024) return false;
+    for (uint32_t i = 0; i < bm_count; ++i) {
+        Bookmark bm;
+        uint32_t nlen = 0;
+        if (!readPod(nlen) || nlen > 512 || nlen > left()) return false;
+        bm.name.assign(bytes.data() + pos, nlen);
+        pos += nlen;
+        if (!readPod(bm.cam_x) || !readPod(bm.cam_y) || !readPod(bm.zoom)) return false;
+        if (!saneCoord(bm.cam_x) || !saneCoord(bm.cam_y) || !std::isfinite(bm.zoom)) return false;
+        bm.zoom = std::clamp(bm.zoom, Camera::kMinZoom, Camera::kMaxZoom);
+        canvas.bookmarks.push_back(std::move(bm));
+    }
+    if (version >= 3) {
+        uint32_t activeLayer = 1, layerCount = 0;
+        if (!readPod(activeLayer) || !readPod(layerCount) ||
+            layerCount == 0 || layerCount > 64) return false;
+        canvas.layers.clear();
+        for (uint32_t i = 0; i < layerCount; ++i) {
+            LayerInfo layer;
+            uint32_t nameLen = 0;
+            uint8_t visible = 1, locked = 0;
+            if (!readPod(layer.id) || !readPod(nameLen) || nameLen > 64 || nameLen > left())
+                return false;
+            layer.name.assign(bytes.data() + pos, nameLen);
+            pos += nameLen;
+            if (!readPod(visible) || !readPod(locked) ||
+                visible > 1 || locked > 1) return false;
+            layer.visible = visible != 0;
+            layer.locked = locked != 0;
+            if (layer.id == 0) return false;
+            for (const auto& existing : canvas.layers)
+                if (existing.id == layer.id) return false;
+            canvas.layers.push_back(std::move(layer));
+        }
+        if (std::find_if(canvas.layers.begin(), canvas.layers.end(),
+                         [activeLayer](const LayerInfo& l) { return l.id == activeLayer; }) ==
+            canvas.layers.end()) return false;
+        canvas.activeLayerId = activeLayer;
+    }
+
+    uint32_t scount = 0;
+    if (!readPod(scount) || scount > kMaxStrokes) return false;
+    std::unordered_set<uint32_t> seen_ids;
+    if (scount > left() / 14) return false;
+    seen_ids.reserve(scount);
+    for (uint32_t i = 0; i < scount; ++i) {
+        Stroke s;
+        uint8_t tool = 0;
+        uint32_t pcount = 0;
+        if (!readPod(s.id) || !readPod(tool) || !readPod(s.gray) ||
+            !readPod(s.base_width)) return false;
+        if (version >= 3 && !readPod(s.layer_id)) return false;
+        s.polyline = false;
+        if (version >= 4) {
+            uint8_t mode;
+            if (!readPod(mode) || mode > 1) return false;
+            // V4 stores the stroke geometry only. Earlier strokes stack by ID.
+            if (version >= 5 && (!readPod(s.order) || !s.order || s.order > s.id)) return false;
+            s.polyline = mode != 0;
+        }
+        if (version >= 4 && (s.base_width < Stroke::minWidth || s.base_width > Stroke::maxWidth))
+            return false;
+        if (!readPod(pcount) || !pcount || pcount > kMaxStrokePoints ||
+            tool > static_cast<uint8_t>(ToolType::Marker) ||
+            !std::isfinite(s.base_width) || s.base_width <= 0.0f) {
+            return false;
+        }
+        if (version >= 3) {
+            if (size_t(pcount) * sizeof(StrokePoint) > left()) return false;
+            if (!canvas.findLayer(s.layer_id)) return false;
+        } else if (pcount > left() / sizeof(LegacyStrokePoint)) return false;
+        s.base_width = std::clamp(s.base_width, Stroke::minWidth, Stroke::maxWidth);
+        s.tool = static_cast<ToolType>(tool);
+        if (s.id == 0 || s.id == UINT32_MAX || !seen_ids.insert(s.id).second) return false;
+        s.points.resize(pcount);
+        if (version >= 3) {
+            if (!read(s.points.data(), size_t(pcount) * sizeof(StrokePoint))) return false;
+        } else {
+            for (auto& point : s.points) {
+                LegacyStrokePoint legacy{};
+                if (!readPod(legacy)) return false;
+                point = {legacy.x, legacy.y, legacy.pressure, legacy.dt_ms};
+            }
+        }
+        if (!std::all_of(s.points.begin(), s.points.end(), validPoint)) return false;
+        canvas.addStroke(std::move(s), false);
+    }
+    if (version >= 2 && withItems) {
+        uint32_t count;
+        if (!readPod(count) || count > Canvas::maxItems) return false;
+        size_t pixels = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            BoardItem item;
+            uint32_t nbytes;
+            if (!readPod(item.origin.x) || !readPod(item.origin.y) || !readPod(item.scale) ||
+                (version >= 3 && !readPod(item.layer_id)) ||
+                !readPod(nbytes) || nbytes > 512 || !saneCoord(item.origin.x) || !saneCoord(item.origin.y) ||
+                !(item.scale > 0.0f && item.scale <= BoardItem::kMaxScale)) return false;
+            if (version >= 3 && !canvas.findLayer(item.layer_id)) return false;
+            if (nbytes) {
+                if (nbytes > left()) return false;
+                item.text.assign(bytes.data() + pos, nbytes);
+                pos += nbytes;
+                if (version == 2 && item.text.starts_with("[S]")) item.text.erase(0, 3);
+                item.bitmap = labelBitmap(item.text);
+                if (!item.bitmap) return false;
+                pixels += item.bitmap->pixels.size();
+            } else {
+                uint32_t w, h;
+                if (!readPod(w) || !readPod(h) || !w || !h || w > 1792 || h > 1792) return false;
+                pixels += size_t(w) * h;
+                if (pixels > Canvas::maxPixels || size_t(w) * h > left()) return false;
+                auto image = std::make_shared<Surface8>();
+                image->resize(int(w), int(h));
+                read(image->pixels.data(), size_t(w) * h);
+                item.bitmap = image;
+            }
+            if (!item.text.empty() && pixels > Canvas::maxPixels) return false;
+            canvas.items.push_back(std::move(item));
+        }
+    }
+    if (withItems && left()) return false;
+    canvas.dirty_flag = false;
+    canvas.revision = 0;
+    return true;
+}
+
+inline bool loadNotebook(const std::string& path, Canvas& canvas) {
+    std::string bytes;
+    // Bounded by the format limits above: 64 images of <= 12 MiB pixels plus ink.
+    if (!readFile(path, bytes, kMaxFileBytes)) return false;
+    return parseNotebook(bytes, canvas, true);
+}
+
+struct PageSnapshot {
+    uint32_t id;
+    std::string name;
+    std::shared_ptr<const NotebookSnapshot> note;
+    std::shared_ptr<const std::string> encoded;
+
+    PageSnapshot(uint32_t id, std::string name, NotebookSnapshot value)
+        : id(id), name(std::move(name)),
+          note(std::make_shared<const NotebookSnapshot>(std::move(value))) {}
+};
+
+struct DocumentSnapshot {
+    std::vector<PageSnapshot> pages;
+    size_t active = 0;
+};
+
+inline PageSnapshot capturePage(const NotebookPage& page) {
+    PageSnapshot copy(page.id, page.name, page.encoded ? NotebookSnapshot{} : snapshot(page.canvas));
+    copy.encoded = page.encoded;
+    return copy;
+}
+
+inline DocumentSnapshot snapshotDocument(const NotebookDocument& document) {
+    DocumentSnapshot result;
+    result.active = document.active;
+    result.pages.reserve(document.pages.size());
+    for (const auto& page : document.pages)
+        result.pages.push_back(capturePage(page));
+    return result;
+}
+
+// Only the checked-out page can change. Drop its reference before editing.
+// The writer owns its own references, including when a job is superseded.
+class InactivePages {
+    std::unordered_map<uint32_t, PageSnapshot> cached;
+    size_t used = 0;
+    size_t limit;
+public:
+    explicit InactivePages(size_t bytes = 40 * 1024 * 1024) : limit(bytes) {}
+    void clear() { cached.clear(); used = 0; }
+    void checkout(uint32_t id) {
+        auto it = cached.find(id);
+        if (it == cached.end()) return;
+        used -= it->second.note->head.capacity();
+        cached.erase(it);
+    }
+    DocumentSnapshot capture(const NotebookDocument& doc) {
+        DocumentSnapshot result;
+        result.active = doc.active;
+        result.pages.reserve(doc.pages.size());
+        for (const auto& page : doc.pages) {
+            if (page.encoded) {
+                result.pages.push_back(capturePage(page));
+                continue;
+            }
+            bool active = &page == doc.activePage();
+            if (active) checkout(page.id);
+            auto it = cached.find(page.id);
+            if (it != cached.end()) {
+                auto& copy = result.pages.emplace_back(it->second);
+                copy.name = page.name;
+                continue;
+            }
+            auto& copy = result.pages.emplace_back(page.id, page.name, snapshot(page.canvas));
+            // Avoid keeping deleted bitmaps alive after crossing the cache budget.
+            size_t bytes = copy.note->head.capacity();
+            if (!active && copy.note->valid && copy.note->items.empty() && bytes <= limit - used) {
+                cached.emplace(page.id, copy);
+                used += bytes;
+            }
+        }
+        return result;
+    }
+};
+
+inline bool writeDocument(const std::string& path, const DocumentSnapshot& document) {
+    if (document.pages.empty() || document.pages.size() > 512 ||
+        document.active >= document.pages.size())
+        return false;
+    std::unordered_set<uint32_t> ids;
+    AtomicFile out(path);
+    size_t remaining = kMaxFileBytes;
+    auto write = [&](const void* bytes, size_t size) {
+        if (size > remaining) return false;
+        remaining -= size;
+        return out.write(bytes, size);
+    };
+    auto put = [&](const auto& v) { return write(&v, sizeof(v)); };
+    if (!put(kDocumentMagic) || !put(kDocumentVersion)) return false;
+    if (!put(static_cast<uint32_t>(document.pages.size())) ||
+        !put(static_cast<uint32_t>(document.active))) return false;
+    for (const auto& page : document.pages) {
+        if (!page.id || !ids.insert(page.id).second || page.name.empty() || page.name.size() > 512) return false;
+        if (!put(page.id) ||
+            !put(static_cast<uint32_t>(page.name.size())) ||
+            !write(page.name.data(), page.name.size())) return false;
+        if (page.encoded) {
+            const auto& bytes = *page.encoded;
+            if (bytes.empty() || bytes.size() > kMaxFileBytes ||
+                !put(static_cast<uint32_t>(bytes.size())) || !write(bytes.data(), bytes.size())) return false;
+            continue;
+        }
+        const auto size = snapshotSize(*page.note, remaining);
+        if (!size || !put(uint32_t(size)) || !emitSnapshot(*page.note, write)) return false;
+    }
+    // Version 1 ends with a reserved section count.
+    if (!put(uint32_t{0})) return false;
+    return out.commit();
+}
+
+inline bool saveDocument(const std::string& path, const NotebookDocument& document) {
+    return writeDocument(path, snapshotDocument(document));
+}
+
+inline uint64_t fingerprint(std::string_view bytes, uint64_t hash = 14695981039346656037ULL) {
+    for (unsigned char c : bytes) hash = (hash ^ c) * 1099511628211ULL;
+    return hash;
+}
+
+inline bool baseFingerprint(const std::string& path, uint64_t& hash) {
+    std::ifstream input(path, std::ios::binary);
+    if (!input) return false;
+    std::array<char, 32768> chunk;
+    size_t remaining = kMaxFileBytes;
+    hash = fingerprint({});
+    while (input) {
+        input.read(chunk.data(), chunk.size());
+        size_t count = input.gcount();
+        if (count > remaining) return false;
+        remaining -= count;
+        hash = fingerprint({chunk.data(), count}, hash);
+    }
+    return input.eof() && !input.bad() && remaining < kMaxFileBytes;
+}
+
+inline bool writeCheckpoint(const std::string& path, const PageSnapshot& page) {
+    uint64_t identity;
+    if (page.encoded || !snapshotSize(*page.note, checkpointLimit) ||
+        !baseFingerprint(path, identity)) return false;
+    uint64_t hash = fingerprint({});
+    emitSnapshot(*page.note, [&](const void* p, size_t n) {
+        hash = fingerprint({static_cast<const char*>(p), n}, hash);
+        return true;
+    });
+    uint64_t header[] = {identity, page.id, hash};
+    AtomicFile out(path + ".journal");
+    return out.write(header, sizeof header) &&
+           emitSnapshot(*page.note, [&](const void* p, size_t n) { return out.write(p, n); }) &&
+           out.commit();
+}
+
+inline bool recoverCheckpoint(const std::string& path, NotebookDocument& doc) {
+    uint64_t header[3];
+    std::string bytes;
+    if (!readFile(path + ".journal", bytes, checkpointLimit + sizeof header) ||
+        bytes.size() <= sizeof header || !doc.activePage()) return false;
+    std::memcpy(header, bytes.data(), sizeof header);
+    auto payload = std::string_view(bytes).substr(sizeof header);
+    auto target = std::find_if(doc.pages.begin(), doc.pages.end(),
+                               [&](const auto& page) { return header[1] == page.id; });
+    if (target == doc.pages.end() || header[2] != fingerprint(payload)) return false;
+    uint64_t identity;
+    if (!baseFingerprint(path, identity) || identity != header[0]) return false;
+    Canvas recovered;
+    if (!parseNotebook(payload, recovered, true)) return false;
+    doc.active = size_t(target - doc.pages.begin());
+    target->encoded.reset();
+    target->canvas = std::move(recovered);
+    doc.dirty = true;
+    return true;
+}
+
+// Validate the envelope as we go. Reuse a single page buffer.
+template<class Visit>
+inline bool readPages(const std::string& path, size_t& activeIndex, Visit visit) {
+    std::error_code ec;
+    auto left = std::filesystem::file_size(path, ec);
+    if (ec || left > kMaxFileBytes) return false;
+    std::ifstream input(path, std::ios::binary);
+    auto read = [&](char* dst, size_t n) {
+        if (n > left || !input.read(dst, n)) return false;
+        left -= n;
+        return true;
+    };
+    auto word = [&](uint32_t& v) { return read(reinterpret_cast<char*>(&v), sizeof(v)); };
+    uint32_t magic, version, count, active;
+    if (!word(magic) || magic != kDocumentMagic || !word(version) || version != kDocumentVersion ||
+        !word(count) || count == 0 || count > 512 || !word(active) || active >= count) return false;
+    activeIndex = active;
+    std::unordered_set<uint32_t> ids;
+    std::string payload;
+    for (size_t i = 0; i < count; ++i) {
+        uint32_t id, n;
+        if (!word(id) || !id || !ids.insert(id).second || !word(n) || !n || n > 512) return false;
+        std::string name(n, '\0');
+        if (!read(name.data(), n) || !word(n) || !n || n > left) return false;
+        payload.resize(n);
+        if (!read(payload.data(), n) || !visit(i, id, std::move(name), payload)) return false;
+    }
+    uint32_t sections;
+    return word(sections) && !sections && !left && input.peek() == EOF;
+}
+
+inline bool loadDocument(const std::string& path, NotebookDocument& document, bool compact = false) {
+    NotebookDocument loaded;
+    loaded.pages.clear();
+    if (!readPages(path, loaded.active, [&](size_t index, uint32_t id, std::string name, std::string& bytes) {
+        auto& page = loaded.pages.emplace_back();
+        page.id = id;
+        page.name = std::move(name);
+        // Reject damaged pages before allowing an edit to replace the book.
+        if (!parseNotebook(bytes, page.canvas, true)) return false;
+        if (compact && index != loaded.active && bytes.size() >= 4096) {
+            page.encoded = std::make_shared<const std::string>(std::move(bytes));
+            page.canvas = {};
+        }
+        return true;
+    })) return false;
+    document = std::move(loaded);
+    return true;
+}
+
+// An older standalone page must never replace a damaged notebook.
+inline bool openBoard(const std::string& base, NotebookDocument& result, bool compact = false) {
+    std::error_code ec;
+    if (std::filesystem::exists(base + ".indb", ec))
+        return loadDocument(base + ".indb", result, compact);
+    NotebookDocument standalone;
+    if (ec || !loadNotebook(base + ".inkc", standalone.pages.front().canvas)) return false;
+    result = std::move(standalone);
+    return true;
+}
+
+inline bool unpack(NotebookPage& page) {
+    if (!page.encoded) return true;
+    Canvas decoded;
+    if (!parseNotebook(*page.encoded, decoded, true)) return false;
+    page.canvas = std::move(decoded);
+    page.encoded.reset();
+    return true;
+}
+
+struct LibraryFiles {
+    std::unordered_set<std::string> titles, folders;
+    size_t firstUnused = 1;
+    bool incomplete = false;
+};
+
+inline std::vector<std::string> listNotebooks(const std::string& dir, LibraryFiles* files = nullptr) {
+    namespace fs = std::filesystem;
+    struct Entry {
+        std::string id;
+        fs::file_time_type mtime;
+    };
+    std::vector<Entry> entries;
+    std::unordered_set<std::string> seen;
+    std::error_code ec;
+    if (files) *files = {};
+    // Use error codes: throwing from this loop would abort a -fno-exceptions build.
+    for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
+        std::error_code tec;
+        auto ext = it->path().extension();
+        if (files && (ext == ".title" || ext == ".folder")) {
+            if (!it->is_regular_file(tec)) continue;
+            if (ext == ".title")
+                files->titles.insert(it->path().stem().string());
+            else
+                files->folders.insert(it->path().stem().string());
+        } else if ((ext == ".inkc" || ext == ".indb") && it->is_regular_file(tec)) {
+            auto mt = it->last_write_time(tec);
+            entries.push_back({it->path().stem().string(), tec ? fs::file_time_type::min() : mt});
+        }
+    }
+    if (files) files->incomplete = bool(ec);
+    std::sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) {
+        if (a.mtime != b.mtime) return a.mtime > b.mtime;
+        return a.id > b.id;
+    });
+    std::vector<std::string> res;
+    res.reserve(entries.size());
+    for (auto& e : entries)
+        if (seen.insert(e.id).second) res.push_back(std::move(e.id));
+    if (files) {
+        while (seen.contains("notebook_" + std::to_string(files->firstUnused)))
+            ++files->firstUnused;
+    }
+    return res;
+}
+
+inline bool deleteNotebook(const std::string& dir, const std::string& id) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    const auto base = dir + "/" + id;
+    // Remove the old page first so deleting a notebook cannot expose a stale copy.
+    fs::remove(base + ".inkc", ec);
+    if (ec) return false;
+    fs::remove(base + ".indb", ec);
+    if (ec) return false;
+    for (auto extension : {".title", ".thumb", ".pin", ".page", ".folder", ".indb.journal"}) {
+        const auto path = base + extension;
+        fs::remove(path, ec);
+        if (ec) std::fprintf(stderr, "InkCanvas: could not delete %s: %s\n", path.c_str(), ec.message().c_str());
+    }
+    return true;
+}
+
+inline void renderFitted(const Canvas& canvas, Surface8& thumb) {
+    const int width = thumb.width, height = thumb.height;
+    Camera view;
+    RectF bb = canvas.contentBounds();
+    if (!bb.empty()) {
+        float availW = static_cast<float>(width - 20);
+        float availH = static_cast<float>(height - 20);
+        float zx = availW / std::max(32.0f, bb.width());
+        float zy = availH / std::max(32.0f, bb.height());
+        view.zoom = std::clamp(std::min(zx, zy), 1.0f / Stroke::coordinateLimit, 1.5f);
+        float cx = (bb.x0 + bb.x1) * 0.5f;
+        float cy = (bb.y0 + bb.y1) * 0.5f;
+        view.x = cx - static_cast<float>(width) * 0.5f / view.zoom;
+        view.y = cy - static_cast<float>(height) * 0.5f / view.zoom;
+    } else {
+        view.zoom = static_cast<float>(width) / 1404.0f;
+    }
+    canvas.renderAt(thumb, {0, 0, width, height}, view);
+}
+
+// Fit all content into a 180 by 240 thumbnail.
+inline bool saveFittedThumbnail(const std::string& path, const Canvas& canvas,
+                                const std::atomic<bool>* cancelled = nullptr) {
+    Surface8 thumb;
+    thumb.resize(kThumbW, kThumbH);
+
+    if (cancelled && cancelled->load()) return true;
+    renderFitted(canvas, thumb);
+    if (cancelled && cancelled->load()) return true;
+    AtomicFile out(path);
+    uint32_t hdr[3] = {kThumbMagic, static_cast<uint32_t>(kThumbW), static_cast<uint32_t>(kThumbH)};
+    out.write(hdr, sizeof(hdr));
+    out.write(thumb.pixels.data(), thumb.pixels.size());
+    return out.commit();
+}
+
+inline std::shared_ptr<Surface8> loadThumbnail(const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    uint32_t hdr[3] = {0, 0, 0};
+    in.read(reinterpret_cast<char*>(hdr), sizeof(hdr));
+    if (!in.good() || hdr[0] != kThumbMagic ||
+        hdr[1] == 0 || hdr[2] == 0 || hdr[1] > 1024 || hdr[2] > 1024) {
+        return {};
+    }
+    auto surf = std::make_shared<Surface8>();
+    surf->resize(static_cast<int>(hdr[1]), static_cast<int>(hdr[2]));
+    std::streamsize nbytes = static_cast<std::streamsize>(surf->pixels.size());
+    in.read(reinterpret_cast<char*>(surf->pixels.data()), nbytes);
+    if (!in.good() || in.gcount() != nbytes) {
+        return {};
+    }
+    return surf;
+}
+
+} // namespace inkcanvas::storage_detail
