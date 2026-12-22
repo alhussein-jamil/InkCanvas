@@ -56,8 +56,6 @@ public:
         AddText = 150,
         AddImage,
         SelectItem,
-        ImagePrev,
-        ImageNext,
         EditText,
         Accept,
         Cancel,
@@ -90,6 +88,9 @@ public:
         GridPage,
         PresetA = 255, PresetB, StoreA, StoreB, LayersTab, RenameLayer,
         LayerRow, LayerEye = LayerRow + 3, LayerLock = LayerEye + 3,
+        BrowserUp, BrowserChooseDir, ExportPickFolder, ExportRename, ShareNote,
+        BrowserPlace = 276,
+        ShareTarget = 284,
         FolderCard = 300,
         FolderPickRow = 800,
         Note = 1000,
@@ -102,7 +103,6 @@ public:
         Brushes,
         Eraser,
         Insert,
-        Images,
         Scale,
         Menu,
         Settings,
@@ -113,7 +113,7 @@ public:
         Document
     };
 
-    enum class Screen { Library, Welcome, Settings, Delete, Format, Confirm, MoveFolder, Actions, Trash, Purge, Working, SaveError };
+    enum class Screen { Library, Welcome, Settings, Delete, Format, Confirm, MoveFolder, Actions, Trash, Purge, Working, SaveError, Browser };
     Screen screen = Screen::Library;
     bool inkTheme = false;
     bool zoomLocked = false;
@@ -148,8 +148,23 @@ public:
 
     struct FileRow {
         std::string name, path;
+        bool isDir = false;
+        uint64_t bytes = 0;
+    };
+    struct PlaceEntry {
+        std::string label, path;
     };
     std::vector<FileRow> files;
+    static constexpr int browserPageSize = 6;
+    bool browserPickFolder = false;
+    std::string browserRoot;
+    std::string browserDir;
+    std::string browserBreadcrumb;
+    std::vector<PlaceEntry> browserPlaces;
+    std::string exportDir;
+    std::string exportDirLabel;
+    std::vector<PlaceEntry> shareTargets;
+    bool shareFromHome = false;
 
     bool existing = false;
     bool textItem = false;
@@ -206,7 +221,7 @@ public:
     }
 
     int pageCountForScreen() const {
-        if (panel == Panel::Images) return (int(files.size()) + pageSize - 1) / pageSize;
+        if (screen == Screen::Browser) return (int(files.size()) + browserPageSize - 1) / browserPageSize;
         if (screen == Screen::MoveFolder) return (int(pickerFolders.size()) + pageSize - 1) / pageSize;
         if (screen == Screen::Library) return (int(notes.size()) + notesPageSize - 1) / notesPageSize;
         return (int(files.size()) + pageSize - 1) / pageSize;
@@ -275,7 +290,13 @@ public:
             case ShapeTriangle:     return "Triangle";
             case ShapeAxes:         return "Coordinate axes";
             case AddText:           return "Insert text";
-            case AddImage:          return "Insert image";
+            case AddImage:          return "Browse files to import";
+            case Export:            return "Share & export";
+            case BrowserUp:         return "Parent folder";
+            case BrowserChooseDir:  return "Use this folder";
+            case ExportPickFolder:  return "Choose folder";
+            case ExportRename:      return "Rename file";
+            case ShareNote:         return "Share / Export";
             case SelectItem:        return "Select and move items";
             case ZoomLock:          return "Lock pinch zoom";
             case Smaller:           return "Zoom out";
@@ -286,7 +307,6 @@ public:
             case FingerDrawsToggle: return "Toggle finger drawing";
             case Guide:             return "Gesture guide";
             case Refresh:           return "Refresh the screen";
-            case Export:            return "Export a copy";
             case Leave:             return "Save and exit";
             case New:               return "New note";
             case NewFolder:         return "New folder";
@@ -378,7 +398,6 @@ public:
             case Panel::Insert:      return {432, 236};
             case Panel::Scale:       return {406, 124};
             case Panel::Settings:    return {500, 490};
-            case Panel::Images:      return {500, imagesDepth()};
             case Panel::ConfirmExit: return {320, 204};
             case Panel::Document:    return {500, 700};
             default:                 return {};
@@ -439,11 +458,6 @@ public:
         badgeLeft = (r.x0 + r.x1) < layout.width;
         badgeY = float(r.y0 + r.y1) * 0.5f / float(std::max(1, layout.height));
     }
-
-    static int listDepth(size_t count, int header, int row) {
-        return header + row * std::clamp(int(count), 1, pageSize) + (count > pageSize ? 104 : 0);
-    }
-    int imagesDepth() const { return listDepth(files.size(), 176, 104); }
 
     RectI widthArea() const {
         int c = layout.span / 2;

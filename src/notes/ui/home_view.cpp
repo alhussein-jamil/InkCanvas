@@ -1,4 +1,5 @@
 #include "../notes_ui.hpp"
+#include "../document.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -144,6 +145,10 @@ void Controls::drawHome(Surface8& s, const std::string& name) {
             ? std::string("Move note")
             : ("Move " + std::to_string(selectedIds.size()) + " notes");
         drawHeaderTitle(s, left + 96, right - 24, top, moveTitle);
+    } else if (screen == Screen::Browser) {
+        headerBack(Back, true);
+        drawHeaderTitle(s, left + 96, right - 24, top,
+                        browserPickFolder ? "Choose folder" : "Import file");
     } else {
         wordmark(s, left, top + 6);
         heading(s, left + 150, top, "InkCanvas");
@@ -185,8 +190,9 @@ void Controls::drawHome(Surface8& s, const std::string& name) {
         if (menuIndex < notes.size()) {
             fittedLabel(s, left, right, top + 140, notes[menuIndex].title, inkTheme, true);
             menuRow(top+268, RenameRow+menuIndex, art::Pen, "Rename");
-            menuRow(top+372, MoveSelected, art::MoveFolder, "Move to folder");
-            if (librarySize > 1) menuRow(top+476, DeleteRow+menuIndex, art::Trash, "Move to trash");
+            menuRow(top+372, ShareNote, art::Export, "Share / Export");
+            menuRow(top+476, MoveSelected, art::MoveFolder, "Move to folder");
+            if (librarySize > 1) menuRow(top+580, DeleteRow+menuIndex, art::Trash, "Move to trash");
         }
         return;
     case Screen::Trash:
@@ -221,22 +227,96 @@ void Controls::drawHome(Surface8& s, const std::string& name) {
         choice(top + 556, Back, "Keep editing");
         return;
     case Screen::Format:
-        title(top + 140, "Export");
-        choice(top + 250, AsSVG, "SVG     Current page");
+        title(top + 140, "Share & Export");
+        choice(top + 250, AsPDF, "PDF     Choose pages");
         choice(top + 354, AsPNG, "PNG     Visible area");
-        choice(top + 458, AsNotebook, "INDB     Editable notebook");
-        choice(top + 562, AsPDF, "PDF     Choose pages");
+        choice(top + 458, AsSVG, "SVG     Current page");
+        choice(top + 562, AsNotebook, "INDB     Editable notebook");
         return;
-    case Screen::Confirm:
-        title(top + 140, "Export to InkCanvas");
-        fittedLabel(s, 150, 1190, top + 230, exportName, inkTheme, true);
+    case Screen::Confirm: {
+        title(top + 130, "Share & Export");
+        const int chipCount = std::min<int>(3, int(shareTargets.size())) + 1;
+        const int chipW = 216;
+        const int chipGap = 18;
+        const int chipRowW = chipCount * chipW + (chipCount - 1) * chipGap;
+        const int chipStartX = c - chipRowW / 2 + chipW / 2;
+        const int chipY = top + 216;
+        bool matchedTarget = false;
+        for (int i = 0; i < chipCount - 1; ++i) {
+            bool active = (exportDir == shareTargets[i].path);
+            if (active) matchedTarget = true;
+            button(s, chipStartX + i * (chipW + chipGap), chipY, chipW,
+                   ShareTarget + i, shareTargets[i].label, active, inkTheme);
+        }
+        button(s, chipStartX + (chipCount - 1) * (chipW + chipGap), chipY, chipW,
+               ExportPickFolder, "Folder...", !matchedTarget, inkTheme);
+        field(s, c, top + 312, 860, ExportRename, exportDirLabel + " / " + exportName);
         if (format == AsPDF) {
-            blitThumb(s, exportPreview, {c-90, top+274, c+90, top+514});
-            text(top+558, "Fit visible content on each page");
-            choice(top+656, PDFRange, "Pages " + std::to_string(pdfFirst) + " to " + std::to_string(pdfLast));
-            choice(top+758, WriteExport, "Export", true);
-        } else choice(top + 340, WriteExport, "Export", true);
+            blitThumb(s, exportPreview, {c - 280, top + 380, c - 100, top + 620});
+            button(s, c + 140, top + 460, 400, PDFRange,
+                   "Pages " + std::to_string(pdfFirst) + " to " + std::to_string(pdfLast), false, inkTheme);
+            label(s, c + 140, top + 540, "Fit visible content", inkTheme);
+            choice(top + 700, WriteExport, "Share & Export", true);
+        } else {
+            choice(top + 432, WriteExport, "Share & Export", true);
+        }
         return;
+    }
+    case Screen::Browser: {
+        const int nPlaces = std::min<int>(5, int(browserPlaces.size()));
+        if (nPlaces > 0) {
+            const int chipGap = 16;
+            const int chipW = std::min(220, (right - left - chipGap * (nPlaces - 1)) / nPlaces);
+            const int rowW = nPlaces * chipW + (nPlaces - 1) * chipGap;
+            const int startX = c - rowW / 2 + chipW / 2;
+            const int chipY = top + 108;
+            for (int i = 0; i < nPlaces; ++i) {
+                bool active = (browserDir == browserPlaces[i].path);
+                button(s, startX + i * (chipW + chipGap), chipY, chipW,
+                       BrowserPlace + i, browserPlaces[i].label, active, inkTheme);
+            }
+        }
+        const int crumbY = top + 206;
+        homeIcon(s, left + 40, crumbY, BrowserUp, art::Previous, false, browserDir != browserRoot);
+        fittedLabel(s, left + 104, right, crumbY, browserBreadcrumb, inkTheme, false);
+        fill(s, {left, top + 258, right, top + 260}, subRuleShade);
+        if (files.empty()) {
+            text(top + 398, browserPickFolder ? "No subfolders here."
+                                              : "No supported files or folders here.");
+        } else {
+            const int rowStart = top + 314;
+            const int rowStride = 88;
+            for (int i = 0; i < browserPageSize; ++i) {
+                int idx = page * browserPageSize + i;
+                if (idx >= int(files.size())) break;
+                const auto& entry = files[idx];
+                int ry = rowStart + i * rowStride;
+                button(s, c, ry, 1080, File + i, "", false, inkTheme);
+                if (entry.isDir) {
+                    drawFolderGlyph(s, c - 494, ry, 16, 12, 0, 2.0f);
+                    fittedLabel(s, c - 454, c + 470, ry, entry.name, false, false);
+                    stamp(s, c + 502, ry, art::Next, false);
+                } else {
+                    const bool isImg = (classifyImport(entry.path) == ImportKind::Image);
+                    stamp(s, c - 494, ry, isImg ? art::Picture : art::Page, false);
+                    std::string sizeStr;
+                    if (entry.bytes >= 1024ull * 1024ull) {
+                        uint64_t tenths = (entry.bytes * 10ull + 512ull * 1024ull) / (1024ull * 1024ull);
+                        sizeStr = std::to_string(tenths / 10) + "." + std::to_string(tenths % 10) + " MiB";
+                    } else {
+                        sizeStr = std::to_string((entry.bytes + 1023ull) / 1024ull) + " KiB";
+                    }
+                    labelRight(s, c + 510, ry, sizeStr, false);
+                    fittedLabel(s, c - 454, c + 360, ry, entry.name, false, false);
+                }
+            }
+        }
+        if (browserPickFolder)
+            button(s, c, vh - 166, 520, BrowserChooseDir, "Use this folder", true, inkTheme);
+        if (pageCountForScreen() > 1)
+            pageControls(s, vh - 76);
+        return;
+    }
     case Screen::MoveFolder: {
         bool showMoveToRoot = !currentFolder.empty();
         if (!showMoveToRoot) {

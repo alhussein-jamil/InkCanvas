@@ -40,6 +40,7 @@ public:
         PromptNewFolder,
         PromptRenameFolder,
         PromptDocumentPage, PromptPageName, PromptPDFRange, PromptLayerName, PromptLayerNumber,
+        PromptExportName,
     };
 
     Canvas canvas;
@@ -252,7 +253,21 @@ private:
     void loadVisibleThumbnails();
     bool switchBoard(const std::string& name, bool create);
     void openNextValidNote();
-    void listImages();
+    static constexpr const char* exportExtension(int format) {
+        return format == Controls::AsSVG ? ".svg"
+             : format == Controls::AsPDF ? ".pdf"
+             : format == Controls::AsNotebook ? ".indb" : ".png";
+    }
+    bool isDataDir(const std::string& dir) const {
+        return std::filesystem::path(dir).lexically_normal() ==
+               std::filesystem::path(data).lexically_normal();
+    }
+    std::filesystem::path storageRootPath() const;
+    void openFileBrowser(bool pickFolder, const std::string& initialDir = {});
+    void scanBrowserDir(const std::string& dir);
+    void openImportFile(const std::string& path, const std::string& displayName);
+    void refreshShareTargets();
+    void updateExportPath();
     void startDraft(BoardItem item, size_t index);
     void paintDraft(bool wireframeMode = false);
     RectI selectionBox(const RectF& bounds) const;

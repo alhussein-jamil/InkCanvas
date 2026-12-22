@@ -53,9 +53,9 @@ Zoom ranges from 15% to 600%. Tap the percentage to fit the drawing, reset to 10
 | --- | --- |
 | [Pen](docs/images/presets.png) | Choose a fineliner, pressure brush, pencil, marker or highlighter. Adjust width for any brush. The highlighter has a fixed gray tone. Other brushes also offer six shades. Tap **A** or **B** in the panel to save those settings, then use the matching toolbar bookmark to recall them. |
 | Eraser | Erase part of a line or a whole stroke. The stylus side button and eraser end also work. The trash icon clears only the active layer after confirmation. Hidden and locked layers stay intact. |
-| Shapes | Pick a shape or hold the pen still for 350 ms at the end of a stroke to snap it. |
+| Shapes | Open **+** on the canvas to pick a shape, or hold the pen still for 500 ms at the end of a stroke to snap it. |
 | Lasso | Loop around ink, text or images. Drag to move, pull a corner to resize, or duplicate or delete the selection. Ink-only selections also support rotation and width changes. |
-| Insert | Tap **+** on the canvas to add text or an image. Text accepts shortcuts such as `^2`, `->`, `\pi` and `\sqrt`. Put PNG, JPG or BMP files in `InkCanvas/Images/`. |
+| Insert | Tap **+** on the canvas for shapes, text or **Image / Import**. Text accepts shortcuts such as `^2`, `->`, `\pi` and `\sqrt`. **Image / Import** opens the full-screen file explorer with quick shortcuts (`Storage`, `Images`, `Photo`, `Dropbox`, `Downloads`/`Pictures`) and folder navigation for PNG, JPG, BMP, INKC and INDB files. |
 | Settings | Choose blank, dotted, square, ruled or isometric paper. Adjust pen pressure, tilt and prediction here. |
 
 ### Pages, layers and folders
@@ -64,18 +64,18 @@ Open the **notebook icon** to switch pages. Tap a preview or enter a page number
 
 Tap the [stack icon](docs/images/layers.png) to switch to layers. Tap a name or use **#** to select a layer. Selection leaves your undo history intact. Each row has an eye to toggle visibility and a lock to prevent edits.
 
-The house icon saves and returns to Home. Tap a title to rename it or **…** to move a note or send it to trash. Hold a card to select several notes. Search within a folder or switch to **All notes**. Restore deleted notebooks from **Home → Settings → Recently deleted**.
+The house icon saves and returns to Home. Tap a title to rename it or **…** to rename, **Share / Export**, move a note or send it to trash. Hold a card to select several notes. Search within a folder or switch to **All notes**. Restore deleted notebooks from **Home → Settings → Recently deleted**.
 
 ### Sharing and backups
 
-Open toolbar settings and tap the export arrow. The first three formats go in `InkCanvas/`.
+Open **Share & Export** from a note's **…** menu on Home, the **Document** panel header, or **Settings**. Pick a destination chip (`InkCanvas`, `Dropbox`, `Downloads`/`Photo`, or **Folder…** to choose any directory in the file explorer), and tap the filename field to rename the export before saving.
 
 | Format | Contents |
 | --- | --- |
-| SVG | Simplified vectors for the current page. Pressure, texture and paper can look different. |
-| PNG | Visible canvas |
 | PDF | Visible content on each selected page, fitted to a grayscale image. Enter a page or range such as `2-6`. |
-| INDB | Editable notebook in `InkCanvas/Images/`. Open it through **+ → Image** to import a copy. A legacy `.inkc` file imports as a page. |
+| PNG | Visible canvas |
+| SVG | Simplified vectors for the current page. Pressure, texture and paper can look different. |
+| INDB | Editable notebook (`InkCanvas/Images/` by default). Open it through **+ → Image / Import** to import a copy. A legacy `.inkc` file imports as a page. |
 
 InkCanvas queues a save after two seconds of inactivity or at a stroke boundary after about ten seconds of continuous writing. A recovery checkpoint can preserve more recent edits. Changes since the last successful save or checkpoint can still be lost.
 
