@@ -32,9 +32,8 @@ enum class DisplayMode : uint8_t { Idle, Handwrite, FastA2, Partial, Full };
 //      ExitUpdateA2, and resetMode() call WaitForUpdateComplete when busy).
 //   2. Single-flight Partial coalescing and busy-flag deferral.
 //   3. One-shot idle multi-buffer pool scrubbing after init, foreground
-//      resume, orientation change, OS overlay return, and in-app full-screen
-//      view transitions such as Home -> Canvas (paused during writing and
-//      spaced out so it never collides with active strokes).
+//      resume, orientation change, and OS overlay return (paused during
+//      writing and spaced out so it never collides with active use).
 //   4. Stall detection (stalledRecently) so gesture timers do not fire
 //      falsely after a slow /dev/ebc driver call.
 class DisplayPresenter {
@@ -44,12 +43,13 @@ public:
     static constexpr int kEbcPoolScrubPasses = 4;
     static constexpr int64_t kScrubQuietMs = 1500;
     static constexpr int64_t kScrubGapMs = 250;
-    static constexpr int64_t kTransitionScrubGapMs = 40;
     static constexpr int64_t kBusyDeferLimitMs = 250;
-    static constexpr int64_t kTransitionDeferLimitMs = 600;
     static constexpr int64_t kQuietReplayMs = 1000;
     static constexpr int64_t kStallDetectUs = 120000;
     static constexpr int64_t kStallHoldoffMs = 500;
+    static constexpr int kActiveTickMs = 10;
+    static constexpr int kScrubTickMs = 50;
+    static constexpr int kIdleTickMs = 80;
 
     struct Backend {
         const InkViewAPI* iv = nullptr;
@@ -70,11 +70,9 @@ public:
 
     explicit DisplayPresenter(Backend backend) : backend_(std::move(backend)) {}
 
-    void schedulePoolScrub(bool immediate = false) {
+    void schedulePoolScrub() {
         scrubPending_ = true;
         fullStreak_ = 0;
-        transitionScrub_ = immediate;
-        if (immediate) lastScrubMs_ = backend_.nowMs();
     }
     int scrubRemaining() const {
         return scrubPending_ ? std::max(0, kEbcPoolScrubPasses - fullStreak_) : 0;
@@ -90,11 +88,10 @@ public:
         pendingPartials_.clear();
         viewQueuedAt_ = 0;
         busySince_ = 0;
-        // Clear mode/pending state; callers pick immediate or quiet-delayed scrub
-        // via schedulePoolScrub(immediate).
+        // A resume waits for a quiet period before scrubbing, so the first
+        // pass never collides with the user's first strokes.
         lastActivityMs_ = backend_.nowMs();
         lastScrubMs_ = 0;
-        transitionScrub_ = false;
     }
 
     // Leave the latest camera position pending while the panel or the input
@@ -176,26 +173,21 @@ public:
         // deferred full-screen Home/menu view.
         if (!pendingPartials_.empty() &&
             (req.kind == RefreshKind::Handwrite || req.kind == RefreshKind::Fast)) {
-            bool hasFullPending = false;
-            for (const RectI& q : pendingPartials_) {
-                if (isFullRect(q, fb->width, fb->height)) {
-                    hasFullPending = true;
-                    break;
-                }
-            }
+            const bool hasFullPending = std::any_of(
+                pendingPartials_.begin(), pendingPartials_.end(),
+                [&](const RectI& q) { return isFullRect(q, fb->width, fb->height); });
             if (hasFullPending) {
+                const int64_t now = backend_.nowMs();
+                recordQueuedViewDelay(now);
                 pendingPartials_.clear();
-                blitAndSubmitFullPartial(*surf, *fb, false);
-                transitionScrub_ = false;
-                lastActivityMs_ = backend_.nowMs();
+                blitAndSubmitFullPartial(*surf, *fb);
+                lastActivityMs_ = now;
                 return;
             }
         }
         std::vector<RectI> deferredDisjoint;
         if (!pendingPartials_.empty() && (settled || req.kind == RefreshKind::Full)) {
-            if (backend_.telemetry)
-                backend_.telemetry->queuedViewDelay.add(
-                    static_cast<uint64_t>(std::max<int64_t>(0, (backend_.nowMs() - viewQueuedAt_) * 1000)));
+            recordQueuedViewDelay(backend_.nowMs());
             std::vector<RectI> queued = std::move(pendingPartials_);
             pendingPartials_.clear();
             for (const RectI& q : queued) {
@@ -256,23 +248,16 @@ public:
 
         if (kind == RefreshKind::Handwrite) {
             const bool drawing = req.handwrite == HandwriteMode::Ink;
-            const bool idleChrome = !drawing && !contact && isIdle && policy == Presentation::Normal;
+            const bool deferrableChrome = req.handwrite == HandwriteMode::Restore ||
+                                          (!drawing && !contact && isIdle);
             // Defer non-ink chrome restores (dock/panel/badge) while a GC16/Full
             // update is actively in flight so DU does not collide with an active
-            // panel update or cancel a transition scrub. Keep real Ink, forced
-            // lead cleanup, and active-contact Direct drags immediate.
-            if (!drawing && (req.handwrite == HandwriteMode::Restore || idleChrome) &&
-                policy == Presentation::Normal && backend_.hasTimer() && isUpdateInProcess()) {
+            // panel update. Keep real Ink, forced lead cleanup, and active-contact
+            // Direct drags immediate.
+            if (deferrableChrome && policy == Presentation::Normal &&
+                backend_.hasTimer() && isUpdateInProcess()) {
                 trace("busy", kind, req.rect);
                 queuePendingPartial(req.rect);
-                return;
-            }
-            // In the brief gap between two transition-scrub passes, piggyback
-            // an idle chrome restore onto the next full-screen scrub pass so it
-            // does not reset fullStreak_ or cancel transitionScrub_.
-            if (idleChrome && scrubPending_ && transitionScrub_) {
-                lastScrubMs_ = backend_.nowMs();
-                blitAndSubmitFullPartial(*surf, *fb, true);
                 return;
             }
             if (req.handwrite != HandwriteMode::Direct) {
@@ -293,7 +278,7 @@ public:
                         r = InkPreview::restore(*surf, fb->addr, fb->scanline, r);
                     }
                     recordFrameTime(copyStart);
-                    if (!r.empty()) submit(kind, r, policy == Presentation::Repair);
+                    if (!r.empty()) submit(kind, r);
                     return;
                 }
                 kind = RefreshKind::Partial;
@@ -326,7 +311,7 @@ public:
 
         if (kind == RefreshKind::Handwrite && backend_.hasTimer()) ink_.track(r, backend_.nowMs());
         recordFrameTime(copyStart);
-        submit(kind, r, policy == Presentation::Repair);
+        submit(kind, r);
 
         for (const RectI& extra : deferredDisjoint)
             present({RefreshKind::Partial, extra}, Presentation::Force);
@@ -346,22 +331,11 @@ public:
         if (!fastDamage_.empty()) present({RefreshKind::Partial, fastDamage_}, Presentation::Force);
         if (!pendingPartials_.empty() && backend_.idle()) {
             const auto now = backend_.nowMs();
-            const int64_t deferLimit = (scrubPending_ && transitionScrub_)
-                ? kTransitionDeferLimitMs : kBusyDeferLimitMs;
-            if (backend_.hasTimer() && isUpdateInProcess() && (now - viewQueuedAt_ < deferLimit))
+            if (backend_.hasTimer() && isUpdateInProcess() && (now - viewQueuedAt_ < kBusyDeferLimitMs))
                 return;
-            if (backend_.telemetry)
-                backend_.telemetry->queuedViewDelay.add(
-                    static_cast<uint64_t>(std::max<int64_t>(0, (now - viewQueuedAt_) * 1000)));
+            recordQueuedViewDelay(now);
             std::vector<RectI> queued = std::move(pendingPartials_);
             pendingPartials_.clear();
-            if (scrubPending_ && transitionScrub_) {
-                if (const auto* page = backend_.surface()) {
-                    lastScrubMs_ = now;
-                    present({RefreshKind::Partial, {0, 0, page->width, page->height}}, Presentation::Repair);
-                    return;
-                }
-            }
             for (const RectI& q : queued) {
                 trace("release", RefreshKind::Partial, q);
                 present({RefreshKind::Partial, q}, Presentation::Force);
@@ -391,10 +365,8 @@ public:
         // collides with active writing or back-to-back GC16 updates.
         if (scrubPending_) {
             if (pendingHwEvents() > 0 || isUpdateInProcess()) return;
-            const bool quietOk = transitionScrub_ || lastActivityMs_ == 0 ||
-                                 now - lastActivityMs_ >= kScrubQuietMs;
-            const int64_t gap = transitionScrub_ ? kTransitionScrubGapMs : kScrubGapMs;
-            const bool gapOk = lastScrubMs_ == 0 || now - lastScrubMs_ >= gap;
+            const bool quietOk = lastActivityMs_ == 0 || now - lastActivityMs_ >= kScrubQuietMs;
+            const bool gapOk = lastScrubMs_ == 0 || now - lastScrubMs_ >= kScrubGapMs;
             if (quietOk && gapOk) {
                 const auto* page = backend_.surface();
                 if (!page) return;
@@ -421,13 +393,11 @@ public:
     }
 
     int tickDelay() const {
-        if (!fastDamage_.empty() || !pendingPartials_.empty()) return 20;
-        if (scrubPending_) {
-            if (transitionScrub_) return 20;
-            if (lastActivityMs_ == 0 || backend_.nowMs() - lastActivityMs_ >= kScrubQuietMs)
-                return 50;
-        }
-        return 80;
+        if (!fastDamage_.empty() || !pendingPartials_.empty()) return kActiveTickMs;
+        if (scrubPending_ &&
+            (lastActivityMs_ == 0 || backend_.nowMs() - lastActivityMs_ >= kScrubQuietMs))
+            return kScrubTickMs;
+        return kIdleTickMs;
     }
 
     void report() {
@@ -480,7 +450,6 @@ private:
     int64_t lastPreviewEnd_ = 0;
     int64_t previewGap_ = 8;
     bool scrubPending_ = false;
-    bool transitionScrub_ = false;
     int fullStreak_ = 0;
     DisplayMode lastMode_ = DisplayMode::Idle;
     UpdateStats stats_[5]{};
@@ -557,6 +526,12 @@ private:
             backend_.telemetry->trace.record(backend_.nowUs(), event, kind, rect, backend_.contactDown());
     }
 
+    void recordQueuedViewDelay(int64_t nowMs) {
+        if (backend_.telemetry)
+            backend_.telemetry->queuedViewDelay.add(
+                static_cast<uint64_t>(std::max<int64_t>(0, (nowMs - viewQueuedAt_) * 1000)));
+    }
+
     void recordFrameTime(int64_t copyStartUs) {
         if (backend_.telemetry)
             backend_.telemetry->frameTime.add(
@@ -587,49 +562,32 @@ private:
         waitAndReset(static_cast<RefreshKind>(nextMode), rect);
     }
 
-    void blitAndSubmitFullPartial(const Surface8& surf, IvCanvas& fb, bool isRepair) {
+    void blitAndSubmitFullPartial(const Surface8& surf, IvCanvas& fb) {
         const RectI full{0, 0, fb.width, fb.height};
         const int64_t startUs = backend_.nowUs();
-        drainBeforeWrite(DisplayMode::Partial, full);
         surf.blitToFramebuffer(fb.addr, fb.width, fb.height, fb.scanline, fb.depth, full);
         if (!backend_.nativeLabels().empty() && backend_.drawLabels)
             backend_.drawLabels(full);
         recordFrameTime(startUs);
-        submit(RefreshKind::Partial, full, isRepair);
+        submit(RefreshKind::Partial, full);
     }
 
-    void trackScrubStreak(RefreshKind kind, const RectI& r, bool isRepair) {
+    void trackScrubStreak(RefreshKind kind, const RectI& r) {
+        if (!scrubPending_) return;
         const Surface8* page = backend_.surface();
         const bool fullScreen = kind == RefreshKind::Full ||
             (kind == RefreshKind::Partial && page && isFullRect(r, page->width, page->height));
-        if (fullScreen) {
-            if (!isRepair) {
-                const bool freshlyScheduled = scrubPending_ && fullStreak_ == 0;
-                scrubPending_ = true;
-                fullStreak_ = 1;
-                if (!freshlyScheduled) {
-                    transitionScrub_ = true;
-                    lastScrubMs_ = backend_.nowMs();
-                } else if (transitionScrub_) {
-                    lastScrubMs_ = backend_.nowMs();
-                }
-                return;
-            }
-            if (scrubPending_ && ++fullStreak_ >= kEbcPoolScrubPasses) {
-                scrubPending_ = false;
-                transitionScrub_ = false;
-            }
+        if (!fullScreen) {
+            fullStreak_ = 0;
             return;
         }
-        if (scrubPending_) fullStreak_ = 0;
-        if (kind == RefreshKind::Handwrite || kind == RefreshKind::Fast)
-            transitionScrub_ = false;
+        if (++fullStreak_ >= kEbcPoolScrubPasses) scrubPending_ = false;
     }
 
-    void submit(RefreshKind kind, RectI r, bool isRepair = false) {
+    void submit(RefreshKind kind, RectI r) {
         const int64_t start = backend_.nowUs();
         trace("submit", kind, r);
-        trackScrubStreak(kind, r, isRepair);
+        trackScrubStreak(kind, r);
         switch (kind) {
         case RefreshKind::Handwrite:
             backend_.iv->updateHandwrite(r.x0, r.y0, r.width(), r.height());

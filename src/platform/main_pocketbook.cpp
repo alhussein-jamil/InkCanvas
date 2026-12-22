@@ -102,10 +102,22 @@ DisplayPresenter g_presenter({
 });
 
 void flushToScreen();
+void onTimerTick();
+
+int g_timerDelayMs = DisplayPresenter::kIdleTickMs;
+
+void syncTimer(bool force = false) {
+    if (!g_iv.SetWeakTimer || !g_initialized) return;
+    const int want = g_presenter.tickDelay();
+    if (force || want < g_timerDelayMs) {
+        g_timerDelayMs = want;
+        g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, want);
+    }
+}
 
 void onKeyboardDone(char* text) {
     g_restoreAfterOverlay = true;
-    g_presenter.schedulePoolScrub(true);
+    g_presenter.schedulePoolScrub();
     g_shell.onTextInput(g_pendingPrompt.prompt_id, text ? std::string(text) : std::string{}, text != nullptr);
     flushToScreen();
 }
@@ -121,6 +133,7 @@ void flushToScreen() {
     const bool forceAll = g_restoreAfterOverlay;
     g_presenter.flush([] { return g_shell.consumeRefresh(); }, forceAll);
     if (!g_contactDown) g_restoreAfterOverlay = false;
+    syncTimer(false);
 }
 
 void onTimerTick() {
@@ -134,8 +147,7 @@ void onTimerTick() {
             g_presenter.serviceIdle(now);
         }
     }
-    if (g_iv.SetWeakTimer)
-        g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, g_presenter.tickDelay());
+    syncTimer(true);
 }
 
 void sizeLabelFont(int w, int h) {
@@ -222,8 +234,7 @@ int mainHandler(int type, int par1, int par2) {
                      INKCANVAS_VERSION, w, h, hwPath, int(g_iv.capabilities.waitUpdate));
         std::fflush(stderr);
 
-        if (g_iv.SetWeakTimer)
-            g_iv.SetWeakTimer("InkCanvasTick", onTimerTick, 80);
+        syncTimer(true);
         break;
     }
 
@@ -240,13 +251,13 @@ int mainHandler(int type, int par1, int par2) {
         if (orientation) releaseFramebuffer();
         if (syncScreenSize()) {
             g_restoreAfterOverlay = false;
-            g_presenter.schedulePoolScrub(true);
+            g_presenter.schedulePoolScrub();
             flushToScreen();
         } else if (const auto* surface = g_shell.surface()) {
             const bool restore = returning || g_restoreAfterOverlay || orientation;
             if (restore) {
                 g_presenter.resetMode();
-                g_presenter.schedulePoolScrub(true);
+                g_presenter.schedulePoolScrub();
             }
             // Elide unchanged frames via changedBounds on ordinary OS repaints
             // while still deferring during busy menu transitions.
@@ -269,29 +280,54 @@ int mainHandler(int type, int par1, int par2) {
             flushToScreen();
         }
         g_restoreAfterOverlay = true;
-        g_presenter.schedulePoolScrub(true);
+        g_presenter.schedulePoolScrub();
         break;
     }
 
     case kEvtMtSync: {
         if (!g_initialized || !g_visible) break;
+        static constexpr long long kSimultaneousSplitGapMs = 2;
+        static constexpr float kMaxSplitJumpSq =
+            NotesWorkspace::kStylusJumpSplitPx * NotesWorkspace::kStylusJumpSplitPx;
         static std::vector<PointerSample> frame;
         frame.reserve(kMtSectionLen);
-        auto sectionHasStylus = [](IvPointer* sec) {
+        auto isStylusSlot = [](const IvPointer& p) {
+            return p.active &&
+                   StylusClassifier::explicitStylus(static_cast<InputDevKind>(p.devtype), p.tools);
+        };
+        auto sectionHasActive = [](IvPointer* sec) {
+            if (!sec) return false;
+            for (int slot = 0; slot < kMtSectionLen; ++slot)
+                if (sec[slot].active) return true;
+            return false;
+        };
+        auto sectionHasStylus = [&](IvPointer* sec) {
+            if (!sec) return false;
+            for (int slot = 0; slot < kMtSectionLen; ++slot)
+                if (isStylusSlot(sec[slot])) return true;
+            return false;
+        };
+        auto sectionTimestamp = [](IvPointer* sec) -> long long {
+            if (!sec) return 0;
+            for (int slot = 0; slot < kMtSectionLen; ++slot)
+                if (sec[slot].active && sec[slot].timems > 0) return sec[slot].timems;
+            return 0;
+        };
+        auto firstStylusPos = [&](IvPointer* sec, float& x, float& y) {
             if (!sec) return false;
             for (int slot = 0; slot < kMtSectionLen; ++slot) {
                 const auto& p = sec[slot];
-                if (!p.active) continue;
-                if (static_cast<InputDevKind>(p.devtype) == InputDevKind::Digitizer ||
-                    (p.tools & (kToolPen | kToolRubber | kBtnStylus | kBtnStylus2)) != 0)
+                if (isStylusSlot(p)) {
+                    x = float(p.x);
+                    y = float(p.y);
                     return true;
+                }
             }
             return false;
         };
-        auto dispatch = [&](IvPointer* sec, unsigned sectionIndex) {
+        auto appendSection = [&](IvPointer* sec, unsigned sectionIndex) {
             if (!sec) return;
             g_seen_mtsync = true;
-            frame.clear();
             for (int slot = 0; slot < kMtSectionLen; ++slot) {
                 const auto& p = sec[slot];
                 if (!p.active) continue;
@@ -307,6 +343,8 @@ int mainHandler(int type, int par1, int par2) {
                                  static_cast<InputDevKind>(p.devtype), p.tools, t,
                                  hardwareUs, receiveUs, source});
             }
+        };
+        auto dispatchFrame = [&]() {
             if (frame.size() > 1) normalizePointerFrame(frame, nowUs());
             g_contactDown = !frame.empty() || g_shell.activeStylus();
             g_restoreAfterOverlay = false;
@@ -330,37 +368,53 @@ int mainHandler(int type, int par1, int par2) {
             flushToScreen();
             int64_t hardwareUs = 0;
             for (const auto& p : frame) {
-                if (p.active && p.hardware_time_us > 0 &&
-                    (p.dev == InputDevKind::Digitizer || StylusClassifier::explicitStylus(p))) {
+                if (p.active && p.hardware_time_us > 0 && StylusClassifier::explicitStylus(p)) {
                     hardwareUs = p.hardware_time_us;
                     break;
                 }
             }
             g_telemetry.penDown.add(nowUs() - startUs, hardwareUs);
         };
+        auto dispatchSections = [&](IvPointer* secA, unsigned idxA,
+                                    IvPointer* secB = nullptr, unsigned idxB = 0) {
+            const bool hadStylus = g_shell.activeStylus();
+            frame.clear();
+            appendSection(secA, idxA);
+            if (secB) appendSection(secB, idxB);
+            dispatchFrame();
+            submitPenDown(hadStylus);
+        };
         if (g_iv.GetTouchContainerLength && g_iv.GetTouchSection) {
             unsigned n = std::max(1u, g_iv.GetTouchContainerLength(idx));
-            bool containerHasStylus = false;
-            if (n > 1) {
-                for (unsigned i = 0; i < n; ++i) {
-                    if (sectionHasStylus(g_iv.GetTouchSection(idx, i))) {
-                        containerHasStylus = true;
-                        break;
-                    }
-                }
-            }
             for (unsigned i = 0; i < n; ++i) {
                 IvPointer* sec = g_iv.GetTouchSection(idx, i);
                 if (!sec) continue;
-                if (n > 1 && containerHasStylus && !sectionHasStylus(sec)) continue;
-                bool hadStylus = g_shell.activeStylus();
-                dispatch(sec, i);
-                submitPenDown(hadStylus);
+                if (i + 1 < n && sectionHasActive(sec) && !sectionHasStylus(sec)) {
+                    IvPointer* secNext = g_iv.GetTouchSection(idx, i + 1);
+                    if (secNext && sectionHasStylus(secNext)) {
+                        const long long t0 = sectionTimestamp(sec);
+                        const long long t1 = sectionTimestamp(secNext);
+                        bool sameInstant = (t0 == 0 || t1 == 0 ||
+                                            std::llabs(t1 - t0) <= kSimultaneousSplitGapMs);
+                        if (sameInstant && i > 0) {
+                            float px = 0, py = 0, nx = 0, ny = 0;
+                            if (firstStylusPos(g_iv.GetTouchSection(idx, i - 1), px, py) &&
+                                firstStylusPos(secNext, nx, ny)) {
+                                const float dx = nx - px, dy = ny - py;
+                                if (dx * dx + dy * dy > kMaxSplitJumpSq) sameInstant = false;
+                            }
+                        }
+                        if (sameInstant) {
+                            dispatchSections(sec, i, secNext, i + 1);
+                            ++i;
+                            continue;
+                        }
+                    }
+                }
+                dispatchSections(sec, i);
             }
         } else if (g_iv.GetTouchInfoI) {
-            bool hadStylus = g_shell.activeStylus();
-            dispatch(g_iv.GetTouchInfoI(idx), 0);
-            submitPenDown(hadStylus);
+            dispatchSections(g_iv.GetTouchInfoI(idx), 0);
         }
         flushToScreen();
         break;

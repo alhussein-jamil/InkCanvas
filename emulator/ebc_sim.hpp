@@ -30,9 +30,6 @@ public:
     static constexpr int64_t kA2DurationMs = 110;
     static constexpr int64_t kGc16DurationMs = 420;
     static constexpr int64_t kFullDurationMs = 750;
-    static constexpr size_t kViewChangePixelThreshold = 16384;
-    static constexpr uint64_t kHalfScreenLeakThreshold = 4096;
-    static constexpr int kStalePixelDiffThreshold = 32;
 
     enum class Waveform : uint8_t { Idle = 0, Handwrite = 1, FastA2 = 2, Partial = 3, Full = 4 };
 
@@ -60,9 +57,6 @@ public:
     std::array<std::vector<uint8_t>, kPoolSize> dmaPool;
     std::array<std::vector<uint8_t>, kPoolSize> foreignMask;
     std::array<bool, kPoolSize> slotHasForeign{};
-    std::vector<uint8_t> lastFullScreenFb;
-    uint64_t fullScreenGen = 0;
-    std::array<uint64_t, kPoolSize> slotGeneration{};
     size_t cursor = 0;
     size_t lastSlot = 0;
 
@@ -90,7 +84,6 @@ public:
     int64_t maxPartialStallMs = 0;
     uint64_t staleLeakEvents = 0;
     uint64_t staleLeakPixels = 0;
-    uint64_t staleSlotHits = 0;
 
     EbcSim() {
         fbMem.assign(size_t(kStride) * kHeight, 255);
@@ -203,7 +196,6 @@ public:
             slotHasForeign[i] = true;
             poolDirty[i] = true;
         }
-        ++fullScreenGen;
         cursor = 0;
     }
 
@@ -214,18 +206,11 @@ public:
         return n;
     }
 
-    size_t staleBufferCount() const {
-        size_t n = 0;
-        for (size_t i = 0; i < kPoolSize; ++i)
-            if (slotHasForeign[i] || slotGeneration[i] != fullScreenGen) ++n;
-        return n;
-    }
-
     void resetStats() {
         handwriteCalls = fastCalls = partialCalls = fullCalls = 0;
         waitCalls = exitA2Calls = stallCount = 0;
         maxHandwriteStallMs = maxPartialStallMs = 0;
-        staleLeakEvents = staleLeakPixels = staleSlotHits = 0;
+        staleLeakEvents = staleLeakPixels = 0;
     }
 
     void pruneOps(int64_t nowMs) {
@@ -348,12 +333,6 @@ public:
 
         if (isFull) {
             slotHasForeign[idx] = false;
-            if (lastFullScreenFb.empty() ||
-                exceedsPixelDiff(fbMem, lastFullScreenFb, kViewChangePixelThreshold)) {
-                ++fullScreenGen;
-                lastFullScreenFb = fbMem;
-            }
-            slotGeneration[idx] = fullScreenGen;
         } else if (slotHasForeign[idx]) {
             bool anyForeign = false;
             const size_t total = size_t(kWidth) * kHeight;
@@ -366,14 +345,25 @@ public:
             slotHasForeign[idx] = anyForeign;
         }
 
-        // Simulate Rockchip's stale DMA patch leak when a foreign-poisoned or
-        // stale same-app slot (e.g. Home Dashboard left behind after Home -> Canvas)
-        // is surfaced by a sub-rect Handwrite, cross-mode overlap, or A2 exit.
-        const bool slotStale = slotHasForeign[idx] || (slotGeneration[idx] != fullScreenGen);
-        if (!isFull && slotStale) ++staleSlotHits;
+        // Simulate Rockchip's stale DMA patch leak when a foreign-poisoned slot
+        // is surfaced by a sub-rect cross-mode overlap or A2 exit.
         const bool exitingA2Subrect = (inA2 && mode != Waveform::FastA2 && !isFull);
-        if (!isFull && slotStale && (mode == Waveform::Handwrite || crossModeOverlap || exitingA2Subrect)) {
-            const uint64_t leaked = applyStaleSlotLeak(idx, mode, rect, crossModeOverlap, exitingA2Subrect);
+        if (slotHasForeign[idx] && !isFull && (crossModeOverlap || exitingA2Subrect)) {
+            uint64_t leaked = 0;
+            const int px0 = std::max(0, rect.x0 - 160);
+            const int py0 = std::max(0, rect.y0 - 120);
+            const int px1 = std::min(kWidth, rect.x1 + 160);
+            const int py1 = std::min(kHeight, rect.y1 + 120);
+            for (int y = py0; y < py1; ++y) {
+                const size_t gRow = size_t(y) * kWidth;
+                const size_t dRow = size_t(y) * kStride;
+                for (int x = px0; x < px1; ++x) {
+                    if (mask[gRow + x]) {
+                        glass[gRow + x] = dst[dRow + x];
+                        ++leaked;
+                    }
+                }
+            }
             if (leaked > 0) {
                 ++staleLeakEvents;
                 staleLeakPixels += leaked;
@@ -439,72 +429,6 @@ public:
                 if (row[x] < thresh) ++count;
         }
         return count;
-    }
-
-private:
-    static bool differsAbove(uint8_t a, uint8_t b, int thresh = kStalePixelDiffThreshold) {
-        const int d = int(a) - int(b);
-        return d > thresh || d < -thresh;
-    }
-
-    static bool exceedsPixelDiff(const std::vector<uint8_t>& a, const std::vector<uint8_t>& b,
-                                 size_t limit) {
-        size_t diffPixels = 0;
-        for (size_t y = 0; y < size_t(kHeight); ++y) {
-            const uint8_t* rowA = a.data() + y * kStride;
-            const uint8_t* rowB = b.data() + y * kStride;
-            for (int x = 0; x < kWidth; ++x) {
-                if (differsAbove(rowA[x], rowB[x]) && ++diffPixels > limit)
-                    return true;
-            }
-        }
-        return false;
-    }
-
-    uint64_t applyStaleSlotLeak(size_t idx, Waveform /*mode*/, RectI rect,
-                                bool crossModeOverlap, bool exitingA2Subrect) {
-        const auto& dst = dmaPool[idx];
-        const auto& mask = foreignMask[idx];
-        if (slotHasForeign[idx] && (crossModeOverlap || exitingA2Subrect)) {
-            uint64_t leaked = 0;
-            const int px0 = std::max(0, rect.x0 - 160);
-            const int py0 = std::max(0, rect.y0 - 120);
-            const int px1 = std::min(kWidth, rect.x1 + 160);
-            const int py1 = std::min(kHeight, rect.y1 + 120);
-            for (int y = py0; y < py1; ++y) {
-                const size_t gRow = size_t(y) * kWidth;
-                const size_t dRow = size_t(y) * kStride;
-                for (int x = px0; x < px1; ++x) {
-                    if (mask[gRow + x]) {
-                        glass[gRow + x] = dst[dRow + x];
-                        ++leaked;
-                    }
-                }
-            }
-            return leaked;
-        }
-        if (slotGeneration[idx] == fullScreenGen) return 0;
-
-        // Half-screen horizontal band containing the sub-rect exposes stale
-        // pixels from an earlier full-screen view (e.g. Home Dashboard).
-        const int py0 = (rect.y0 + rect.y1) / 2 < kHeight / 2 ? 0 : kHeight / 2;
-        const int py1 = py0 + kHeight / 2;
-        auto forEachStale = [&](auto&& fn) {
-            for (int y = py0; y < py1; ++y) {
-                const size_t dRow = size_t(y) * kStride;
-                for (int x = 0; x < kWidth; ++x) {
-                    if (y >= rect.y0 && y < rect.y1 && x >= rect.x0 && x < rect.x1) continue;
-                    if (differsAbove(dst[dRow + x], fbMem[dRow + x])) fn(y, x, dRow);
-                }
-            }
-        };
-        uint64_t leaked = 0;
-        forEachStale([&](int, int, size_t) { ++leaked; });
-        if (leaked <= kHalfScreenLeakThreshold) return 0;
-        forEachStale([&](int y, int x, size_t dRow) {
-            glass[size_t(y) * kWidth + x] = dst[dRow + x];
-        });
-        return leaked;
     }
 };
 

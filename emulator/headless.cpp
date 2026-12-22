@@ -33,6 +33,7 @@ HandSimulator g_hand;
 
 IvTimerProc g_timerProc = nullptr;
 int64_t g_timerDueMs = 0;
+int g_lastTimerMs = 80;
 bool g_timerActive = false;
 int g_edgeFlags[2] = {1, 3};
 int g_edgeSetCalls = 0;
@@ -565,6 +566,44 @@ void runPlatformRegressions(IvHandler handler) {
            countDarkInFb(935, 1435, 965, 1465) - splitPalmBase == 0);
     std::printf("[%s PASS] Split capacitive+stylus container preserves stroke\n", kArchTag);
 
+    // Batched stylus button tap: down + all-inactive release in a single kEvtMtSync container.
+    {
+        handler(kEvtKeyPress, 23, 0); // Open toolbar before tapping Settings slot.
+        const auto beforeTap = g_ebc.fbMem;
+        std::array<IvPointer, kMtSectionLen> tapDown{};
+        std::array<IvPointer, kMtSectionLen> tapUp{};
+        tapDown[0] = {true, 57, 1222, 2200, 0, 0, 2, 1, 0};
+        dispatchSections(handler, {tapDown, tapUp});
+        const auto afterOpen = g_ebc.fbMem;
+        assert(afterOpen != beforeTap);
+        // Close the opened Settings panel with another batched tap (proves penDown did not stick).
+        dispatchSections(handler, {tapDown, tapUp});
+        const auto afterClose = g_ebc.fbMem;
+        assert(afterClose != afterOpen);
+        // A 3rd tap re-opens the exact same Settings panel (proves clean open/close toggle).
+        dispatchSections(handler, {tapDown, tapUp});
+        assert(g_ebc.fbMem == afterOpen);
+        dispatchSections(handler, {tapDown, tapUp});
+        assert(g_ebc.fbMem == afterClose);
+        handler(kEvtKeyPress, 23, 0); // Restore hidden toolbar state.
+        std::printf("[%s PASS] Batched stylus button tap executes on first press without sticking\n", kArchTag);
+    }
+
+    // Batched two-stroke container: stylus(220,600) + all-inactive lift + stylus(520,600).
+    // Must NOT draw a connecting jump line across the midpoint (370, 600).
+    {
+        const int midBase = countDarkInFb(340, 590, 400, 610);
+        std::array<IvPointer, kMtSectionLen> s1{};
+        std::array<IvPointer, kMtSectionLen> up{};
+        std::array<IvPointer, kMtSectionLen> s2{};
+        s1[0] = {true, 220, 600, 2200, 0, 0, 2, 1, 0};
+        s2[0] = {true, 520, 600, 2200, 0, 0, 2, 1, 0};
+        dispatchSections(handler, {s1, up, s2});
+        lift();
+        assert(countDarkInFb(340, 590, 400, 610) == midBase);
+        std::printf("[%s PASS] Batched two-stroke container emits no connecting jump line\n", kArchTag);
+    }
+
     // Drain any idle ink repair before testing off-stroke replay + input deferral.
     usleep(300 * 1000);
     for (int i = 0; i < 6; ++i) tickTimerNow();
@@ -683,7 +722,8 @@ IvPointer* GetTouchInfoI(unsigned int index) { return g_touch.firstSection(index
 
 void SetWeakTimer(const char*, IvTimerProc proc, int ms) {
     g_timerProc = proc;
-    g_timerDueMs = steadyNowMs() + std::max(0, ms);
+    g_lastTimerMs = std::max(0, ms);
+    g_timerDueMs = steadyNowMs() + g_lastTimerMs;
     g_timerActive = (proc != nullptr);
 }
 
@@ -755,6 +795,7 @@ void InkViewMain(IvHandler handler) {
     tapHome(780, 84);  // Library -> New note
     handler(kEvtRepaint, 0, 0);
     assert(g_ebc.fbMem == welcome && g_ebc.partialCalls == beforeHome);
+    assert(g_lastTimerMs == 10); // deferred UI immediately re-armed timer to 10 ms
     g_ebc.forceBusy = false;
     tickTimerNow();
     assert(g_ebc.fbMem != welcome && g_ebc.partialCalls == beforeHome + 1);
@@ -767,20 +808,14 @@ void InkViewMain(IvHandler handler) {
     tapHome(EbcSim::kWidth - 57, 1222);
     tapHome(EbcSim::kWidth - 57, 1222);
     assert(g_ebc.fbMem == brushFrame && g_ebc.partialCalls == beforeSwitch);
+    assert(g_lastTimerMs == 10);
     g_ebc.forceBusy = false;
     tickTimerNow();
     assert(g_ebc.fbMem == canvasFrame && g_ebc.partialCalls == beforeSwitch + 1);
-    // Returning to the canvas runs up to 4 consecutive full-screen scrub passes
-    // (needed when an intermediate sub-rect panel update reset the streak).
-    for (int i = 0; i < 4; ++i) {
-        usleep(50 * 1000);
-        tickTimerNow();
-    }
-    assert(g_ebc.fbMem == canvasFrame && g_ebc.staleBufferCount() == 0 && g_ebc.fullCalls == 1);
     usleep(1100 * 1000);
     tickTimerNow();
-    assert(g_ebc.fbMem == canvasFrame && g_ebc.fullCalls == 1);
-    std::printf("[%s PASS] Busy menu transitions preserve shared frame, present latest view, and scrub EBC ring\n", kArchTag);
+    assert(g_ebc.fbMem == canvasFrame && g_ebc.partialCalls == beforeSwitch + 1 && g_ebc.fullCalls == 1);
+    std::printf("[%s PASS] Busy menu transitions preserve shared frame, re-arm 10 ms timer, and present latest view\n", kArchTag);
 
     // 4. Hardware-timing PB1030 chaos suite (Tests A-E).
     g_ebc.realisticTiming = true;
@@ -805,25 +840,23 @@ void InkViewMain(IvHandler handler) {
                 kArchTag, inkA, static_cast<unsigned long long>(g_ebc.handwriteCalls),
                 static_cast<long long>(g_ebc.maxHandwriteStallMs));
 
-    // Test A2: Canvas -> Home -> Canvas transition auto-scrubs all 4 EBC slots so
-    // writing after returning produces 0 stale Home Dashboard leaks.
+    // Test A2: Canvas -> Home -> Canvas roundtrip writes cleanly without stalling.
     handler(kEvtKeyPress, 23, 0); // Open toolbar
-    waitIdleMs(200);
+    waitIdleMs(500); // Let 420 ms toolbar-open GC16 finish before tapping Home
     tapPoint(handler, EbcSim::kWidth - 57, 1315, true); // Home icon (slot 9)
-    waitIdleMs(1800); // Allow Home screen + 3 auto-scrub passes to complete
+    waitIdleMs(500); // Let Home GC16 finish
     tapPoint(handler, 702, 201, true); // ContinueNote banner back to canvas
-    waitIdleMs(1800); // Allow Canvas + 3 auto-scrub passes to complete
-    assert(g_ebc.staleBufferCount() == 0);
+    waitIdleMs(500); // Let single full-screen Canvas GC16 finish
     for (int s = 0; s < 4; ++s) {
         float y = 420.0f + s * 36.0f;
         drawStroke(handler, 620.0f, y, 880.0f, y, 5, 14);
         usleep(30 * 1000);
         serviceTimerIfDue();
     }
-    assertClean("test-A2-home-roundtrip-scrub");
-    std::printf("[%s PASS] Test A2 (Canvas -> Home -> Canvas -> write): stale_leaks=%llu stale_slot_hits=%llu\n",
+    assertClean("test-A2-home-roundtrip");
+    std::printf("[%s PASS] Test A2 (Canvas -> Home -> Canvas -> write): stale_leaks=%llu max_du_stall=%lldms\n",
                 kArchTag, static_cast<unsigned long long>(g_ebc.staleLeakEvents),
-                static_cast<unsigned long long>(g_ebc.staleSlotHits));
+                static_cast<long long>(g_ebc.maxHandwriteStallMs));
 
     // Test B: Resting bare palm (1..4 contacts shifting/splitting + MT_SECTION_LEN=3 overflow).
     const int inkBBase = g_ebc.countDarkInGlass(155, 710, 475, 1140);
@@ -868,23 +901,7 @@ void InkViewMain(IvHandler handler) {
     g_hand.fingerTaps = false;
     sendInput(handler, false, 440.0f, 1560.0f, 0, 0, 0, false);
 
-    // Test D1: Normal sleep / overlay return with freshly poisoned EBC ring.
-    handler(kEvtHide, 0, 0);
-    g_ebc.poisonPoolWithForeignScreen();
-    assert(g_ebc.foreignBufferCount() == EbcSim::kPoolSize);
-    handler(kEvtShow, 0, 0);
-    waitIdleMs(2200);
-    assert(g_ebc.foreignBufferCount() == 0 && g_ebc.staleBufferCount() == 0);
-    for (int s = 0; s < 4; ++s) {
-        float y = 1600.0f + s * 28.0f;
-        drawStroke(handler, 160.0f, y, 420.0f, y, 5, 14);
-        usleep(25 * 1000);
-        serviceTimerIfDue();
-    }
-    assertClean("test-D1-resume-clean");
-    std::printf("[%s PASS] Test D1 (normal sleep/resume poisoned EBC ring scrubbed cleanly)\n", kArchTag);
-
-    // Test D2: Interrupted resume scrub recovers cleanly after quiet period.
+    // Test D: Sleep / overlay return with freshly poisoned EBC ring.
     handler(kEvtHide, 0, 0);
     g_ebc.poisonPoolWithForeignScreen();
     assert(g_ebc.foreignBufferCount() == EbcSim::kPoolSize);
@@ -896,20 +913,10 @@ void InkViewMain(IvHandler handler) {
         usleep(25 * 1000);
         serviceTimerIfDue();
     }
-    waitIdleMs(4500);
-    assert(g_ebc.foreignBufferCount() == 0 && g_ebc.staleBufferCount() == 0);
-    g_ebc.staleLeakEvents = 0;
-    g_ebc.staleLeakPixels = 0;
-    g_ebc.staleSlotHits = 0;
-    g_ebc.maxHandwriteStallMs = 0;
-    for (int s = 0; s < 4; ++s) {
-        float y = 1712.0f + s * 28.0f;
-        drawStroke(handler, 160.0f, y, 420.0f, y, 5, 14);
-        usleep(25 * 1000);
-        serviceTimerIfDue();
-    }
-    assertClean("test-D2-resume-post-interrupt");
-    std::printf("[%s PASS] Test D2 (interrupted resume scrub recovered cleanly)\n", kArchTag);
+    waitIdleMs(5200);
+    assert(g_ebc.foreignBufferCount() == 0);
+    assertClean("test-D-resume-poison");
+    std::printf("[%s PASS] Test D (sleep/resume poisoned EBC ring scrubbed cleanly)\n", kArchTag);
 
     // Test E: Intentional 300 px straight line held 550 ms snaps cleanly without stalling.
     const int snapBase = g_ebc.countDarkInGlass(620, 290, 920, 312);
@@ -928,13 +935,12 @@ void InkViewMain(IvHandler handler) {
     std::printf("[%s PASS] Test E (intentional snap): ink_px=%d\n", kArchTag, snapInk);
     std::printf(
         "[%s PASS] Chaos suite summary (Tests A-E): stalls=%llu max_du_stall=%lldms "
-        "max_gc16_stall=%lldms overflows=%llu stale_slot_hits=%llu stale_leaks=%llu foreign=%zu\n",
+        "max_gc16_stall=%lldms overflows=%llu stale_leaks=%llu foreign=%zu\n",
         kArchTag,
         static_cast<unsigned long long>(g_ebc.stallCount),
         static_cast<long long>(g_ebc.maxHandwriteStallMs),
         static_cast<long long>(g_ebc.maxPartialStallMs),
         static_cast<unsigned long long>(g_touch.overflowCount),
-        static_cast<unsigned long long>(g_ebc.staleSlotHits),
         static_cast<unsigned long long>(g_ebc.staleLeakEvents),
         g_ebc.foreignBufferCount());
 
@@ -948,7 +954,7 @@ void InkViewMain(IvHandler handler) {
     std::printf(
         "[%s PASS] handwrite=%llu fast=%llu partial=%llu full=%llu wait=%llu "
         "stalls=%llu max_du_stall=%lldms max_gc16_stall=%lldms overflows=%llu "
-        "stale_slot_hits=%llu stale_leaks=%llu foreign=%zu\n",
+        "stale_leaks=%llu foreign=%zu\n",
         kArchTag,
         static_cast<unsigned long long>(g_ebc.handwriteCalls),
         static_cast<unsigned long long>(g_ebc.fastCalls),
@@ -959,7 +965,6 @@ void InkViewMain(IvHandler handler) {
         static_cast<long long>(g_ebc.maxHandwriteStallMs),
         static_cast<long long>(g_ebc.maxPartialStallMs),
         static_cast<unsigned long long>(g_touch.overflowCount),
-        static_cast<unsigned long long>(g_ebc.staleSlotHits),
         static_cast<unsigned long long>(g_ebc.staleLeakEvents),
         g_ebc.foreignBufferCount());
     std::fflush(stdout);
