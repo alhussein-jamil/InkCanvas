@@ -885,13 +885,20 @@ void DashboardTest::stress() {
     assert(fs::exists(dir+"/notebook_12002.indb"));
     tap(art::Plus);
     tap(C::AddImage);
-    assert(ui.files.size() == total + 2);
-    for (const auto& file : ui.files)
-        assert(classifyImport(file.path) != ImportKind::Unknown);
+    assert(ui.panel == C::Panel::Menu && ui.screen == S::Browser);
+    // Browser lists the Images subfolder plus total + 2 notebooks, skipping unsupported files.
+    size_t fileCount = 0;
+    for (const auto& entry : ui.files) {
+        if (!entry.isDir) {
+            assert(classifyImport(entry.path) != ImportKind::Unknown);
+            ++fileCount;
+        }
+    }
+    assert(fileCount == total + 2);
     auto lastPage = ui.pageCountForScreen();
     jump(std::to_string(lastPage));
-    assert(ui.page == lastPage-1 && ui.panel == C::Panel::Images);
-    assert(fs::file_size(dir+"/notebook_2.indb") == 7);
+    assert(ui.page == lastPage - 1 && ui.screen == S::Browser);
+    assert(fs::file_size(dir + "/notebook_2.indb") == 7);
     std::puts("[PASS] 12,001 notes, unsupported files ignored, page jumps and search");
 }
 
@@ -970,10 +977,155 @@ static void testReaderNavigation() {
     std::puts("[PASS] Large folders, page restore, read-only navigation, preview reuse and checkpoint identity");
 }
 
+static void testFileExplorerAndShareWorkflow() {
+    namespace fs = std::filesystem;
+    using C = Controls;
+    using S = C::Screen;
+
+    TestDirectory rootTemp;
+    const fs::path root(rootTemp.path);
+    const fs::path dataDir = root / "InkCanvas";
+    const fs::path photoNested = root / "Photo" / "nested";
+    const fs::path dropboxDir = root / "Dropbox PocketBook";
+    const fs::path downloadsDir = root / "Downloads";
+    fs::create_directories(dataDir);
+    fs::create_directories(photoNested);
+    fs::create_directories(dropboxDir);
+    fs::create_directories(downloadsDir);
+    fs::create_directories(root / ".hidden_dir");
+    fs::create_directories(root / "system");
+    Storage::writeTextAtomic((root / "Photo" / "ignore.txt").string(), "skip");
+
+    Surface8 sample;
+    sample.resize(80, 60);
+    sample.fillRect(0, 0, 80, 60, 120);
+    assert(Storage::exportPNG((photoNested / "sketch.png").string(), sample));
+
+    DashboardTest t;
+    t.dir = dataDir.string();
+    t.start();
+    t.tap(C::WelcomeDone);
+    t.tap(C::New);
+    Stroke mark;
+    mark.points = {{120, 120}, {320, 220}};
+    t.app.canvas.addStroke(mark);
+    assert(t.app.forceSave());
+
+    // 1. Open File Explorer from Insert -> Browse files; lands in Photo since Images is empty.
+    t.tap(art::Plus);
+    t.tap(C::AddImage);
+    assert(t.ui.panel == C::Panel::Menu && t.ui.screen == S::Browser && !t.ui.browserPickFolder);
+    assert(fs::path(t.ui.browserDir).lexically_normal() == (root / "Photo").lexically_normal());
+    // ignore.txt must be filtered out; nested/ folder must appear.
+    assert(t.ui.files.size() == 1 && t.ui.files[0].isDir && t.ui.files[0].name == "nested");
+
+    // Check layout across all 4 orientations in import browser mode.
+    for (auto [w, h] : {std::pair{1404, 1872}, {1872, 1404}, {758, 1024}, {1024, 758}}) {
+        t.app.resize(w, h);
+        t.verifyLayout();
+    }
+    t.app.resize(1404, 1872);
+
+    // Jump to Storage root and ensure hidden dot-dirs and system/ are hidden.
+    int storageIdx = -1;
+    for (int i = 0; i < int(t.ui.browserPlaces.size()); ++i)
+        if (t.ui.browserPlaces[i].label == "Storage") storageIdx = i;
+    assert(storageIdx >= 0);
+    t.tap(C::BrowserPlace + storageIdx);
+    for (const auto& entry : t.ui.files)
+        assert(entry.name != ".hidden_dir" && entry.name != "system");
+
+    // Enter Photo -> nested, go Up, re-enter nested, and import sketch.png.
+    int photoIdx = -1;
+    for (int i = 0; i < int(t.ui.browserPlaces.size()); ++i)
+        if (t.ui.browserPlaces[i].label == "Photo") photoIdx = i;
+    assert(photoIdx >= 0);
+    t.tap(C::BrowserPlace + photoIdx);
+    t.tap(C::File);
+    assert(t.ui.files.size() == 1 && !t.ui.files[0].isDir && t.ui.files[0].name == "sketch.png");
+    t.tap(C::BrowserUp);
+    assert(fs::path(t.ui.browserDir).lexically_normal() == (root / "Photo").lexically_normal());
+    t.tap(C::File);
+    t.tap(C::File);
+    assert(t.ui.panel == C::Panel::Place);
+    t.tap(C::Accept);
+
+    // 2. Share & Export from Document header -> Dropbox target + custom filename.
+    t.tap(C::DocumentOpen);
+    t.tap(C::Export);
+    assert(t.ui.panel == C::Panel::Menu && t.ui.screen == S::Format);
+    for (auto [w, h] : {std::pair{1404, 1872}, {1872, 1404}, {758, 1024}, {1024, 758}}) {
+        t.app.resize(w, h);
+        t.verifyLayout();
+    }
+    t.app.resize(1404, 1872);
+    t.tap(C::AsPDF);
+    assert(t.ui.screen == S::Confirm);
+    for (auto [w, h] : {std::pair{1404, 1872}, {1872, 1404}, {758, 1024}, {1024, 758}}) {
+        t.app.resize(w, h);
+        t.verifyLayout();
+    }
+    t.app.resize(1404, 1872);
+
+    int dropboxIdx = -1;
+    for (int i = 0; i < int(t.ui.shareTargets.size()); ++i)
+        if (t.ui.shareTargets[i].label == "Dropbox") dropboxIdx = i;
+    assert(dropboxIdx >= 0);
+    t.tap(C::ShareTarget + dropboxIdx);
+    t.tap(C::ExportRename);
+    assert(t.prompt == NotesWorkspace::PromptExportName);
+    t.app.onTextInput(t.prompt, "lecture-notes", true);
+    assert(t.ui.exportName == "lecture-notes.pdf");
+    t.tap(C::WriteExport);
+    std::string pdf;
+    const fs::path pdfPath = dropboxDir / "InkCanvas" / "lecture-notes.pdf";
+    assert(Storage::readFile(pdfPath.string(), pdf, 4000000));
+    assert(pdf.starts_with("%PDF-1.4") && pdf.ends_with("%%EOF\n"));
+
+    // 3. Share & Export from Home Actions -> pick Downloads folder via File Explorer -> PNG.
+    t.tap(art::Menu);
+    t.tap(C::MoreRow);
+    assert(t.ui.screen == S::Actions);
+    t.verifyLayout();
+    t.tap(C::ShareNote);
+    assert(t.ui.screen == S::Format && t.ui.shareFromHome);
+    t.tap(C::Back);
+    assert(t.ui.screen == S::Library && !t.ui.shareFromHome);
+
+    t.tap(C::MoreRow);
+    t.tap(C::ShareNote);
+    t.tap(C::AsPNG);
+    t.tap(C::ExportPickFolder);
+    assert(t.ui.screen == S::Browser && t.ui.browserPickFolder);
+    for (auto [w, h] : {std::pair{1404, 1872}, {1872, 1404}, {758, 1024}, {1024, 758}}) {
+        t.app.resize(w, h);
+        t.verifyLayout();
+    }
+    t.app.resize(1404, 1872);
+
+    int dlIdx = -1;
+    for (int i = 0; i < int(t.ui.browserPlaces.size()); ++i)
+        if (t.ui.browserPlaces[i].label == "Downloads") dlIdx = i;
+    assert(dlIdx >= 0);
+    t.tap(C::BrowserPlace + dlIdx);
+    t.tap(C::BrowserChooseDir);
+    assert(t.ui.screen == S::Confirm &&
+           fs::path(t.ui.exportDir).lexically_normal() == downloadsDir.lexically_normal());
+    t.tap(C::ExportRename);
+    t.app.onTextInput(t.prompt, "board-snap", true);
+    assert(t.ui.exportName == "board-snap.png");
+    t.tap(C::WriteExport);
+    assert(fs::exists(downloadsDir / "board-snap.png"));
+    assert(t.ui.panel == C::Panel::Menu && t.ui.screen == S::Library && !t.ui.shareFromHome);
+
+    std::puts("[PASS] File Explorer navigation, nested import, Share & Export targets and rename");
+}
+
 } // namespace
 
 void runWorkspaceHomeTests() {
     testReaderNavigation();
+    testFileExplorerAndShareWorkflow();
     DashboardTest{}.illustratedLibrary();
     DashboardTest{}.notebookTools();
     DashboardTest{}.workflow();
