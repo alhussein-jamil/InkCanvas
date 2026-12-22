@@ -105,7 +105,7 @@ void flushToScreen();
 
 void onKeyboardDone(char* text) {
     g_restoreAfterOverlay = true;
-    g_presenter.schedulePoolScrub();
+    g_presenter.schedulePoolScrub(true);
     g_shell.onTextInput(g_pendingPrompt.prompt_id, text ? std::string(text) : std::string{}, text != nullptr);
     flushToScreen();
 }
@@ -240,13 +240,13 @@ int mainHandler(int type, int par1, int par2) {
         if (orientation) releaseFramebuffer();
         if (syncScreenSize()) {
             g_restoreAfterOverlay = false;
-            g_presenter.schedulePoolScrub();
+            g_presenter.schedulePoolScrub(true);
             flushToScreen();
         } else if (const auto* surface = g_shell.surface()) {
             const bool restore = returning || g_restoreAfterOverlay || orientation;
             if (restore) {
                 g_presenter.resetMode();
-                g_presenter.schedulePoolScrub();
+                g_presenter.schedulePoolScrub(true);
             }
             // Elide unchanged frames via changedBounds on ordinary OS repaints
             // while still deferring during busy menu transitions.
@@ -269,7 +269,7 @@ int mainHandler(int type, int par1, int par2) {
             flushToScreen();
         }
         g_restoreAfterOverlay = true;
-        g_presenter.schedulePoolScrub();
+        g_presenter.schedulePoolScrub(true);
         break;
     }
 
