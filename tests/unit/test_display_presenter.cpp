@@ -711,6 +711,199 @@ void testRepaintDoesNotWidenAndRestoreDefersWhenBusy() {
     std::puts("[PASS] DisplayPresenter: Repaint preserves queued rect, Restore defers, distant deferred rects stay separate");
 }
 
+static void testFullScreenTransitionAutoScrubsAndFlushesPendingHome() {
+    FakeEbcPanel panel;
+    DisplayPresenter presenter(panel.backend());
+    const RectI full{0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight};
+
+    // Finish startup scrub.
+    presenter.schedulePoolScrub();
+    presenter.present({RefreshKind::Full, full}, Presentation::Force);
+    for (int i = 0; i < 3; ++i) {
+        panel.advanceMs(DisplayPresenter::kScrubGapMs);
+        presenter.serviceIdle(panel.nowMs);
+    }
+    assert(presenter.scrubRemaining() == 0);
+
+    // Simulate Home -> Canvas full-screen Partial transition: must auto-scrub
+    // the remaining 3 ring slots immediately without waiting kScrubQuietMs.
+    panel.partialCalls = 0;
+    panel.partialRects.clear();
+    panel.surface.fillRect(0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight, 250);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Normal);
+    assert(panel.partialCalls == 1);
+    assert(presenter.scrubRemaining() == DisplayPresenter::kEbcPoolScrubPasses - 1);
+    for (int i = 0; i < 3; ++i) {
+        panel.advanceMs(DisplayPresenter::kTransitionScrubGapMs);
+        presenter.serviceIdle(panel.nowMs);
+    }
+    assert(presenter.scrubRemaining() == 0);
+    assert(panel.partialCalls == 4);
+
+    // A Repair full-screen update on a clean pool must NOT restart scrubbing.
+    presenter.present({RefreshKind::Partial, full}, Presentation::Repair);
+    assert(presenter.scrubRemaining() == 0);
+
+    // A deferred full-screen Home -> Canvas update in pendingPartials_ must flush
+    // BEFORE a Handwrite stroke paints onto the shared framebuffer.
+    panel.partialCalls = 0;
+    panel.partialRects.clear();
+    panel.handwriteCalls = 0;
+    panel.fbMem.assign(size_t(FakeEbcPanel::kStride) * FakeEbcPanel::kHeight, 40); // stale Home pixels
+    panel.surface.fillRect(0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight, 255); // new Canvas pixels
+    panel.updateInProcess = true;
+    panel.contactDown = false;
+    panel.idle = true;
+    presenter.present({RefreshKind::Partial, full}, Presentation::Normal);
+    assert(panel.partialCalls == 0);
+
+    panel.contactDown = true;
+    panel.idle = false;
+    panel.activeStylus = true;
+    panel.surface.fillRect(50, 50, 56, 56, 0);
+    PenLead lead{{55.0f, 52.0f}, {62.0f, 52.0f}, 2.0f};
+    presenter.present({RefreshKind::Handwrite, {50, 50, 56, 56}, HandwriteMode::Ink, lead},
+                      Presentation::Normal);
+    assert(panel.partialCalls == 1);
+    assert(panel.partialRects[0].width() == FakeEbcPanel::kWidth &&
+           panel.partialRects[0].height() == FakeEbcPanel::kHeight);
+    assert(panel.fbMem[size_t(10) * FakeEbcPanel::kStride + 10] == 255); // Home pixels cleared before stroke!
+    assert(panel.fbMem[size_t(52) * FakeEbcPanel::kStride + 52] == 0);   // Stroke pixel included in full flush!
+    assert(panel.handwriteCalls == 0);
+    panel.activeStylus = false;
+    panel.contactDown = false;
+    panel.idle = true;
+
+    // Mid-scrub view change: startup scrub at fullStreak_ == 2 (scrubRemaining == 2)
+    // followed by a non-repair Partial(full) resets scrubRemaining() to 3, not 1.
+    panel.updateInProcess = false;
+    panel.partialCalls = 0;
+    panel.partialRects.clear();
+    presenter.resetMode();
+    presenter.schedulePoolScrub();
+    presenter.present({RefreshKind::Full, full}, Presentation::Force);
+    assert(presenter.scrubRemaining() == 3);
+    panel.advanceMs(DisplayPresenter::kScrubQuietMs);
+    presenter.serviceIdle(panel.nowMs);
+    assert(presenter.scrubRemaining() == 2);
+    assert(panel.partialCalls == 1);
+    panel.surface.fillRect(0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight, 244);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Normal);
+    assert(presenter.scrubRemaining() == 3);
+    assert(panel.partialCalls == 2);
+    for (int i = 0; i < 3; ++i) {
+        panel.advanceMs(DisplayPresenter::kTransitionScrubGapMs);
+        presenter.serviceIdle(panel.nowMs);
+    }
+    assert(presenter.scrubRemaining() == 0);
+    assert(panel.partialCalls == 5);
+
+    std::puts("[PASS] DisplayPresenter: full-screen transitions auto-scrub and flush stale Home before ink");
+}
+
+// 12. Immediate resume scrub completes at kTransitionScrubGapMs, yields to ink,
+//     and promotes idle HandwriteMode::Direct chrome restores both while busy and in gaps.
+void testImmediateResumeScrubAndIdleChromePromotion() {
+    FakeEbcPanel panel;
+    DisplayPresenter presenter(panel.backend());
+    const RectI full{0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight};
+
+    // Immediate resume scrub: resetMode() + schedulePoolScrub(true) + Partial(full, Force)
+    // completes remaining 3 passes at kTransitionScrubGapMs without waiting kScrubQuietMs.
+    presenter.resetMode();
+    presenter.schedulePoolScrub(true);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Force);
+    assert(panel.partialCalls == 1);
+    assert(presenter.scrubRemaining() == 3);
+    for (int i = 0; i < 3; ++i) {
+        panel.advanceMs(DisplayPresenter::kTransitionScrubGapMs);
+        presenter.serviceIdle(panel.nowMs);
+    }
+    assert(presenter.scrubRemaining() == 0);
+    assert(panel.partialCalls == 4);
+
+    // A Handwrite stroke interrupts immediate resume scrub and restores kScrubQuietMs wait.
+    panel.partialCalls = 0;
+    panel.handwriteCalls = 0;
+    presenter.resetMode();
+    presenter.schedulePoolScrub(true);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Force);
+    assert(presenter.scrubRemaining() == 3);
+    panel.contactDown = true;
+    panel.idle = false;
+    panel.surface.fillRect(60, 60, 66, 66, 0);
+    presenter.present({RefreshKind::Handwrite, {60, 60, 66, 66}, HandwriteMode::Ink},
+                      Presentation::Normal);
+    assert(presenter.scrubRemaining() == DisplayPresenter::kEbcPoolScrubPasses);
+    panel.contactDown = false;
+    panel.idle = true;
+    panel.advanceMs(DisplayPresenter::kTransitionScrubGapMs);
+    presenter.serviceIdle(panel.nowMs);
+    assert(panel.partialCalls == 1); // no scrub pass ran inside kScrubQuietMs
+
+    // Idle HandwriteMode::Direct badge restore arriving while busy during an
+    // active transition scrub defers past kBusyDeferLimitMs until idle, then
+    // promotes to a full-screen scrub pass instead of resetting fullStreak_.
+    panel.partialCalls = 0;
+    panel.partialRects.clear();
+    panel.handwriteCalls = 0;
+    panel.updateInProcess = false;
+    presenter.resetMode();
+    presenter.schedulePoolScrub(true);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Force);
+    assert(panel.partialCalls == 1 && presenter.scrubRemaining() == 3);
+    panel.updateInProcess = true;
+    panel.surface.fillRect(180, 120, 210, 150, 180);
+    presenter.present({RefreshKind::Handwrite, {180, 120, 210, 150}, HandwriteMode::Direct},
+                      Presentation::Normal);
+    assert(panel.handwriteCalls == 0);
+    assert(panel.partialCalls == 1);
+    panel.advanceMs(DisplayPresenter::kBusyDeferLimitMs + 50);
+    presenter.settle();
+    assert(panel.partialCalls == 1); // still waiting up to kTransitionDeferLimitMs for in-flight GC16
+    panel.updateInProcess = false;
+    presenter.settle();
+    assert(panel.handwriteCalls == 0);
+    assert(panel.partialCalls == 2);
+    assert(panel.partialRects.back().width() == FakeEbcPanel::kWidth &&
+           panel.partialRects.back().height() == FakeEbcPanel::kHeight);
+    assert(presenter.scrubRemaining() == 2);
+    for (int i = 0; i < 2; ++i) {
+        panel.advanceMs(DisplayPresenter::kTransitionScrubGapMs);
+        presenter.serviceIdle(panel.nowMs);
+    }
+    assert(presenter.scrubRemaining() == 0);
+    assert(panel.partialCalls == 4);
+
+    // Idle HandwriteMode::Direct badge restore arriving in the gap between two
+    // transition-scrub passes (updateInProcess == false) promotes directly to
+    // the next full-screen scrub pass instead of emitting DU.
+    panel.partialCalls = 0;
+    panel.partialRects.clear();
+    panel.handwriteCalls = 0;
+    panel.updateInProcess = false;
+    presenter.resetMode();
+    presenter.schedulePoolScrub(true);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Force);
+    assert(panel.partialCalls == 1 && presenter.scrubRemaining() == 3);
+    panel.surface.fillRect(180, 120, 210, 150, 160);
+    presenter.present({RefreshKind::Handwrite, {180, 120, 210, 150}, HandwriteMode::Direct},
+                      Presentation::Normal);
+    assert(panel.handwriteCalls == 0);
+    assert(panel.partialCalls == 2);
+    assert(panel.partialRects.back().width() == FakeEbcPanel::kWidth &&
+           panel.partialRects.back().height() == FakeEbcPanel::kHeight);
+    assert(presenter.scrubRemaining() == 2);
+    for (int i = 0; i < 2; ++i) {
+        panel.advanceMs(DisplayPresenter::kTransitionScrubGapMs);
+        presenter.serviceIdle(panel.nowMs);
+    }
+    assert(presenter.scrubRemaining() == 0);
+    assert(panel.partialCalls == 4);
+
+    std::puts("[PASS] DisplayPresenter: immediate resume scrub yields to ink and promotes idle chrome restores");
+}
+
 } // namespace
 
 void runDisplayPresenterTests() {
@@ -724,4 +917,6 @@ void runDisplayPresenterTests() {
     testResetModeDrainsOnlyWhenBusy();
     testServiceIdleSubmitsOneRepairPerTick();
     testRepaintDoesNotWidenAndRestoreDefersWhenBusy();
+    testFullScreenTransitionAutoScrubsAndFlushesPendingHome();
+    testImmediateResumeScrubAndIdleChromePromotion();
 }
