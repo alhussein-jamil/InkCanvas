@@ -770,10 +770,17 @@ void InkViewMain(IvHandler handler) {
     g_ebc.forceBusy = false;
     tickTimerNow();
     assert(g_ebc.fbMem == canvasFrame && g_ebc.partialCalls == beforeSwitch + 1);
+    // Returning to the canvas runs up to 4 consecutive full-screen scrub passes
+    // (needed when an intermediate sub-rect panel update reset the streak).
+    for (int i = 0; i < 4; ++i) {
+        usleep(50 * 1000);
+        tickTimerNow();
+    }
+    assert(g_ebc.fbMem == canvasFrame && g_ebc.staleBufferCount() == 0 && g_ebc.fullCalls == 1);
     usleep(1100 * 1000);
     tickTimerNow();
-    assert(g_ebc.fbMem == canvasFrame && g_ebc.partialCalls == beforeSwitch + 1 && g_ebc.fullCalls == 1);
-    std::printf("[%s PASS] Busy menu transitions preserve shared frame and present latest view\n", kArchTag);
+    assert(g_ebc.fbMem == canvasFrame && g_ebc.fullCalls == 1);
+    std::printf("[%s PASS] Busy menu transitions preserve shared frame, present latest view, and scrub EBC ring\n", kArchTag);
 
     // 4. Hardware-timing PB1030 chaos suite (Tests A-E).
     g_ebc.realisticTiming = true;
@@ -797,6 +804,26 @@ void InkViewMain(IvHandler handler) {
     std::printf("[%s PASS] Test A (writing + panel dismiss + repaints): ink_px=%d du=%llu max_du_stall=%lldms\n",
                 kArchTag, inkA, static_cast<unsigned long long>(g_ebc.handwriteCalls),
                 static_cast<long long>(g_ebc.maxHandwriteStallMs));
+
+    // Test A2: Canvas -> Home -> Canvas transition auto-scrubs all 4 EBC slots so
+    // writing after returning produces 0 stale Home Dashboard leaks.
+    handler(kEvtKeyPress, 23, 0); // Open toolbar
+    waitIdleMs(200);
+    tapPoint(handler, EbcSim::kWidth - 57, 1315, true); // Home icon (slot 9)
+    waitIdleMs(1800); // Allow Home screen + 3 auto-scrub passes to complete
+    tapPoint(handler, 702, 201, true); // ContinueNote banner back to canvas
+    waitIdleMs(1800); // Allow Canvas + 3 auto-scrub passes to complete
+    assert(g_ebc.staleBufferCount() == 0);
+    for (int s = 0; s < 4; ++s) {
+        float y = 420.0f + s * 36.0f;
+        drawStroke(handler, 620.0f, y, 880.0f, y, 5, 14);
+        usleep(30 * 1000);
+        serviceTimerIfDue();
+    }
+    assertClean("test-A2-home-roundtrip-scrub");
+    std::printf("[%s PASS] Test A2 (Canvas -> Home -> Canvas -> write): stale_leaks=%llu stale_slot_hits=%llu\n",
+                kArchTag, static_cast<unsigned long long>(g_ebc.staleLeakEvents),
+                static_cast<unsigned long long>(g_ebc.staleSlotHits));
 
     // Test B: Resting bare palm (1..4 contacts shifting/splitting + MT_SECTION_LEN=3 overflow).
     const int inkBBase = g_ebc.countDarkInGlass(155, 710, 475, 1140);
@@ -841,7 +868,23 @@ void InkViewMain(IvHandler handler) {
     g_hand.fingerTaps = false;
     sendInput(handler, false, 440.0f, 1560.0f, 0, 0, 0, false);
 
-    // Test D: Sleep / overlay return with freshly poisoned EBC ring.
+    // Test D1: Normal sleep / overlay return with freshly poisoned EBC ring.
+    handler(kEvtHide, 0, 0);
+    g_ebc.poisonPoolWithForeignScreen();
+    assert(g_ebc.foreignBufferCount() == EbcSim::kPoolSize);
+    handler(kEvtShow, 0, 0);
+    waitIdleMs(2200);
+    assert(g_ebc.foreignBufferCount() == 0 && g_ebc.staleBufferCount() == 0);
+    for (int s = 0; s < 4; ++s) {
+        float y = 1600.0f + s * 28.0f;
+        drawStroke(handler, 160.0f, y, 420.0f, y, 5, 14);
+        usleep(25 * 1000);
+        serviceTimerIfDue();
+    }
+    assertClean("test-D1-resume-clean");
+    std::printf("[%s PASS] Test D1 (normal sleep/resume poisoned EBC ring scrubbed cleanly)\n", kArchTag);
+
+    // Test D2: Interrupted resume scrub recovers cleanly after quiet period.
     handler(kEvtHide, 0, 0);
     g_ebc.poisonPoolWithForeignScreen();
     assert(g_ebc.foreignBufferCount() == EbcSim::kPoolSize);
@@ -853,10 +896,20 @@ void InkViewMain(IvHandler handler) {
         usleep(25 * 1000);
         serviceTimerIfDue();
     }
-    waitIdleMs(5200);
-    assert(g_ebc.foreignBufferCount() == 0);
-    assertClean("test-D-resume-poison");
-    std::printf("[%s PASS] Test D (sleep/resume poisoned EBC ring scrubbed cleanly)\n", kArchTag);
+    waitIdleMs(4500);
+    assert(g_ebc.foreignBufferCount() == 0 && g_ebc.staleBufferCount() == 0);
+    g_ebc.staleLeakEvents = 0;
+    g_ebc.staleLeakPixels = 0;
+    g_ebc.staleSlotHits = 0;
+    g_ebc.maxHandwriteStallMs = 0;
+    for (int s = 0; s < 4; ++s) {
+        float y = 1712.0f + s * 28.0f;
+        drawStroke(handler, 160.0f, y, 420.0f, y, 5, 14);
+        usleep(25 * 1000);
+        serviceTimerIfDue();
+    }
+    assertClean("test-D2-resume-post-interrupt");
+    std::printf("[%s PASS] Test D2 (interrupted resume scrub recovered cleanly)\n", kArchTag);
 
     // Test E: Intentional 300 px straight line held 550 ms snaps cleanly without stalling.
     const int snapBase = g_ebc.countDarkInGlass(620, 290, 920, 312);
@@ -873,6 +926,17 @@ void InkViewMain(IvHandler handler) {
     const int snapInk = g_ebc.countDarkInGlass(620, 290, 920, 312) - snapBase;
     assert(snapInk > 100);
     std::printf("[%s PASS] Test E (intentional snap): ink_px=%d\n", kArchTag, snapInk);
+    std::printf(
+        "[%s PASS] Chaos suite summary (Tests A-E): stalls=%llu max_du_stall=%lldms "
+        "max_gc16_stall=%lldms overflows=%llu stale_slot_hits=%llu stale_leaks=%llu foreign=%zu\n",
+        kArchTag,
+        static_cast<unsigned long long>(g_ebc.stallCount),
+        static_cast<long long>(g_ebc.maxHandwriteStallMs),
+        static_cast<long long>(g_ebc.maxPartialStallMs),
+        static_cast<unsigned long long>(g_touch.overflowCount),
+        static_cast<unsigned long long>(g_ebc.staleSlotHits),
+        static_cast<unsigned long long>(g_ebc.staleLeakEvents),
+        g_ebc.foreignBufferCount());
 
     // 5. Deterministic platform regression checks (ported from legacy mock).
     runPlatformRegressions(handler);
@@ -883,7 +947,8 @@ void InkViewMain(IvHandler handler) {
 
     std::printf(
         "[%s PASS] handwrite=%llu fast=%llu partial=%llu full=%llu wait=%llu "
-        "stalls=%llu max_du_stall=%lldms max_gc16_stall=%lldms overflows=%llu stale_leaks=%llu foreign=%zu\n",
+        "stalls=%llu max_du_stall=%lldms max_gc16_stall=%lldms overflows=%llu "
+        "stale_slot_hits=%llu stale_leaks=%llu foreign=%zu\n",
         kArchTag,
         static_cast<unsigned long long>(g_ebc.handwriteCalls),
         static_cast<unsigned long long>(g_ebc.fastCalls),
@@ -894,6 +959,7 @@ void InkViewMain(IvHandler handler) {
         static_cast<long long>(g_ebc.maxHandwriteStallMs),
         static_cast<long long>(g_ebc.maxPartialStallMs),
         static_cast<unsigned long long>(g_touch.overflowCount),
+        static_cast<unsigned long long>(g_ebc.staleSlotHits),
         static_cast<unsigned long long>(g_ebc.staleLeakEvents),
         g_ebc.foreignBufferCount());
     std::fflush(stdout);
