@@ -50,7 +50,8 @@ constexpr int kEvtControlPanelAboutToOpen = 94;
 constexpr int kEvtForeground   = 151;
 constexpr int kEvtBackground   = 152;
 
-constexpr int kUpdHandwrite = (1 << 24);
+constexpr int kUpdWaitBefore = (1 << 20);
+constexpr int kUpdHandwrite  = (1 << 24);
 
 using IvHandler = int (*)(int type, int par1, int par2);
 using IvTimerProc = void (*)();
@@ -62,33 +63,60 @@ struct InkViewCapabilities {
     bool tilt = false;
     bool hardwareTimestampField = false;
     bool handwriteUpdate = false;
+    bool waitUpdate = false;
     bool edgeGestureApi = false;
     bool keyboardApi = false;
 };
+
+namespace detail {
+
+// PocketBook's libhwconfig.so epdc_neon_* routines (firmware 6.10/6.11,
+// KOReader #16491) clobber callee-saved ARMv7 VFP/NEON registers d8-d15
+// without restoring them. Keep every libinkview display/drawing call behind
+// a non-inlined barrier that declares those registers clobbered so the
+// compiler saves and restores live values even under -flto=auto.
+template <typename Ret, typename... Args, typename... CallArgs>
+[[gnu::noinline]] Ret callProtected(Ret (*fn)(Args...), CallArgs... args) {
+    if constexpr (std::is_void_v<Ret>) {
+        fn(args...);
+#if defined(__arm__) && (defined(__ARM_NEON) || defined(__VFP_FP__))
+        asm volatile("" ::: "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "memory");
+#endif
+    } else {
+        Ret result = fn(args...);
+#if defined(__arm__) && (defined(__ARM_NEON) || defined(__VFP_FP__))
+        asm volatile("" ::: "d8", "d9", "d10", "d11", "d12", "d13", "d14", "d15", "memory");
+#endif
+        return result;
+    }
+}
+
+} // namespace detail
 
 struct InkViewAPI {
     void* handle = nullptr;
     InkViewCapabilities capabilities;
 
     void (*InkViewMain)(IvHandler) = nullptr;
-    const char* (*DefaultFont)(int)=nullptr;
-    void* (*OpenFont)(const char*,int,int)=nullptr;
-    const void* (*GetFont)()=nullptr;
-    void (*SetFont)(const void*,int)=nullptr;
-    void (*CloseFont)(void*)=nullptr;
-    char* (*DrawTextRect)(int,int,int,int,const char*,int)=nullptr;
+    const char* (*DefaultFont)(int) = nullptr;
+    void* (*OpenFont)(const char*, int, int) = nullptr;
+    const void* (*GetFont)() = nullptr;
+    void (*SetFont)(const void*, int) = nullptr;
+    void (*CloseFont)(void*) = nullptr;
+    char* (*DrawTextRect)(int, int, int, int, const char*, int) = nullptr;
     // InkView 6.11 inkview/global_gesture.h (area, flags).
     int (*GetGestureFlags)(int, int) = nullptr;
     void (*SetGestureState)(int, int) = nullptr;
     void (*OpenControlPanel)(IvControlPanel*) = nullptr;
     void (*OpenMainMenu)() = nullptr;
-    void (*SetPanelType)(int)=nullptr;
-    void (*OpenKeyboard)(const char*,char*,int,int,void(*)(char*))=nullptr;
+    void (*SetPanelType)(int) = nullptr;
+    void (*OpenKeyboard)(const char*, char*, int, int, void (*)(char*)) = nullptr;
     void (*OpenScreen)() = nullptr;
     void (*CloseApp)() = nullptr;
     int  (*ScreenWidth)() = nullptr;
     int  (*ScreenHeight)() = nullptr;
     int  (*GetCurrentTask)() = nullptr;
+    IvCanvas* (*GetCanvas)() = nullptr;
     IvCanvas* (*GetTaskFramebuffer)(int) = nullptr;
     void (*ReleaseTaskFramebuffer)(IvCanvas*) = nullptr;
 
@@ -101,6 +129,7 @@ struct InkViewAPI {
     void (*FullUpdate)() = nullptr;
     void (*UpdateEx)(int, int, int, int, int) = nullptr;
     void (*ExitUpdateA2)() = nullptr;
+    void (*WaitForUpdateComplete)() = nullptr;
     int  (*IsInA2Update)() = nullptr;
     int  (*IsUpdateInProcess)() = nullptr;
 
@@ -124,23 +153,24 @@ struct InkViewAPI {
         };
 
         sym(InkViewMain, "InkViewMain");
-        sym(DefaultFont,"iv_get_default_font");
-        sym(OpenFont,"OpenFont");
-        sym(GetFont,"GetFont");
-        sym(SetFont,"SetFont");
-        sym(CloseFont,"CloseFont");
-        sym(DrawTextRect,"DrawTextRect");
+        sym(DefaultFont, "iv_get_default_font");
+        sym(OpenFont, "OpenFont");
+        sym(GetFont, "GetFont");
+        sym(SetFont, "SetFont");
+        sym(CloseFont, "CloseFont");
+        sym(DrawTextRect, "DrawTextRect");
         sym(GetGestureFlags, "iv_global_gesture_get_current_flags");
         sym(SetGestureState, "iv_global_gesture_set_state");
         sym(OpenControlPanel, "OpenControlPanel");
         sym(OpenMainMenu, "OpenMainMenu");
-        sym(SetPanelType,"SetPanelType");
-        sym(OpenKeyboard,"OpenKeyboard");
+        sym(SetPanelType, "SetPanelType");
+        sym(OpenKeyboard, "OpenKeyboard");
         sym(OpenScreen, "OpenScreen");
         sym(CloseApp, "CloseApp");
         sym(ScreenWidth, "ScreenWidth");
         sym(ScreenHeight, "ScreenHeight");
         sym(GetCurrentTask, "GetCurrentTask");
+        sym(GetCanvas, "GetCanvas");
         sym(GetTaskFramebuffer, "GetTaskFramebuffer");
         sym(ReleaseTaskFramebuffer, "ReleaseTaskFramebuffer");
 
@@ -152,6 +182,7 @@ struct InkViewAPI {
         sym(FullUpdate, "FullUpdate");
         sym(UpdateEx, "UpdateEx");
         sym(ExitUpdateA2, "ExitUpdateA2");
+        sym(WaitForUpdateComplete, "WaitForUpdateComplete");
         sym(IsInA2Update, "IsInA2Update");
         sym(IsUpdateInProcess, "IsUpdateInProcess");
 
@@ -173,43 +204,57 @@ struct InkViewAPI {
                                        DynamicUpdateBW != nullptr ||
                                        DynamicUpdate != nullptr ||
                                        PartialUpdate != nullptr;
+        capabilities.waitUpdate = WaitForUpdateComplete != nullptr;
         capabilities.edgeGestureApi = GetGestureFlags && SetGestureState;
         capabilities.keyboardApi = OpenKeyboard != nullptr;
 
         return InkViewMain != nullptr && OpenScreen != nullptr;
     }
 
+    char* drawTextRect(int x, int y, int w, int h, const char* text, int flags) const {
+        if (!DrawTextRect) return nullptr;
+        return detail::callProtected(DrawTextRect, x, y, w, h, text, flags);
+    }
+
+    void waitForUpdateComplete() const {
+        if (WaitForUpdateComplete) detail::callProtected(WaitForUpdateComplete);
+    }
+
+    void exitUpdateA2() const {
+        if (ExitUpdateA2) detail::callProtected(ExitUpdateA2);
+    }
+
     void updateHandwrite(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
         if (PartialUpdateHandwrite) {
-            PartialUpdateHandwrite(x, y, w, h);
+            detail::callProtected(PartialUpdateHandwrite, x, y, w, h);
         } else if (UpdateEx) {
-            UpdateEx(x, y, w, h, kUpdHandwrite);
+            detail::callProtected(UpdateEx, x, y, w, h, kUpdHandwrite);
         } else if (DynamicUpdateA2) {
-            DynamicUpdateA2(x, y, w, h);
+            detail::callProtected(DynamicUpdateA2, x, y, w, h);
         } else if (DynamicUpdateBW) {
-            DynamicUpdateBW(x, y, w, h);
+            detail::callProtected(DynamicUpdateBW, x, y, w, h);
         } else if (DynamicUpdate) {
-            DynamicUpdate(x, y, w, h);
+            detail::callProtected(DynamicUpdate, x, y, w, h);
         } else if (PartialUpdate) {
-            PartialUpdate(x, y, w, h);
+            detail::callProtected(PartialUpdate, x, y, w, h);
         }
     }
 
     void updateFast(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
         if (UpdateEx && DynamicUpdateA2 && IsInA2Update) {
-            // Leave collision recovery enabled. ScreenUpdates paces submissions.
+            // Leave collision recovery enabled. DisplayPresenter paces submissions.
             constexpr int a2 = 4, enterA2 = 6;
-            UpdateEx(x, y, w, h, inA2() ? a2 : enterA2);
+            detail::callProtected(UpdateEx, x, y, w, h, inA2() ? a2 : enterA2);
         } else if (DynamicUpdateA2) {
-            DynamicUpdateA2(x, y, w, h);
+            detail::callProtected(DynamicUpdateA2, x, y, w, h);
         } else if (DynamicUpdateBW) {
-            DynamicUpdateBW(x, y, w, h);
+            detail::callProtected(DynamicUpdateBW, x, y, w, h);
         } else if (DynamicUpdate) {
-            DynamicUpdate(x, y, w, h);
+            detail::callProtected(DynamicUpdate, x, y, w, h);
         } else if (PartialUpdate) {
-            PartialUpdate(x, y, w, h);
+            detail::callProtected(PartialUpdate, x, y, w, h);
         }
     }
 
@@ -217,15 +262,15 @@ struct InkViewAPI {
     void updatePartial(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
         if (PartialUpdate) {
-            PartialUpdate(x, y, w, h);
+            detail::callProtected(PartialUpdate, x, y, w, h);
         } else if (FullUpdate) {
-            FullUpdate();
+            detail::callProtected(FullUpdate);
         }
     }
 
     void updateFull() const {
-        if (FullUpdate) FullUpdate();
-        else if (ExitUpdateA2) ExitUpdateA2();
+        if (FullUpdate) detail::callProtected(FullUpdate);
+        else if (ExitUpdateA2) detail::callProtected(ExitUpdateA2);
     }
 
     bool inA2() const { return IsInA2Update && IsInA2Update(); }

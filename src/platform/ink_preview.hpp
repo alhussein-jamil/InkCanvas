@@ -41,8 +41,33 @@ class InkPreview {
                 closest = i;
             }
         }
-        if (pending.size() < limit) pending.push_back(r);
-        else pending[closest].include(r);
+        if (pending.size() < limit) {
+            pending.push_back(r);
+            return;
+        }
+        // When at capacity, merge whichever pair (existing-existing or existing-new)
+        // wastes the least area so a distant rect (e.g. the corner badge) stays isolated.
+        size_t bestA = closest, bestB = pending.size();
+        for (size_t i = 0; i < pending.size(); ++i) {
+            const int64_t areaI = int64_t(pending[i].width()) * pending[i].height();
+            for (size_t j = i + 1; j < pending.size(); ++j) {
+                RectI merged = pending[i];
+                merged.include(pending[j]);
+                const int64_t areaJ = int64_t(pending[j].width()) * pending[j].height();
+                const int64_t wasted = int64_t(merged.width()) * merged.height() - areaI - areaJ;
+                if (wasted < best) {
+                    best = wasted;
+                    bestA = i;
+                    bestB = j;
+                }
+            }
+        }
+        if (bestB == pending.size()) {
+            pending[bestA].include(r);
+        } else {
+            pending[bestA].include(pending[bestB]);
+            pending[bestB] = r;
+        }
     }
 
     static uint8_t monochrome(int x, int y, uint8_t shade) {

@@ -17,6 +17,8 @@ struct PlatformHost {
     std::function<void()> requestExit;
     std::function<void()> presentImmediate;
     std::function<bool()> navigationReady;
+    std::function<bool()> hasPendingInput;
+    std::function<bool()> displayStalled;
     std::function<void(const TextPromptRequest&)> requestTextInput;
     bool periodicTicks = false;
     bool nativeTextAvailable = false;
