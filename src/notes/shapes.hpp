@@ -219,7 +219,7 @@ public:
         const double chordDy = endY - startY;
         const double chordLen = std::sqrt(chordDx * chordDx + chordDy * chordDy);
 
-        if (chordLen > 1e-4 && chordLen >= 0.90 * pathLen) {
+        if (pathLen >= 75.0 * invZ && chordLen > 1e-4 && chordLen >= 0.90 * pathLen) {
             const double maxAllowedDev = std::max(8.0 * invZ, 0.06 * chordLen);
             double maxDev = 0.0;
             for (const auto& p : raw) {

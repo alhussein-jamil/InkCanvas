@@ -1,5 +1,6 @@
 #pragma once
 
+#include "canvas_history.hpp"
 #include "note_types.hpp"
 #include "objects.hpp"
 #include "rasterizer.hpp"
@@ -10,8 +11,6 @@
 #include <bitset>
 #include <cmath>
 #include <cstdint>
-#include <memory>
-#include <optional>
 #include <tuple>
 #include <unordered_map>
 #include <unordered_set>
@@ -19,26 +18,6 @@
 #include <vector>
 
 namespace inkcanvas {
-
-struct HistoryAction {
-    enum class Kind : uint8_t {
-        AddStrokes,
-        RemoveStrokes,
-        TransformStrokes,
-        Items,
-        DocumentMetadata,
-    };
-    std::optional<std::vector<BoardItem>> items;
-    RectF repaintBounds;
-    Kind kind = Kind::AddStrokes;
-    std::vector<Stroke> strokes;
-    std::vector<Stroke> fragments; // replacement pieces after a brush erasure
-    size_t inkBytes = 0;
-    std::vector<LayerInfo> layers;
-    uint32_t activeLayer = 1;
-    std::vector<std::pair<uint32_t, uint32_t>> strokeLayers;
-    std::vector<uint32_t> itemLayers;
-};
 
 class Canvas {
 public:
@@ -122,11 +101,7 @@ public:
         LayerInfo layer;
         layer.id = id;
         layer.name = name.empty() ? "Layer " + std::to_string(layers.size() + 1) : name;
-        HistoryAction act;
-        act.kind = HistoryAction::Kind::DocumentMetadata;
-        act.layers = layers;
-        act.activeLayer = activeLayerId;
-        pushUndo(std::move(act));
+        pushUndo(makeMetadataHistoryAction(layers, activeLayerId));
         layers.push_back(std::move(layer));
         activeLayerId = id;
         markChanged();
@@ -138,11 +113,7 @@ public:
         for (auto& layer : layers) {
             if (layer.id != id) continue;
             if (layer.name == name) return true;
-            HistoryAction act;
-            act.kind = HistoryAction::Kind::DocumentMetadata;
-            act.layers = layers;
-            act.activeLayer = activeLayerId;
-            pushUndo(std::move(act));
+            pushUndo(makeMetadataHistoryAction(layers, activeLayerId));
             layer.name = name;
             markChanged();
             return true;
@@ -161,11 +132,7 @@ public:
         for (auto& layer : layers) {
             if (layer.id != id) continue;
             if (layer.visible == visible) return true;
-            HistoryAction act;
-            act.kind = HistoryAction::Kind::DocumentMetadata;
-            act.layers = layers;
-            act.activeLayer = activeLayerId;
-            pushUndo(std::move(act));
+            pushUndo(makeMetadataHistoryAction(layers, activeLayerId));
             layer.visible = visible;
             strokeBoundsDirty_ = true;
             if (!visible) clearSelection();
@@ -179,11 +146,7 @@ public:
         for (auto& layer : layers) {
             if (layer.id != id) continue;
             if (layer.locked == locked) return true;
-            HistoryAction act;
-            act.kind = HistoryAction::Kind::DocumentMetadata;
-            act.layers = layers;
-            act.activeLayer = activeLayerId;
-            pushUndo(std::move(act));
+            pushUndo(makeMetadataHistoryAction(layers, activeLayerId));
             layer.locked = locked;
             if (locked) clearSelection();
             markChanged();
@@ -199,10 +162,7 @@ public:
         });
         if (it == layers.end()) return false;
         uint32_t fallback = it == layers.begin() ? layers[1].id : layers[0].id;
-        HistoryAction act;
-        act.kind = HistoryAction::Kind::DocumentMetadata;
-        act.layers = layers;
-        act.activeLayer = activeLayerId;
+        HistoryAction act = makeMetadataHistoryAction(layers, activeLayerId);
         act.itemLayers.reserve(items.size());
         for (const auto& item : items) act.itemLayers.push_back(item.layer_id);
         act.strokeLayers.reserve(stroke_order_.size());
@@ -586,37 +546,12 @@ public:
     }
 
     RectF historyBounds(bool redo) const {
-        const auto& stack = redo ? redo_stack_ : undo_stack_;
-        RectF r;
-        if (!stack.empty()) {
-            r.include(stack.back().repaintBounds);
-            if (stack.back().kind != HistoryAction::Kind::TransformStrokes)
-                for (const auto& s : stack.back().strokes) r.include(s.bounds);
-        }
-        return r;
+        return historyStackBounds(redo ? redo_stack_ : undo_stack_);
     }
 
     // Keep the most recent action on the editing page even for a large clear.
     size_t trimHistory(size_t available, bool keepLatest = false) {
-        size_t used = 0;
-        std::unordered_set<const Surface8*> seen;
-        for (auto* stack : {&undo_stack_, &redo_stack_}) {
-            for (size_t n = stack->size(); n > 0; --n) {
-                const auto& action = (*stack)[n-1];
-                size_t bytes = action.inkBytes;
-                if (action.items) {
-                    for (const auto& item : *action.items)
-                        if (item.bitmap && seen.insert(item.bitmap.get()).second)
-                            bytes += item.bitmap->pixels.size();
-                }
-                if (used + bytes > available && !(keepLatest && n == stack->size())) {
-                    stack->erase(stack->begin(), stack->begin()+n);
-                    break;
-                }
-                used += bytes;
-            }
-        }
-        return used;
+        return trimHistoryStacks(undo_stack_, redo_stack_, available, keepLatest);
     }
 
     bool undo() { return replayHistory(false); }
@@ -752,15 +687,8 @@ public:
     }
 
 private:
-    // Live additions only need a handle. On undo the history entry takes
-    // ownership of the points, then transfers them back on redo.
     void trackAddition(HistoryAction& act, uint32_t id) {
-        const auto& ink = strokes_.at(id);
-        auto& handle = act.strokes.emplace_back();
-        handle.id = id;
-        handle.bounds = ink.bounds;
-        act.inkBytes += ink.points.capacity() * sizeof(StrokePoint)
-                      + ink.samples.capacity() * sizeof(uint32_t);
+        trackHistoryAddition(act, id, strokes_.at(id));
     }
 
     bool replayHistory(bool redo) {
@@ -1038,21 +966,7 @@ private:
     }
 
     void pushUndo(HistoryAction act) {
-        constexpr size_t kMaxHistory = 200;
-        if (undo_stack_.size() >= kMaxHistory) {
-            undo_stack_.erase(undo_stack_.begin());
-        }
-        undo_stack_.push_back(std::move(act));
-        redo_stack_.clear();
-        auto& latest = undo_stack_.back();
-        latest.inkBytes += latest.strokeLayers.capacity() * sizeof(std::pair<uint32_t,uint32_t>);
-        for (const auto* group : {&latest.strokes, &latest.fragments}) {
-            latest.inkBytes += group->capacity() * sizeof(Stroke);
-            for (const auto& stroke : *group)
-                latest.inkBytes += stroke.points.capacity() * sizeof(StrokePoint)
-                                 + stroke.samples.capacity() * sizeof(uint32_t);
-        }
-        trimHistory(16 * 1024 * 1024, true);
+        pushHistoryUndo(undo_stack_, redo_stack_, std::move(act));
     }
 
     uint32_t next_id_ = 1;

@@ -77,6 +77,7 @@ class NavigationPreview {
     Surface8 draft;
     Camera source;
     bool valid = false;
+    bool hasPainted = false;
     RowSampler columns;
     RectI painted;
     RectI draftDirty;
@@ -102,21 +103,33 @@ class NavigationPreview {
     }
 
 public:
-    void invalidate() { valid = false; painted = {}; }
+    void invalidate() { valid = false; hasPainted = false; painted = {}; }
 
-    void draw(const Canvas& canvas, Surface8& dst, const RectF& bounds, bool clean) {
+    RectI draw(const Canvas& canvas, Surface8& dst, const RectF& bounds, bool clean) {
         const auto& cam = canvas.camera;
         const int w = dst.width, h = dst.height;
         const RectI full{0, 0, w, h};
-        if (size_t(w) * h > 4 * 1024 * 1024 || (canvas.strokeCount() < 400 && canvas.items.empty())) {
-            invalidate();
-            canvas.renderAt(dst, full, cam, nullptr, -1, true);
-            return;
+        const RectI old = (hasPainted && clean) ? painted : full;
+        if (size_t(w) * h > 4 * 1024 * 1024 || (canvas.strokeCount() < 64 && canvas.items.empty())) {
+            valid = false;
+            RectI view = projected(bounds, cam, w, h);
+            RectI dirty = old;
+            dirty.include(view);
+            dirty = dirty.clipped(w, h);
+            clearOutside(dst, old, view);
+            if (!view.empty()) canvas.renderAt(dst, view, cam, nullptr, -1, true);
+            painted = clean ? view : full;
+            hasPainted = clean;
+            return dirty;
         }
         RectI view = projected(bounds, cam, w, h);
-        clearOutside(dst, valid && clean ? painted : full, view);
+        RectI dirty = old;
+        dirty.include(view);
+        dirty = dirty.clipped(w, h);
+        clearOutside(dst, old, view);
         painted = clean ? view : full;
-        if (view.empty()) return;
+        hasPainted = clean;
+        if (view.empty()) return dirty;
         // Render slightly farther out so every source pixel survives the
         // enlargement. Rebuild before any viewport edge leaves the draft.
         auto start = source.worldToScreen(cam.x, cam.y);
@@ -166,6 +179,7 @@ public:
             const auto* src = draft.pixels.data() + size_t(sy) * w;
             columns.draw(row + left, src);
         }
+        return dirty;
     }
 };
 
