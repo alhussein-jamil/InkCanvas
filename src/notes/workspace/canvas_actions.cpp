@@ -12,7 +12,8 @@ void NotesWorkspace::onKey(int key, int64_t now) {
         else if (ui.screen == Controls::Screen::Trash) {
             if (key == 24) execute(Controls::Previous);
             if (key == 25) execute(Controls::Next);
-        } else if (ui.screen == Controls::Screen::Library || ui.screen == Controls::Screen::MoveFolder) {
+        } else if (ui.screen == Controls::Screen::Library || ui.screen == Controls::Screen::MoveFolder ||
+                   ui.screen == Controls::Screen::Browser) {
             if (key == 24 && ui.page > 0) execute(Controls::Previous);
             if (key == 25 && ui.page+1 < ui.pageCountForScreen()) execute(Controls::Next);
         }
@@ -196,37 +197,125 @@ void NotesWorkspace::previewPDF() {
     renderPagePreview(index, ui.exportPreview);
 }
 
-void NotesWorkspace::chooseExport(int format) {
-    ui.format = format;
-    const char* extension = format == Controls::AsSVG ? ".svg" : format == Controls::AsPDF ? ".pdf"
-                            : format == Controls::AsNotebook ? ".indb" : ".png";
-    if (format == Controls::AsPDF) {
-        ui.pdfFirst = 1;
-        ui.pdfLast = document.pageCount();
-        previewPDF();
+void NotesWorkspace::refreshShareTargets() {
+    namespace fs = std::filesystem;
+    const fs::path home = fs::path(data).lexically_normal();
+    const fs::path root = storageRootPath().lexically_normal();
+    ui.shareTargets.clear();
+    ui.shareTargets.push_back({"InkCanvas", home.string()});
+    std::error_code ec;
+    if (root != home) {
+        if (fs::is_directory(root / "Dropbox PocketBook", ec))
+            ui.shareTargets.push_back({"Dropbox", (root / "Dropbox PocketBook" / "InkCanvas").string()});
+        if (ui.shareTargets.size() < 3 && fs::is_directory(root / "Downloads", ec))
+            ui.shareTargets.push_back({"Downloads", (root / "Downloads").string()});
+        if (ui.shareTargets.size() < 3 && fs::is_directory(root / "Photo", ec))
+            ui.shareTargets.push_back({"Photo", (root / "Photo").string()});
     }
+}
+
+void NotesWorkspace::updateExportPath() {
+    namespace fs = std::filesystem;
+    const char* ext = exportExtension(ui.format);
+    const std::string baseDir = ui.exportDir.empty() ? data : ui.exportDir;
+    const bool nestImages = (ui.format == Controls::AsNotebook && isDataDir(baseDir));
     std::error_code ec;
     for (int copy = 1; copy <= 9999; ++copy) {
-        auto suffix = copy == 1 ? std::string{} : "-" + std::to_string(copy);
-        auto filename = (format == Controls::AsNotebook ? "Images/" : "") + current + suffix + extension;
-        if (std::filesystem::exists(data + "/" + filename, ec)) continue;
+        auto suffix = (copy == 1) ? std::string{} : "-" + std::to_string(copy);
+        auto filename = (nestImages ? "Images/" : "") + current + suffix + ext;
+        if (fs::exists(baseDir + "/" + filename, ec)) continue;
         if (ec) break;
         ui.exportName = std::move(filename);
-        ui.screen = Controls::Screen::Confirm;
         return;
     }
     ui.hint = "Cannot create another copy.";
 }
 
-void NotesWorkspace::finishFileJob(int64_t now) {
-    fileJob.finish();
+void NotesWorkspace::openImportFile(const std::string& path, const std::string& displayName) {
+    if (host_ && host_->presentImmediate) {
+        ui.hint = "Opening file...";
+        rebuildFull(RefreshKind::Fast);
+        flushNow();
+    }
     ui.panel = Controls::Panel::None;
     ui.screen = Controls::Screen::Library;
+    const auto kind = classifyImport(path);
+    if (kind == ImportKind::Image) {
+        startFileJob(true, [job = &fileJob, path](const auto& cancel) {
+            if (cancel) return false;
+            job->image = importImage(path);
+            return bool(job->image);
+        });
+        return;
+    } else if (kind == ImportKind::Page) {
+        Canvas imported;
+        if (Storage::loadNotebook(path, imported)) {
+            std::string name = displayName;
+            if (name.rfind(" / ") != std::string::npos)
+                name = name.substr(name.rfind(" / ") + 3);
+            bool added = withDocument([&](auto& doc) {
+                return doc.addPage(std::move(imported), name) != nullptr;
+            });
+            ui.hint = added ? "Imported " + name + " as a page." : "Could not add a page.";
+        } else {
+            ui.hint = "Could not read the .inkc note.";
+        }
+    } else if (kind == ImportKind::Notebook) {
+        if (!forceSave()) return;
+        NotebookDocument imported;
+        bool loaded = Storage::loadDocument(path, imported, true);
+        auto nextName = loaded ? unusedName() : std::string{};
+        if (loaded && nextName.empty()) {
+            ui.panel = Controls::Panel::Menu;
+            ui.screen = Controls::Screen::Browser;
+            ui.hint = "Cannot access the note folder.";
+        } else if (loaded) {
+            activateBoard(nextName, std::move(imported), false);
+            if (!forceSave()) return;
+            auto title = cleanTitle(std::filesystem::path(path).stem().string());
+            ui.hint = Storage::writeTextAtomic(data + "/" + current + ".title", title)
+                ? "Imported as a new notebook." : "Opened, but could not save title.";
+        } else {
+            ui.panel = Controls::Panel::Menu;
+            ui.screen = Controls::Screen::Browser;
+            ui.hint = "Could not read the notebook.";
+        }
+    } else {
+        ui.hint = "Unsupported import format.";
+    }
+    rebuildFull();
+}
+
+void NotesWorkspace::chooseExport(int format) {
+    ui.format = format;
+    refreshShareTargets();
+    if (ui.exportDir.empty()) {
+        ui.exportDir = std::filesystem::path(data).lexically_normal().string();
+        ui.exportDirLabel = "InkCanvas";
+    }
+    if (format == Controls::AsPDF) {
+        ui.pdfFirst = 1;
+        ui.pdfLast = document.pageCount();
+        previewPDF();
+    }
+    ui.hint.clear();
+    updateExportPath();
+    if (ui.hint.empty()) ui.screen = Controls::Screen::Confirm;
+}
+
+void NotesWorkspace::finishFileJob(int64_t now) {
+    fileJob.finish();
+    const bool returnToHome = (!ui.importing && ui.shareFromHome);
+    ui.shareFromHome = false;
+    ui.panel = returnToHome ? Controls::Panel::Menu : Controls::Panel::None;
+    ui.screen = Controls::Screen::Library;
+    if (returnToHome) listNotes();
     ui.hint.clear();
     if (ui.importing && fileJob.ok && !fileJob.cancelled()) {
         startDraft({{}, 1.0f, {}, std::move(fileJob.image)}, canvas.items.size());
     } else if (!ui.importing && fileJob.ok) {
-        ui.hint = "Saved " + ui.exportName;
+        ui.hint = isDataDir(ui.exportDir) ? ("Saved " + ui.exportName)
+                                          : ("Saved to " + ui.exportDirLabel + " / " + ui.exportName);
     } else if (!fileJob.cancelled()) {
         ui.hint = ui.importing ? "Could not open the image. Try a smaller PNG, JPG or BMP."
                                : "Export failed. Check free space.";
@@ -237,10 +326,13 @@ void NotesWorkspace::finishFileJob(int64_t now) {
 }
 
 void NotesWorkspace::exportCopy() {
-    const auto path = data + "/" + ui.exportName;
+    namespace fs = std::filesystem;
+    const std::string baseDir = ui.exportDir.empty() ? data : ui.exportDir;
     std::error_code ec;
-    if (std::filesystem::exists(path, ec) || ec) {
-        ui.hint = "File already exists. Choose the format again.";
+    fs::create_directories(fs::path(baseDir) / fs::path(ui.exportName).parent_path(), ec);
+    const auto path = baseDir + "/" + ui.exportName;
+    if (fs::exists(path, ec) || ec) {
+        ui.hint = "File already exists. Choose another name.";
         return;
     }
     int format = ui.format;
@@ -354,64 +446,6 @@ void NotesWorkspace::execute(int action) {
         canvas.render(surface, dirty);
         overlay();
         pending.merge(RefreshKind::Fast, dirty);
-        return;
-    }
-
-    if (action >= Controls::File && action < Controls::File + Controls::pageSize) {
-        size_t idx = size_t(ui.page * Controls::pageSize + action - Controls::File);
-        if (idx < ui.files.size()) {
-            ui.panel = old;
-            if (host_ && host_->presentImmediate) {
-                ui.hint = "Opening file...";
-                rebuildFull(RefreshKind::Fast);
-                flushNow();
-            }
-            ui.panel = Panel::None;
-            const auto kind = classifyImport(ui.files[idx].path);
-            if (kind == ImportKind::Image) {
-                startFileJob(true, [job = &fileJob, path = ui.files[idx].path](const auto& cancel) {
-                    if (cancel) return false;
-                    job->image = importImage(path);
-                    return bool(job->image);
-                });
-                return;
-            } else if (kind == ImportKind::Page) {
-                Canvas imported;
-                if (Storage::loadNotebook(ui.files[idx].path, imported)) {
-                    std::string name = ui.files[idx].name;
-                    if (name.rfind(" / ") != std::string::npos)
-                        name = name.substr(name.rfind(" / ") + 3);
-                    bool added = withDocument([&](auto& doc) {
-                        return doc.addPage(std::move(imported), name) != nullptr;
-                    });
-                    ui.hint = added ? "Imported " + name + " as a page." : "Could not add a page.";
-                } else {
-                    ui.hint = "Could not read the .inkc note.";
-                }
-            } else if (kind == ImportKind::Notebook) {
-                if (!forceSave()) return;
-                NotebookDocument imported;
-                const auto& path = ui.files[idx].path;
-                bool loaded = Storage::loadDocument(path, imported, true);
-                auto nextName = loaded ? unusedName() : std::string{};
-                if (loaded && nextName.empty()) {
-                    ui.panel = old;
-                    ui.hint = "Cannot access the note folder.";
-                } else if (loaded) {
-                    activateBoard(nextName, std::move(imported), false);
-                    if (!forceSave()) return;
-                    auto title = cleanTitle(std::filesystem::path(path).stem().string());
-                    ui.hint = Storage::writeTextAtomic(data + "/" + current + ".title", title)
-                        ? "Imported as a new notebook." : "Opened, but could not save title.";
-                } else {
-                    ui.panel = old;
-                    ui.hint = "Could not read the notebook.";
-                }
-            } else {
-                ui.hint = "Unsupported import format.";
-            }
-        }
-        rebuildFull();
         return;
     }
 
@@ -531,10 +565,10 @@ void NotesWorkspace::execute(int action) {
             ui.tool = art::Erase;
             break;
         case art::Circle:
-            if (old != Panel::Insert && old != Panel::Images) ui.panel = Panel::Insert;
+            if (old != Panel::Insert) ui.panel = Panel::Insert;
             break;
         case art::Plus:
-            if (old != Panel::Insert && old != Panel::Images) ui.panel = Panel::Insert;
+            if (old != Panel::Insert) ui.panel = Panel::Insert;
             break;
         case art::Zoom:
             if (old != Panel::Scale) ui.panel = Panel::Scale;
@@ -631,13 +665,9 @@ void NotesWorkspace::execute(int action) {
                 ui.hint = "Keyboard unavailable.";
             break;
         case Controls::AddImage:
-            listImages();
-            break;
-        case Controls::ImagePrev:
-        case Controls::ImageNext:
-            ui.panel = Panel::Images;
-            changePage(ui.page + (action == Controls::ImagePrev ? -1 : 1));
-            break;
+            openFileBrowser(false);
+            rebuildFull();
+            return;
         case Controls::SelectItem:
             ui.panel = Panel::Pick;
             ui.hint = "Tap to edit, or loop around ink, text or images.";
@@ -749,6 +779,7 @@ void NotesWorkspace::execute(int action) {
             std::error_code ec;
             if (!std::filesystem::exists(documentPath(), ec)) saved = false;
             if (!forceSave()) return;
+            ui.shareFromHome = false;
             ui.panel = Panel::Menu;
             ui.screen = Controls::Screen::Format;
             rebuildFull();

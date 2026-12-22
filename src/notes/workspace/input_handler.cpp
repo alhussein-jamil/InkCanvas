@@ -175,7 +175,6 @@ void NotesWorkspace::onPointerFrame(const std::vector<PointerSample>& frame, int
         const bool modalPanel =
             ui.panel == Controls::Panel::ConfirmExit ||
             ui.panel == Controls::Panel::Menu ||
-            ui.panel == Controls::Panel::Images ||
             ui.panel == Controls::Panel::Document;
         if (mode == Mode::Sliding || mode == Mode::BadgeDrag || modalPanel) {
             finish();
@@ -478,8 +477,7 @@ void NotesWorkspace::contact(const PointerSample& p, bool pen) {
 
         bool onPanel = ui.panelRect(ui.panel).contains(int(pos.x), int(pos.y));
         bool modalPanel = (ui.panel == Controls::Panel::ConfirmExit ||
-                           ui.panel == Controls::Panel::Menu ||
-                           ui.panel == Controls::Panel::Images);
+                           ui.panel == Controls::Panel::Menu);
         if (action >= 0 || onDock || onPanel || modalPanel) {
             if (action == Controls::Slider) {
                 mode = Mode::Sliding;

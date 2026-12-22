@@ -205,7 +205,7 @@ void Controls::drawColumn(Surface8& s, float zoom) {
         int icon = dockIcons[i];
         bool open = (icon == art::Pen && panel == Panel::Brushes) ||
                     (icon == art::Erase && panel == Panel::Eraser) ||
-                    (icon == art::Plus && (panel == Panel::Insert || panel == Panel::Images)) ||
+                    (icon == art::Plus && panel == Panel::Insert) ||
                     (icon == art::Zoom && panel == Panel::Scale) ||
                     (icon == DocumentOpen && panel == Panel::Document) ||
                     (icon == art::Gear && panel == Panel::Settings);
@@ -260,6 +260,7 @@ void Controls::drawNotebook(Surface8& s, int c) {
           std::to_string(number) + " / " + std::to_string(count));
     actionIcon(s, c-420, header, showLayers ? DocumentLayerPrev : DocumentPagePrev,
                art::Previous, false, number > 1);
+    actionIcon(s, c+324, header, Export, art::Export);
     actionIcon(s, c+420, header, showLayers ? DocumentLayerNext : DocumentPageNext,
                art::Next, false, number < count);
 
@@ -411,24 +412,6 @@ void Controls::drawPanel(Surface8& s, TemplateType paper) {
         int iy = y0 + 174;
         button(s, c - 178, iy, 316, AddText, "Add text");
         button(s, c + 178, iy, 316, AddImage, "Image / Import");
-
-    } else if (panel == Panel::Images) {
-        int c = w / 2, y = cardBottom - imagesDepth();
-        floatingCard(s, {c - 500, y, c + 500, cardBottom});
-        label(s, c, y + 52, "Import a file");
-        label(s, c, y + 104, "PNG, JPG, BMP, INKC, INDB");
-        if (files.empty()) label(s, c, y + 196, "No supported files found");
-        for (int i = 0; i < pageSize; ++i) {
-            int index = page * pageSize + i;
-            if (index >= int(files.size())) break;
-            field(s, c, y+196+i*104, 860, File+i, files[index].name);
-        }
-        if (files.size() > pageSize) {
-            actionIcon(s, c-196, -64, ImagePrev, art::Previous, false, page > 0);
-            actionIcon(s, c+196, -64, ImageNext, art::Next, false, page+1 < pageCountForScreen());
-            addHit({c-144,-108,c+144,-20}, JumpPage);
-            label(s, c, -64, std::to_string(page+1) + " / " + std::to_string(pageCountForScreen()));
-        }
 
     } else if (panel == Panel::Scale) {
         int c = w / 2;

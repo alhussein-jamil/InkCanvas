@@ -101,31 +101,138 @@ void NotesWorkspace::loadVisibleThumbnails() {
     }
 }
 
-void NotesWorkspace::listImages() {
+std::filesystem::path NotesWorkspace::storageRootPath() const {
     namespace fs = std::filesystem;
-    ui.files.clear();
-    ui.page = 0;
-    fs::path home(data);
+    fs::path home = fs::path(data).lexically_normal();
+    if (home.filename() == "InkCanvas" && home.has_parent_path()) {
+        std::error_code ec;
+        if (fs::is_directory(home.parent_path(), ec)) return home.parent_path();
+    }
+    return home;
+}
+
+static bool pathInsideRoot(const std::filesystem::path& p, const std::filesystem::path& root) {
+    auto pit = p.begin(), rit = root.begin();
+    for (; rit != root.end(); ++rit, ++pit) {
+        if (pit == p.end() || *pit != *rit) return false;
+    }
+    return true;
+}
+
+static std::string labelForFolder(const std::filesystem::path& dir, const std::string& dataDir,
+                                  const std::filesystem::path& root) {
+    if (dir == std::filesystem::path(dataDir).lexically_normal()) return "InkCanvas";
+    if (dir == root) return "Storage";
+    if (dir.filename() == "InkCanvas" && dir.parent_path().filename() == "Dropbox PocketBook")
+        return "Dropbox";
+    if (dir.filename() == "Dropbox PocketBook") return "Dropbox";
+    if (dir.filename() == "My pictures") return "Pictures";
+    return dir.filename().string();
+}
+
+void NotesWorkspace::openFileBrowser(bool pickFolder, const std::string& initialDir) {
+    namespace fs = std::filesystem;
+    const fs::path home = fs::path(data).lexically_normal();
+    const fs::path root = storageRootPath().lexically_normal();
     std::error_code ec;
     fs::create_directories(home / "Images", ec);
-    std::vector<fs::path> folders{home / "Images", home};
-    if (home.filename() == "InkCanvas")
-        for (auto name : {"Downloads", "My pictures", "Photo"})
-            folders.push_back(home.parent_path() / name);
-    for (auto& dir : folders) {
-        size_t start = ui.files.size();
-        for (fs::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec)) {
-            auto p = it->path();
-            auto kind = classifyImport(p.native());
-            if (kind == ImportKind::Unknown) continue;
-            std::error_code err;
-            if (it->is_regular_file(err))
-                ui.files.push_back({dir.filename().string() + " / " + p.filename().string(), p.string()});
-        }
-        std::sort(ui.files.begin() + start, ui.files.end(),
-                  [](const auto& a, const auto& b) { return a.name < b.name; });
+
+    ui.browserPickFolder = pickFolder;
+    ui.browserRoot = root.string();
+    ui.browserPlaces.clear();
+
+    auto addPlace = [&](const std::string& label, const fs::path& path) {
+        if (ui.browserPlaces.size() >= 5) return;
+        std::error_code err;
+        if (fs::is_directory(path, err))
+            ui.browserPlaces.push_back({label, path.lexically_normal().string()});
+    };
+
+    if (root != home) {
+        addPlace("Storage", root);
+        addPlace("Images", home / "Images");
+        addPlace("Photo", root / "Photo");
+        addPlace("Dropbox", root / "Dropbox PocketBook");
+        addPlace("Downloads", root / "Downloads");
+        addPlace("Pictures", root / "My pictures");
+    } else {
+        addPlace("Home", home);
+        addPlace("Images", home / "Images");
     }
-    ui.panel = Controls::Panel::Images;
+
+    fs::path start;
+    if (!initialDir.empty()) {
+        fs::path cand = fs::path(initialDir).lexically_normal();
+        if (fs::is_directory(cand, ec) && pathInsideRoot(cand, root)) start = cand;
+    }
+    if (start.empty()) {
+        if (pickFolder) {
+            start = root;
+        } else {
+            bool imagesHasFile = false;
+            for (fs::directory_iterator it(home / "Images", ec), end; !ec && it != end; it.increment(ec)) {
+                if (classifyImport(it->path().native()) != ImportKind::Unknown) {
+                    imagesHasFile = true;
+                    break;
+                }
+            }
+            if (imagesHasFile) start = home / "Images";
+            else if (root != home && fs::is_directory(root / "Photo", ec)) start = root / "Photo";
+            else start = home;
+        }
+    }
+
+    ui.panel = Controls::Panel::Menu;
+    ui.screen = Controls::Screen::Browser;
+    scanBrowserDir(start.string());
+}
+
+void NotesWorkspace::scanBrowserDir(const std::string& dir) {
+    namespace fs = std::filesystem;
+    const fs::path root = fs::path(ui.browserRoot).lexically_normal();
+    fs::path cur = fs::path(dir).lexically_normal();
+    if (!pathInsideRoot(cur, root)) cur = root;
+    std::error_code ec;
+    if (!fs::is_directory(cur, ec)) cur = root;
+
+    ui.browserDir = cur.string();
+    ui.page = 0;
+
+    std::string crumb = (root == fs::path(data).lexically_normal()) ? "Home" : "Storage";
+    if (cur != root) {
+        fs::path rel = cur.lexically_relative(root);
+        for (const auto& part : rel) {
+            std::string seg = part.string();
+            if (!seg.empty() && seg != ".") crumb += " / " + seg;
+        }
+    }
+    ui.browserBreadcrumb = crumb;
+
+    std::vector<Controls::FileRow> dirs;
+    std::vector<Controls::FileRow> regular;
+    const bool atRoot = (cur == root);
+    for (fs::directory_iterator it(cur, ec), end; !ec && it != end; it.increment(ec)) {
+        const fs::path p = it->path();
+        const std::string fname = p.filename().string();
+        if (fname.empty() || fname[0] == '.') continue;
+        std::error_code stEc;
+        if (it->is_directory(stEc)) {
+            if (atRoot && (fname == "system" || fname == "System Volume Information")) continue;
+            dirs.push_back({fname, p.lexically_normal().string(), true, 0});
+        } else if (!ui.browserPickFolder && it->is_regular_file(stEc)) {
+            if (classifyImport(p.native()) == ImportKind::Unknown) continue;
+            uint64_t sz = it->file_size(stEc);
+            if (stEc) sz = 0;
+            regular.push_back({fname, p.lexically_normal().string(), false, sz});
+        }
+    }
+    auto byFolded = [](const Controls::FileRow& a, const Controls::FileRow& b) {
+        return NoteLibrary::fold(a.name) < NoteLibrary::fold(b.name);
+    };
+    std::sort(dirs.begin(), dirs.end(), byFolded);
+    std::sort(regular.begin(), regular.end(), byFolded);
+    ui.files = std::move(dirs);
+    ui.files.insert(ui.files.end(), regular.begin(), regular.end());
 }
 
 void NotesWorkspace::browseTrash() {
@@ -234,8 +341,22 @@ bool NotesWorkspace::homeAction(int action) {
             ui.search.clear();
             ui.currentFolder.clear();
             filterNotes(current);
+        } else if (ui.screen == S::Browser) {
+            if (ui.browserPickFolder) {
+                ui.screen = S::Confirm;
+            } else {
+                ui.panel = C::Panel::None;
+                ui.screen = S::Library;
+            }
         } else if (ui.screen == S::Confirm) ui.screen = S::Format;
-        else if (ui.screen == S::Format) ui.panel = C::Panel::None;
+        else if (ui.screen == S::Format) {
+            if (ui.shareFromHome) {
+                ui.shareFromHome = false;
+                ui.screen = S::Library;
+            } else {
+                ui.panel = C::Panel::None;
+            }
+        }
         else if (ui.screen == S::Library || ui.screen == S::Welcome) {
             if (current.empty()) exitApp();
             else ui.panel = C::Panel::None;
@@ -487,8 +608,70 @@ bool NotesWorkspace::homeAction(int action) {
     case C::AsSVG: case C::AsPNG: case C::AsPDF: case C::AsNotebook:
         chooseExport(action);
         break;
+    case C::ShareNote:
+        if (ui.menuIndex < ui.notes.size()) {
+            const std::string id = ui.notes[ui.menuIndex].id;
+            if (current != id && !switchBoard(id, false)) break;
+            if (!forceSave()) break;
+            ui.shareFromHome = true;
+            ui.screen = S::Format;
+        }
+        break;
+    case C::BrowserUp:
+        if (ui.screen == S::Browser && ui.browserDir != ui.browserRoot) {
+            std::filesystem::path parent = std::filesystem::path(ui.browserDir).parent_path();
+            scanBrowserDir(parent.string());
+        }
+        break;
+    case C::BrowserChooseDir:
+        if (ui.screen == S::Browser && ui.browserPickFolder) {
+            ui.exportDir = ui.browserDir;
+            ui.exportDirLabel = labelForFolder(ui.exportDir, data, storageRootPath());
+            updateExportPath();
+            ui.screen = S::Confirm;
+        }
+        break;
+    case C::ExportPickFolder:
+        openFileBrowser(true, ui.exportDir);
+        break;
+    case C::ExportRename: {
+        std::string stem = std::filesystem::path(ui.exportName).stem().string();
+        if (!askText(PromptExportName, "File name", stem, 64))
+            ui.hint = "Keyboard unavailable.";
+        break;
+    }
     case C::WriteExport: exportCopy(); break;
     default:
+        if (ui.screen == S::Browser && action >= C::BrowserPlace && action < C::BrowserPlace + 6) {
+            int idx = action - C::BrowserPlace;
+            if (idx >= 0 && idx < int(ui.browserPlaces.size()))
+                scanBrowserDir(ui.browserPlaces[idx].path);
+            break;
+        }
+        if (ui.screen == S::Browser && action >= C::File && action < C::File + C::browserPageSize) {
+            size_t idx = size_t(ui.page * C::browserPageSize + (action - C::File));
+            if (idx < ui.files.size()) {
+                const auto entry = ui.files[idx];
+                if (entry.isDir) {
+                    scanBrowserDir(entry.path);
+                    break;
+                }
+                if (!ui.browserPickFolder) {
+                    openImportFile(entry.path, entry.name);
+                    return true;
+                }
+            }
+            break;
+        }
+        if (ui.screen == S::Confirm && action >= C::ShareTarget && action < C::ShareTarget + 4) {
+            int idx = action - C::ShareTarget;
+            if (idx >= 0 && idx < int(ui.shareTargets.size())) {
+                ui.exportDir = ui.shareTargets[idx].path;
+                ui.exportDirLabel = ui.shareTargets[idx].label;
+                updateExportPath();
+            }
+            break;
+        }
         if (ui.screen == S::MoveFolder && action >= C::FolderPickRow && action < C::Note) {
             int idx = ui.page * C::pageSize + (action - C::FolderPickRow);
             if (idx >= 0 && idx < int(ui.pickerFolders.size()) && !ui.selectedIds.empty()) {

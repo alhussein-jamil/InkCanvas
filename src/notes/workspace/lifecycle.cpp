@@ -13,6 +13,29 @@ void NotesWorkspace::onTextInput(int prompt_id, const std::string& value, bool a
         if (accepted && !canvas.renameLayer(canvas.activeLayerId, Storage::cleanName(value)))
             ui.hint = "Enter a layer name.";
         rebuildFull();
+    } else if (prompt_id == PromptExportName) {
+        if (accepted) {
+            std::string cleaned = Storage::cleanName(value);
+            std::filesystem::path stem = std::filesystem::path(cleaned).stem();
+            cleaned = stem.string();
+            const char* ext = exportExtension(ui.format);
+            if (cleaned.empty()) {
+                ui.hint = "File name cannot be empty.";
+                expire = lastInput + 2200;
+            } else {
+                const bool nestedImages = (ui.format == Controls::AsNotebook && isDataDir(ui.exportDir));
+                ui.exportName = (nestedImages ? "Images/" : "") + cleaned + ext;
+                std::error_code ec;
+                std::string fullPath = (ui.exportDir.empty() ? data : ui.exportDir) + "/" + ui.exportName;
+                if (std::filesystem::exists(fullPath, ec)) {
+                    ui.hint = "File already exists. Choose another name.";
+                    expire = lastInput + 2400;
+                } else {
+                    ui.hint.clear();
+                }
+            }
+        }
+        rebuildFull();
     } else if (prompt_id == PromptPDFRange) {
         if (accepted) {
             size_t first = 0, last = 0;
