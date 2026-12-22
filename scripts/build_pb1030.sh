@@ -15,7 +15,7 @@ fi
 
 make "${targets[@]}"
 echo "=== PocketBook launcher checks ==="
-python3 src/tests/test_launcher.py
+python3 tests/launcher/test_launcher.py
 
 BIN="${ROOT}/build/InkCanvas.bin"
 echo "=== ELF ABI, stack flags and glibc requirements ==="
