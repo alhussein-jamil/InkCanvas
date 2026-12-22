@@ -387,23 +387,36 @@ public:
         if (tpl == TemplateType::DotGrid || tpl == TemplateType::Isometric) {
             const bool iso = tpl == TemplateType::Isometric;
             const float stride = iso ? base_step * .8660254f : base_step;
+            const float stepPx = base_step * cam.zoom;
             const int radius = screen_step >= 36 ? 2 : 1;
             int first = int(std::floor(w0.y / stride)) - 1;
             int end = int(std::ceil(w1.y / stride)) + 1;
+            const float xStartWorld = start_x - base_step;
+            const float xEndWorld = w1.x + base_step;
+            const int dotCount = std::max(0, int(std::floor((xEndWorld - xStartWorld) / base_step)) + 1);
             for (int row = first; row <= end; ++row) {
                 int y = std::lround((row * stride - cam.y) * cam.zoom);
                 if (y + radius < r.y0 || y - radius >= r.y1) continue;
                 float offset = iso && (row & 1) ? base_step * .5f : 0.f;
-                for (float wx = start_x - base_step; wx <= w1.x + base_step; wx += base_step) {
-                    int x = std::lround((wx + offset - cam.x) * cam.zoom);
+                const float sx0 = (xStartWorld + offset - cam.x) * cam.zoom;
+                const bool interiorY = y >= r.y0 + radius && y + radius < r.y1;
+                for (int colIdx = 0; colIdx < dotCount; ++colIdx) {
+                    const float sx = sx0 + colIdx * stepPx;
+                    int x = std::lround(sx);
                     if (x + radius < r.x0 || x - radius >= r.x1) continue;
-                    if (radius == 1 && x > r.x0 && x + 1 < r.x1 && y > r.y0 && y + 1 < r.y1) {
+                    const bool interior = interiorY && x >= r.x0 + radius && x + radius < r.x1;
+                    if (interior && radius == 1) {
                         uint8_t* p0 = pixels.data() + static_cast<size_t>(y - 1) * width + (x - 1);
-                        p0[0] = 105; p0[1] = 105; p0[2] = 105;
-                        p0 += width;
-                        p0[0] = 105; p0[1] = 105; p0[2] = 105;
-                        p0 += width;
-                        p0[0] = 105; p0[1] = 105; p0[2] = 105;
+                        std::memset(p0, 105, 3);
+                        std::memset(p0 + width, 105, 3);
+                        std::memset(p0 + 2 * static_cast<size_t>(width), 105, 3);
+                    } else if (interior && radius == 2) {
+                        uint8_t* p0 = pixels.data() + static_cast<size_t>(y - 2) * width + (x - 2);
+                        std::memset(p0 + 1, 105, 3);
+                        std::memset(p0 + width, 105, 5);
+                        std::memset(p0 + 2 * static_cast<size_t>(width), 105, 5);
+                        std::memset(p0 + 3 * static_cast<size_t>(width), 105, 5);
+                        std::memset(p0 + 4 * static_cast<size_t>(width) + 1, 105, 3);
                     } else {
                         for (int j = -radius; j <= radius; ++j) {
                             if (y + j < r.y0 || y + j >= r.y1) continue;
@@ -420,7 +433,10 @@ public:
             }
             for (float wx = start_x; wx <= w1.x + base_step; wx += base_step) {
                 int sx = static_cast<int>(std::round((wx - cam.x) * cam.zoom));
-                if (sx >= r.x0 && sx < r.x1) fillRect(sx, r.y0, sx + 1, r.y1, 212);
+                if (sx >= r.x0 && sx < r.x1) {
+                    uint8_t* col = pixels.data() + static_cast<size_t>(r.y0) * width + sx;
+                    for (int y = r.y0; y < r.y1; ++y, col += width) *col = 212;
+                }
             }
         } else if (tpl == TemplateType::Ruled) {
             float line_step = base_step * 1.25f;
@@ -439,14 +455,32 @@ public:
         if (!fb || stride < width || clip.empty()) return clip;
         RectI result;
         constexpr int block = 64;
-        for (int y = clip.y0; y < clip.y1; ++y) {
+        constexpr int fineBlock = 16;
+        const size_t span = size_t(clip.width());
+        int y0 = clip.y0;
+        while (y0 < clip.y1 &&
+               !std::memcmp(pixels.data() + size_t(y0) * width + clip.x0,
+                            fb + size_t(y0) * stride + clip.x0, span)) {
+            ++y0;
+        }
+        if (y0 >= clip.y1) return result;
+        int y1 = clip.y1;
+        while (y1 > y0 + 1 &&
+               !std::memcmp(pixels.data() + size_t(y1 - 1) * width + clip.x0,
+                            fb + size_t(y1 - 1) * stride + clip.x0, span)) {
+            --y1;
+        }
+        for (int y = y0; y < y1; ++y) {
             const auto* src = pixels.data() + size_t(y) * width;
             const auto* dst = fb + size_t(y) * stride;
             int left = clip.x0, right = clip.x1;
-            if (!std::memcmp(src+left, dst+left, right-left)) continue;
-            while (right-left > block && !std::memcmp(src+left, dst+left, block)) left += block;
-            while (right-left > block && !std::memcmp(src+right-block, dst+right-block, block)) right -= block;
-            result.include({left, y, right, y+1});
+            if (y != y0 && y != y1 - 1 && !std::memcmp(src + left, dst + left, size_t(right - left)))
+                continue;
+            while (right - left > block && !std::memcmp(src + left, dst + left, block)) left += block;
+            while (right - left > block && !std::memcmp(src + right - block, dst + right - block, block)) right -= block;
+            while (right - left > fineBlock && !std::memcmp(src + left, dst + left, fineBlock)) left += fineBlock;
+            while (right - left > fineBlock && !std::memcmp(src + right - fineBlock, dst + right - fineBlock, fineBlock)) right -= fineBlock;
+            result.include({left, y, right, y + 1});
         }
         return result;
     }
