@@ -40,22 +40,40 @@ void NotesWorkspace::onPointerFrame(const std::vector<PointerSample>& frame, int
 
     if (atHome()) {
         lastInput = now;
-        auto p = pen ? pen : first;
-        if (!p) {
-            int action = std::exchange(homePress_, -1);
-            bool triggered = std::exchange(homePressTriggered_, false);
-            if (!triggered && action >= 0) execute(action);
-        } else {
-            int hit = ui.hit({p->x, p->y});
-            if (touches > 1 || (pen && first) || hit < 0 ||
-                (homePress_ >= 0 && hit != homePress_) || homePress_ == -2) {
+        auto trackHomePress = [&](Vec2 pos, bool multiTouch) {
+            int hit = ui.hit(pos);
+            if (multiTouch || hit < 0 || (homePress_ >= 0 && hit != homePress_) || homePress_ == -2) {
                 homePress_ = -2;
             } else if (homePress_ == -1) {
                 homePress_ = hit;
                 homePressStart_ = now;
                 homePressTriggered_ = false;
             }
+        };
+        auto releaseHomePress = [&]() {
+            int action = std::exchange(homePress_, -1);
+            bool triggered = std::exchange(homePressTriggered_, false);
+            if (!triggered && action >= 0) execute(action);
+        };
+        if (pen) {
+            if (!homePressPen_) {
+                homePressPen_ = true;
+                homePress_ = -1;
+                homePressTriggered_ = false;
+            }
+            trackHomePress({pen->x, pen->y}, false);
+            return;
         }
+        if (homePressPen_) {
+            homePressPen_ = false;
+            waitForClear = (first != nullptr);
+            releaseHomePress();
+            return;
+        }
+        if (!first) waitForClear = false;
+        if (waitForClear) return;
+        if (!first) releaseHomePress();
+        else trackHomePress({first->x, first->y}, touches > 1);
         return;
     }
     if (historyAction >= 0 && (pen || first || now >= historyDue)) {
@@ -81,11 +99,13 @@ void NotesWorkspace::onPointerFrame(const std::vector<PointerSample>& frame, int
                 if (!fingerPrefSet) ui.fingerDraws = false;
             }
         } else if (penMissingSince > 0) {
+            const bool gapExpired = (now - penMissingSince) >= kStylusDropGraceMs;
             penMissingSince = 0;
-            // A distant jump after a brief gap means the pen lifted and landed elsewhere
-            // while a palm remained down; commit the previous stroke before starting fresh.
-            if ((mode == Mode::Ink || mode == Mode::Erase || mode == Mode::Shape) &&
-                (Vec2{pen->x, pen->y} - last).lengthSq() > 48.0f * 48.0f) {
+            // An expired gap or jump > kStylusJumpSplitPx means the pen lifted and landed
+            // elsewhere while a palm remained down; commit the previous stroke first.
+            if (isActiveStrokeMode() &&
+                (gapExpired || (Vec2{pen->x, pen->y} - last).lengthSq() >
+                                   kStylusJumpSplitPx * kStylusJumpSplitPx)) {
                 finish(true);
                 saveAtStrokeBoundary(now);
             }
@@ -95,11 +115,11 @@ void NotesWorkspace::onPointerFrame(const std::vector<PointerSample>& frame, int
     }
 
     if (penDown) {
-        if (!first) {
-            endStylusLift(now, false);
+        if (!first || !isActiveStrokeMode()) {
+            endStylusLift(now, first != nullptr);
             return;
         }
-        // Absorb brief capacitive-only frames while a palm rests on the screen.
+        // Absorb a single brief capacitive-only frame during an active stroke while a palm rests.
         if (penMissingSince == 0) {
             penMissingSince = now;
             return;
@@ -156,7 +176,7 @@ void NotesWorkspace::onPointerFrame(const std::vector<PointerSample>& frame, int
 
     // Ignore new touches during the 220 ms cooldown after pen lift.
     if (now < rejectUntil) {
-        if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase) cancelPreview();
+        if (isActiveStrokeMode()) cancelPreview();
         else finish();
         fingers = {};
         mode = Mode::Ignore;
@@ -195,7 +215,7 @@ void NotesWorkspace::onPointerFrame(const std::vector<PointerSample>& frame, int
                 pending.merge(RefreshKind::Fast, dirty);
             }
         }
-        if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase)
+        if (isActiveStrokeMode())
             cancelPreview();
         if (mode != Mode::Pinch) {
             const auto motion = fingers.motion(first->slot, second->slot, now, ui.zoomLocked);
@@ -226,13 +246,14 @@ void NotesWorkspace::onPointerFrame(const std::vector<PointerSample>& frame, int
 
 void NotesWorkspace::onPointerCancel(bool awaitClear) {
     homePress_ = -1;
+    homePressPen_ = false;
     homePressTriggered_ = false;
     historyAction = -1;
     // Cancellation means the input stream was interrupted by the system
     // (for example, an edge gesture or control panel).  It is not a
     // pointer-up: committing the current mode here can create a partial
     // stroke or apply an unfinished lasso transform.
-    if (mode == Mode::Ink || mode == Mode::Shape || mode == Mode::Erase) {
+    if (isActiveStrokeMode()) {
         cancelPreview();
     } else if (mode == Mode::Pan || mode == Mode::Pinch) {
         canvas.camera = gestureCamera;

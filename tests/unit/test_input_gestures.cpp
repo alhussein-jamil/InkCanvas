@@ -738,7 +738,7 @@ static void testPalmMultiContactSleeveAndFingersWhileDrawing() {
             app.onPointerFrame(frame, t);
             t += 12;
         }
-        // Pen lifts while palm contacts remain down; wait past drop grace (28 ms).
+        // Pen lifts while palm contacts remain down; wait past drop grace (20 ms).
         app.onPointerFrame({cap(1, 860, 1160, t), cap(2, 950, 1195, t)}, t);
         t += 40;
         app.onPointerFrame({cap(1, 870, 1165, t), cap(2, 960, 1200, t)}, t);
@@ -785,8 +785,8 @@ static void testPalmMultiContactSleeveAndFingersWhileDrawing() {
     assert(app.canvas.strokeCount() == beforeFingers + 1);
 
     // 4. Interleaved capacitive-only frames (5-16 ms gap) must NOT cut an active stroke;
-    //    genuine lift with resting palm commits after >= kStylusDropGraceMs (28 ms);
-    //    fast lift + distant jump (>48 px) while palm rests splits into 2 strokes.
+    //    genuine lift with resting palm commits after >= kStylusDropGraceMs (20 ms);
+    //    fast lift + jump (>28 px) while palm rests splits into 2 strokes.
     const size_t beforeInterleave = app.canvas.strokeCount();
     app.onPointerFrame({pen(200, 1250, t), cap(1, 920, 1450, t)}, t);
     t += 10;
@@ -812,9 +812,67 @@ static void testPalmMultiContactSleeveAndFingersWhileDrawing() {
     t += 10;
     app.onPointerFrame({cap(1, 925, 1455, t)}, t);
     assert(app.activeStylus());
-    app.onTick(t + 28); // NotesWorkspace::kStylusDropGraceMs
+    app.onTick(t + NotesWorkspace::kStylusDropGraceMs);
     assert(!app.activeStylus());
     assert(app.canvas.strokeCount() == beforeInterleave + 2);
+
+    // 4b. Expired drop-grace without onTick(): landing 15 px away after >= kStylusDropGraceMs
+    //     MUST commit the previous stroke instead of connecting with a line.
+    const size_t beforeExpiredGap = app.canvas.strokeCount();
+    t += 30;
+    app.onPointerFrame({pen(200, 1250, t), cap(1, 925, 1455, t)}, t);
+    t += 10;
+    app.onPointerFrame({pen(220, 1250, t), cap(1, 925, 1455, t)}, t);
+    t += 10;
+    app.onPointerFrame({cap(1, 925, 1455, t)}, t); // pen lifted, palm resting
+    t += NotesWorkspace::kStylusDropGraceMs + 5; // >= kStylusDropGraceMs, NO onTick()
+    app.onPointerFrame({pen(235, 1250, t), cap(1, 925, 1455, t)}, t);
+    assert(app.canvas.strokeCount() == beforeExpiredGap + 1);
+    t += 10;
+    app.onPointerFrame({pen(255, 1250, t), cap(1, 925, 1455, t)}, t);
+    // 4c. Medium jump (36 px > 28 px) within grace window while palm rests splits cleanly.
+    t += 10;
+    app.onPointerFrame({cap(1, 925, 1455, t)}, t);
+    t += 10;
+    app.onPointerFrame({pen(291, 1250, t), cap(1, 925, 1455, t)}, t);
+    assert(app.canvas.strokeCount() == beforeExpiredGap + 2);
+    t += 10;
+    app.onPointerFrame({pen(310, 1250, t), cap(1, 925, 1455, t)}, t);
+    t += 10;
+    app.onPointerFrame({}, t);
+    assert(app.canvas.strokeCount() == beforeExpiredGap + 3);
+
+    // 4d. Stylus button tap while palm rests executes IMMEDIATELY on lift without waiting
+    //     for kStylusDropGraceMs or onTick().
+    if (app.ui.hidden) {
+        RectI br = app.ui.badgeRect();
+        const float bx = float((br.x0 + br.x1) / 2);
+        const float by = float((br.y0 + br.y1) / 2);
+        t += 250; // past rejectUntil
+        app.onPointerFrame({pen(bx, by, t), cap(1, 925, 1455, t)}, t);
+        t += 12;
+        app.onPointerFrame({cap(1, 925, 1455, t)}, t); // stylus lifts while palm remains
+        assert(!app.ui.hidden);
+        assert(!app.activeStylus());
+        t += 250;
+        app.onPointerFrame({}, t);
+    }
+
+    // 4e. Home stylus tap while palm touches glass executes cleanly on stylus lift.
+    {
+        TestDirectory homeTemp;
+        NotesWorkspace homeApp(true);
+        homeApp.init(1404, 1872, homeTemp.path);
+        assert(homeApp.ui.panel == Controls::Panel::Menu);
+        if (homeApp.ui.screen == Controls::Screen::Welcome) {
+            homeApp.onPointerFrame({pen(702, 687, 100), cap(1, 925, 1455, 100)}, 100);
+            homeApp.onPointerFrame({cap(1, 925, 1455, 120)}, 120);
+            assert(homeApp.ui.screen == Controls::Screen::Library);
+        }
+        homeApp.onPointerFrame({pen(780, 84, 200), cap(1, 925, 1455, 200)}, 200);
+        homeApp.onPointerFrame({cap(1, 925, 1455, 220)}, 220);
+        assert(homeApp.ui.panel != Controls::Panel::Menu);
+    }
 
     // 5. onPointerCancel(true) while only a palm rests must NOT block a new stylus stroke.
     const size_t beforeCancelPalm = app.canvas.strokeCount();

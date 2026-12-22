@@ -52,9 +52,13 @@ struct PointerSample {
 };
 
 struct StylusClassifier {
+    static bool explicitStylus(InputDevKind dev, uint32_t tools) {
+        return dev == InputDevKind::Digitizer ||
+               (tools & (kToolPen | kToolRubber | kBtnStylus | kBtnStylus2)) != 0;
+    }
+
     static bool explicitStylus(const PointerSample& p) {
-        return p.dev == InputDevKind::Digitizer ||
-               (p.tools & (kToolPen | kToolRubber | kBtnStylus | kBtnStylus2)) != 0;
+        return explicitStylus(p.dev, p.tools);
     }
 
     static bool isHardwareStylus(const PointerSample& p) {

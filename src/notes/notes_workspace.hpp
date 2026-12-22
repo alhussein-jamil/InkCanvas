@@ -31,6 +31,9 @@ namespace inkcanvas {
 
 class NotesWorkspace final : public WorkspaceView {
 public:
+    static constexpr int64_t kStylusDropGraceMs = 20;
+    static constexpr float kStylusJumpSplitPx = 28.0f;
+
     explicit NotesWorkspace(bool homeOnLaunch = false) : homeOnLaunch_(homeOnLaunch) {}
     enum PromptId : int {
         PromptNoteTitle = 1,
@@ -83,6 +86,7 @@ private:
 
     bool homeOnLaunch_;
     int homePress_ = -1;
+    bool homePressPen_ = false;
     int64_t homePressStart_ = 0;
     bool homePressTriggered_ = false;
     std::string renameFolderTarget_;
@@ -124,7 +128,10 @@ private:
     RectI badgeTrail; // Everything the drag painted, for the grayscale repaint on drop.
     static constexpr int64_t kBadgeDelayMs = 900;
     static constexpr int64_t kSnapHoldMs = 500;
-    static constexpr int64_t kStylusDropGraceMs = 28;
+
+    bool isActiveStrokeMode() const {
+        return mode == Mode::Ink || mode == Mode::Erase || mode == Mode::Shape;
+    }
 
     Stroke stroke;
     Canvas::Erasure erasure;
