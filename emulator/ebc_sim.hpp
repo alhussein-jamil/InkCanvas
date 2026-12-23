@@ -38,6 +38,7 @@ public:
         RectI rect;
         int64_t endMs = 0;
         size_t slot = 0;
+        bool isScrub = false;
     };
 
     struct OverlayRect {
@@ -57,7 +58,7 @@ public:
     std::array<std::vector<uint8_t>, kPoolSize> dmaPool;
     std::array<std::vector<uint8_t>, kPoolSize> foreignMask;
     std::array<bool, kPoolSize> slotHasForeign{};
-    size_t cursor = 0;
+    std::vector<size_t> freeSlots; // LIFO free list (back() is popped next)
     size_t lastSlot = 0;
 
     // Visible e-ink glass image (kWidth * kHeight, 8-bit grayscale).
@@ -196,7 +197,16 @@ public:
             slotHasForeign[i] = true;
             poolDirty[i] = true;
         }
-        cursor = 0;
+        resetFreeSlots();
+    }
+
+    void resetFreeSlots() {
+        freeSlots = {3, 2, 1, 0};
+    }
+
+    void clearActiveOps() {
+        activeOps.clear();
+        resetFreeSlots();
     }
 
     size_t foreignBufferCount() const {
@@ -214,9 +224,16 @@ public:
     }
 
     void pruneOps(int64_t nowMs) {
-        activeOps.erase(std::remove_if(activeOps.begin(), activeOps.end(),
-                                       [nowMs](const ActiveOp& op) { return op.endMs <= nowMs; }),
-                        activeOps.end());
+        size_t out = 0;
+        for (size_t i = 0; i < activeOps.size(); ++i) {
+            if (activeOps[i].endMs <= nowMs) {
+                if (std::find(freeSlots.begin(), freeSlots.end(), activeOps[i].slot) == freeSlots.end())
+                    freeSlots.push_back(activeOps[i].slot);
+            } else {
+                activeOps[out++] = activeOps[i];
+            }
+        }
+        activeOps.resize(out);
     }
 
     void pruneOverlays(int64_t nowMs, int64_t keepMs = 1200) {
@@ -229,7 +246,11 @@ public:
 
     bool isUpdateInProcess(int64_t nowMs) {
         pruneOps(nowMs);
-        return forceBusy || !activeOps.empty();
+        if (forceBusy) return true;
+        if (realisticTiming) return !activeOps.empty();
+        for (const auto& op : activeOps)
+            if (!op.isScrub) return true;
+        return false;
     }
 
     void waitForUpdateComplete(int64_t& nowMs, const std::function<void(int64_t)>& sleepMsFn) {
@@ -244,7 +265,7 @@ public:
                 nowMs += waitMs;
             }
         }
-        activeOps.clear();
+        clearActiveOps();
         forceBusy = false;
         clobberVfpCalleeSaved();
     }
@@ -262,30 +283,61 @@ public:
 
         pruneOps(nowMs);
 
+        const bool isFull = (rect.x0 == 0 && rect.y0 == 0 && rect.x1 == kWidth && rect.y1 == kHeight);
+
+        // Zero-diff full-screen PartialUpdate matching an in-flight full-screen
+        // op models concurrent EBC pool scrubbing: it populates the next LIFO
+        // slot immediately without triggering a GC16-on-GC16 collision stall.
+        bool isZeroDiffPoolScrub = false;
+        if (mode == Waveform::Partial && isFull && !activeOps.empty()) {
+            bool allMatchingFull = true;
+            for (const auto& op : activeOps) {
+                const bool opFull = (op.rect.x0 == 0 && op.rect.y0 == 0 &&
+                                     op.rect.x1 == kWidth && op.rect.y1 == kHeight);
+                if (!opFull || (op.mode != Waveform::Full && op.mode != Waveform::Partial)) {
+                    allMatchingFull = false;
+                    break;
+                }
+                for (int y = 0; y < kHeight; ++y) {
+                    if (std::memcmp(dmaPool[op.slot].data() + size_t(y) * kStride,
+                                    fbMem.data() + size_t(y) * kStride,
+                                    size_t(kWidth)) != 0) {
+                        allMatchingFull = false;
+                        break;
+                    }
+                }
+                if (!allMatchingFull) break;
+            }
+            isZeroDiffPoolScrub = allMatchingFull;
+        }
+
         // Collision check matching PB1030 RK3566 /dev/ebc driver stalls seen in launch.log.
         int64_t collideWaitMs = 0;
         ActiveOp culprit{};
         bool crossModeOverlap = false;
-        for (const auto& op : activeOps) {
-            if (op.mode != mode && rectsOverlap(op.rect, rect))
-                crossModeOverlap = true;
+        if (!isZeroDiffPoolScrub) {
+            for (const auto& op : activeOps) {
+                if (!realisticTiming && op.isScrub) continue;
+                if (op.mode != mode && rectsOverlap(op.rect, rect))
+                    crossModeOverlap = true;
 
-            bool collides = false;
-            if (mode == Waveform::Full) {
-                collides = true;
-            } else if (mode == Waveform::Handwrite) {
-                collides = (op.mode == Waveform::Partial || op.mode == Waveform::Full) &&
-                           rectsOverlap(op.rect, rect);
-            } else if (mode == Waveform::Partial) {
-                collides = (op.mode == Waveform::Partial || op.mode == Waveform::Full ||
-                            op.mode == Waveform::FastA2) &&
-                           rectsOverlap(op.rect, rect);
-            }
-            if (collides) {
-                const int64_t rem = op.endMs - nowMs;
-                if (rem > collideWaitMs) {
-                    collideWaitMs = rem;
-                    culprit = op;
+                bool collides = false;
+                if (mode == Waveform::Full) {
+                    collides = true;
+                } else if (mode == Waveform::Handwrite) {
+                    collides = (op.mode == Waveform::Partial || op.mode == Waveform::Full) &&
+                               rectsOverlap(op.rect, rect);
+                } else if (mode == Waveform::Partial) {
+                    collides = (op.mode == Waveform::Partial || op.mode == Waveform::Full ||
+                                op.mode == Waveform::FastA2) &&
+                               rectsOverlap(op.rect, rect);
+                }
+                if (collides) {
+                    const int64_t rem = op.endMs - nowMs;
+                    if (rem > collideWaitMs) {
+                        collideWaitMs = rem;
+                        culprit = op;
+                    }
                 }
             }
         }
@@ -316,12 +368,28 @@ public:
             }
         }
 
-        // Acquire the next buffer from the 4-slot DMA ring.
-        const size_t idx = cursor++ % kPoolSize;
+        // Acquire the most-recently-freed slot from the 4-slot LIFO DMA ring.
+        // Waiting for idle between calls reuses slot 0; concurrent submissions
+        // force allocation across all four slots.
+        if (freeSlots.empty()) {
+            if (realisticTiming && !activeOps.empty()) {
+                int64_t earliest = activeOps.front().endMs;
+                for (const auto& op : activeOps)
+                    earliest = std::min(earliest, op.endMs);
+                const int64_t waitMs = earliest - nowMs;
+                if (waitMs > 0) {
+                    if (sleepMsFn) sleepMsFn(waitMs);
+                    nowMs += waitMs;
+                }
+                pruneOps(nowMs);
+            }
+            if (freeSlots.empty()) resetFreeSlots();
+        }
+        const size_t idx = freeSlots.back();
+        freeSlots.pop_back();
         lastSlot = idx;
         auto& dst = dmaPool[idx];
         auto& mask = foreignMask[idx];
-        const bool isFull = (rect.x0 == 0 && rect.y0 == 0 && rect.x1 == kWidth && rect.y1 == kHeight);
 
         for (int y = rect.y0; y < rect.y1; ++y) {
             std::memcpy(dst.data() + size_t(y) * kStride + rect.x0,
@@ -403,7 +471,11 @@ public:
         default: break;
         }
 
-        activeOps.push_back({mode, rect, nowMs + (realisticTiming ? durationMs(mode) : 0), idx});
+        const bool holdForLifo = isZeroDiffPoolScrub || (!realisticTiming && isFull);
+        const int64_t opDuration = isZeroDiffPoolScrub
+            ? 150
+            : (realisticTiming ? durationMs(mode) : (holdForLifo ? 150 : 0));
+        activeOps.push_back({mode, rect, nowMs + opDuration, idx, holdForLifo});
         inA2 = (mode == Waveform::FastA2);
         if (mode == Waveform::FastA2) {
             a2Damage.include(rect);

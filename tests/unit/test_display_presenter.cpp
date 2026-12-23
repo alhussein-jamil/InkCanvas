@@ -6,9 +6,9 @@ namespace {
 
 using namespace inkcanvas;
 
-// Simulated 4-buffer Rockchip /dev/ebc ring enforcing non-blocking pen, touch,
-// and Partial paths, WaitForUpdateComplete only when busy on Full updates or
-// resetMode(), stall detection, and spaced idle pool scrubbing.
+// Simulated 4-buffer LIFO Rockchip /dev/ebc ring enforcing non-blocking pen,
+// touch, and Partial paths, WaitForUpdateComplete only when busy on Full
+// updates or resetMode(), stall detection, and concurrent 4-slot scrubbing.
 struct FakeEbcPanel {
     static constexpr int kWidth = 240;
     static constexpr int kHeight = 160;
@@ -25,7 +25,8 @@ struct FakeEbcPanel {
 
     std::array<std::vector<uint8_t>, kPoolSize> pool;
     std::array<bool, kPoolSize> poolForeign{};
-    size_t cursor = 0;
+    std::vector<size_t> freeSlots;
+    std::vector<size_t> busySlots;
 
     int64_t nowMs = 1000;
     int64_t nowUs = 1000000;
@@ -69,6 +70,8 @@ struct FakeEbcPanel {
         resetPool();
 
         iv.WaitForUpdateComplete = &cbWait;
+        iv.DynamicUpdateBW = &cbHandwrite;
+        iv.PartialUpdateBW = &cbHandwrite;
         iv.PartialUpdateHandwrite = &cbHandwrite;
         iv.DynamicUpdateA2 = &cbFast;
         iv.PartialUpdate = &cbPartial;
@@ -90,7 +93,15 @@ struct FakeEbcPanel {
     void resetPool() {
         for (auto& buf : pool) buf.assign(size_t(kStride) * kHeight, kForeignSentinel);
         poolForeign.fill(true);
-        cursor = 0;
+        freeSlots = {3, 2, 1, 0};
+        busySlots.clear();
+    }
+
+    void releaseBusySlots() {
+        while (!busySlots.empty()) {
+            freeSlots.push_back(busySlots.back());
+            busySlots.pop_back();
+        }
     }
 
     size_t foreignBufferCount() const {
@@ -120,7 +131,11 @@ struct FakeEbcPanel {
     }
 
     void copyToNextPoolSlot(int x, int y, int w, int h) {
-        const size_t idx = cursor++ % kPoolSize;
+        if (!updateInProcess) releaseBusySlots();
+        if (freeSlots.empty()) releaseBusySlots();
+        const size_t idx = freeSlots.back();
+        freeSlots.pop_back();
+        busySlots.push_back(idx);
         auto& dst = pool[idx];
         const int x0 = std::max(0, x), y0 = std::max(0, y);
         const int x1 = std::min(kWidth, x + w), y1 = std::min(kHeight, y + h);
@@ -161,6 +176,7 @@ struct FakeEbcPanel {
         ++g_active->waitCalls;
         g_active->fbAtLastWait = g_active->fbMem;
         g_active->updateInProcess = false;
+        g_active->releaseBusySlots();
         g_active->events.emplace_back("wait");
         if (g_active->onWaitHook) g_active->onWaitHook();
     }
@@ -234,118 +250,85 @@ struct FakeEbcPanel {
     }
 };
 
-// 1. Startup FullUpdate + 3 idle PartialUpdate scrub passes clear all 4 EBC buffers.
-void testStartupFullAndThreeScrubPasses() {
+// 1. Startup FullUpdate and resume PartialUpdate concurrently scrub all 4 LIFO EBC buffers.
+void testStartupAndResumeConcurrentlyScrubAllLifoBuffers() {
     FakeEbcPanel panel;
     DisplayPresenter presenter(panel.backend());
     const RectI full{0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight};
 
+    // Mark the driver busy during back-to-back submissions so LIFO allocates 0, 1, 2, 3.
+    panel.onSubmitHook = [&](RefreshKind, RectI) { panel.updateInProcess = true; };
+
     presenter.schedulePoolScrub();
-    assert(presenter.scrubRemaining() == DisplayPresenter::kEbcPoolScrubPasses);
+    assert(presenter.poolScrubPending());
     assert(DisplayPresenter::kEbcPoolScrubPasses == 4);
     assert(panel.foreignBufferCount() == 4);
 
     panel.surface.clear(240);
     presenter.present({RefreshKind::Full, full}, Presentation::Force);
+    assert(!presenter.poolScrubPending());
     assert(panel.fullCalls == 1);
-    assert(presenter.lastMode() == DisplayMode::Full);
-    assert(presenter.scrubRemaining() == 3);
-    assert(panel.foreignBufferCount() == 3);
-
-    for (int pass = 1; pass <= 3; ++pass) {
-        // Confirm scrubbing is spaced by kScrubGapMs between passes.
-        if (pass > 1) {
-            panel.advanceMs(DisplayPresenter::kScrubGapMs - 1);
-            presenter.serviceIdle(panel.nowMs);
-            assert(presenter.scrubRemaining() == 3 - (pass - 1));
-            assert(panel.partialCalls == pass - 1);
-            panel.advanceMs(1);
-        } else {
-            panel.advanceMs(50);
-        }
-        presenter.serviceIdle(panel.nowMs);
-        assert(presenter.scrubRemaining() == 3 - pass);
-        assert(panel.partialCalls == pass);
-        assert(panel.partialRects.back().x0 == 0 && panel.partialRects.back().y0 == 0 &&
-               panel.partialRects.back().width() == FakeEbcPanel::kWidth &&
-               panel.partialRects.back().height() == FakeEbcPanel::kHeight);
-    }
-
-    assert(presenter.scrubRemaining() == 0);
+    assert(panel.partialCalls == 3);
     assert(panel.foreignBufferCount() == 0);
     assert(!panel.anySentinelRemaining());
-    // When controller is idle (IsUpdateInProcess == 0), zero blocking waits occur.
+    assert(panel.waitCalls == 0);
+
+    // Simulate OS resume re-poisoning all 4 LIFO slots; forced resume scrubs all 4 immediately.
+    panel.updateInProcess = false;
+    panel.resetPool();
+    assert(panel.foreignBufferCount() == 4);
+    panel.partialCalls = 0;
+    panel.partialRects.clear();
+    presenter.schedulePoolScrub();
+    presenter.present({RefreshKind::Partial, full}, Presentation::Force);
+    assert(!presenter.poolScrubPending());
+    assert(panel.partialCalls == 4);
+    assert(panel.foreignBufferCount() == 0);
+    assert(!panel.anySentinelRemaining());
     assert(panel.waitCalls == 0);
 
     // Extra idle ticks do not submit redundant scrub updates.
-    panel.advanceMs(200);
+    panel.updateInProcess = false;
+    panel.advanceMs(2000);
     presenter.serviceIdle(panel.nowMs);
-    assert(panel.partialCalls == 3);
-    std::puts("[PASS] DisplayPresenter: startup FullUpdate + 3 scrub passes (4 consecutive full-screen updates) clear all 4 EBC buffers");
+    assert(panel.partialCalls == 4);
+    std::puts("[PASS] DisplayPresenter: startup and resume concurrently scrub all 4 LIFO EBC buffers");
 }
 
-// 2. A sub-rect update restarts the scrub burst, and writing pauses scrubbing for kScrubQuietMs.
-//    Only 4 consecutive full-screen updates are guaranteed to touch every ring slot.
-void testWritingRestartsScrubBurst() {
+// 2. Settled in-app full-screen transitions scrub all 4 LIFO slots; sub-rects and Repair stay single-pass.
+void testInAppFullTransitionScrubsPoolWhileSubrectDoesNot() {
     FakeEbcPanel panel;
     DisplayPresenter presenter(panel.backend());
     const RectI full{0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight};
+    panel.onSubmitHook = [&](RefreshKind, RectI) { panel.updateInProcess = true; };
 
-    presenter.schedulePoolScrub();
-    presenter.present({RefreshKind::Full, full}, Presentation::Force);
-    assert(presenter.scrubRemaining() == 3);
-
-    panel.advanceMs(50);
-    presenter.serviceIdle(panel.nowMs);
-    assert(presenter.scrubRemaining() == 2);
-    assert(panel.partialCalls == 1);
-
-    // A stroke lands in a ring slot that may already be clean, so the burst restarts.
-    panel.contactDown = true;
-    panel.activeStylus = true;
-    panel.surface.fillRect(20, 20, 40, 40, 0);
-    presenter.present({RefreshKind::Handwrite, {20, 20, 40, 40}, HandwriteMode::Ink});
-    assert(presenter.scrubRemaining() == DisplayPresenter::kEbcPoolScrubPasses);
-    assert(panel.waitCalls == 0);
-    panel.contactDown = false;
-    panel.activeStylus = false;
-    assert(presenter.tickDelay() == 80);
-
-    // Grayscale ink settling (a sub-rect) still runs, but scrubbing waits.
-    panel.advanceMs(200);
-    presenter.serviceIdle(panel.nowMs);
-    assert(presenter.scrubRemaining() == DisplayPresenter::kEbcPoolScrubPasses);
-    assert(panel.partialCalls == 2);
-    assert(panel.partialRects.back().width() < FakeEbcPanel::kWidth);
-
-    // The quiet full-screen replay counts as the first pass of the new burst.
-    panel.advanceMs(DisplayPresenter::kQuietReplayMs - 200);
-    presenter.serviceIdle(panel.nowMs);
-    assert(presenter.scrubRemaining() == 3);
-    assert(panel.partialCalls == 3);
-
-    // Inside kScrubQuietMs the next pass waits.
-    panel.advanceMs(DisplayPresenter::kScrubQuietMs - DisplayPresenter::kQuietReplayMs - 1);
-    presenter.serviceIdle(panel.nowMs);
-    assert(presenter.scrubRemaining() == 3);
-    assert(panel.partialCalls == 3);
-
-    // After kScrubQuietMs the remaining three passes run, spaced by kScrubGapMs.
-    panel.advanceMs(1);
-    assert(presenter.tickDelay() == 50);
-    presenter.serviceIdle(panel.nowMs);
-    assert(presenter.scrubRemaining() == 2 && panel.partialCalls == 4);
-    panel.advanceMs(DisplayPresenter::kScrubGapMs);
-    presenter.serviceIdle(panel.nowMs);
-    assert(presenter.scrubRemaining() == 1 && panel.partialCalls == 5);
-    panel.advanceMs(DisplayPresenter::kScrubGapMs);
-    presenter.serviceIdle(panel.nowMs);
-    assert(presenter.scrubRemaining() == 0 && panel.partialCalls == 6);
-
+    panel.surface.clear(248);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Normal);
+    assert(panel.partialCalls == 4);
     assert(panel.foreignBufferCount() == 0);
     assert(!panel.anySentinelRemaining());
-    assert(panel.waitCalls == 0);
-    std::puts("[PASS] DisplayPresenter: a stroke restarts the scrub burst and every ring slot ends clean");
+
+    // Sub-rect UI update stays single-pass.
+    panel.updateInProcess = false;
+    panel.partialCalls = 0;
+    panel.surface.fillRect(10, 10, 50, 50, 120);
+    presenter.present({RefreshKind::Partial, {10, 10, 50, 50}}, Presentation::Normal);
+    assert(panel.partialCalls == 1);
+
+    // Presentation::Repair (idle replay) stays single-pass when poolScrubPending is false.
+    panel.updateInProcess = false;
+    panel.partialCalls = 0;
+    panel.surface.clear(250);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Repair);
+    assert(panel.partialCalls == 1);
+
+    // Presentation::Repaint (OS repaint) stays single-pass when poolScrubPending is false.
+    panel.updateInProcess = false;
+    panel.partialCalls = 0;
+    panel.surface.fillRect(5, 5, 25, 25, 200);
+    presenter.present({RefreshKind::Partial, full}, Presentation::Repaint);
+    assert(panel.partialCalls == 1);
+    std::puts("[PASS] DisplayPresenter: in-app full transition scrubs all 4 LIFO slots; sub-rect/Repair/Repaint stay 1 pass");
 }
 
 // 3. Handwrite never calls WaitForUpdateComplete (even after Partial, disjoint rects, or while busy).
@@ -673,7 +656,8 @@ void testRepaintDoesNotWidenAndRestoreDefersWhenBusy() {
     assert(panel.partialRects[0].x0 == 10 && panel.partialRects[0].y0 == 10 &&
            panel.partialRects[0].x1 == 30 && panel.partialRects[0].y1 == 30);
 
-    // Non-ink HandwriteMode::Restore defers while busy; Ink still runs immediately.
+    // Non-ink HandwriteMode::Restore defers while GC16/Partial is active,
+    // and submits immediately when only DU (Handwrite) is active.
     panel.updateInProcess = true;
     panel.contactDown = true;
     panel.activeStylus = true;
@@ -687,6 +671,12 @@ void testRepaintDoesNotWidenAndRestoreDefersWhenBusy() {
                       Presentation::Normal);
     assert(panel.handwriteCalls == 1);
     assert(panel.waitCalls == 0);
+
+    // Now lastMode_ is Handwrite: Restore must NOT defer into pendingPartials_.
+    panel.surface.fillRect(140, 100, 160, 120, 220);
+    presenter.present({RefreshKind::Handwrite, {140, 100, 160, 120}, HandwriteMode::Restore},
+                      Presentation::Normal);
+    assert(panel.handwriteCalls == 2);
 
     panel.contactDown = false;
     panel.activeStylus = false;
@@ -715,9 +705,10 @@ void testPendingFullFlushBeforeInkAndIdleDirectDefer() {
     FakeEbcPanel panel;
     DisplayPresenter presenter(panel.backend());
     const RectI full{0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight};
+    panel.onSubmitHook = [&](RefreshKind, RectI) { panel.updateInProcess = true; };
 
     // 1. A deferred full-screen Home -> Canvas update in pendingPartials_ must flush
-    //    BEFORE a Handwrite stroke (including active stylus req.lead) paints onto fbMem.
+    //    (and scrub all 4 LIFO slots) BEFORE a Handwrite stroke paints onto fbMem.
     panel.fbMem.assign(size_t(FakeEbcPanel::kStride) * FakeEbcPanel::kHeight, 40);
     panel.surface.fillRect(0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight, 255);
     panel.updateInProcess = true;
@@ -735,7 +726,8 @@ void testPendingFullFlushBeforeInkAndIdleDirectDefer() {
     PenLead lead{{55.0f, 52.0f}, {62.0f, 52.0f}, 2.0f};
     presenter.present({RefreshKind::Handwrite, {50, 50, 56, 56}, HandwriteMode::Ink, lead},
                       Presentation::Normal);
-    assert(panel.partialCalls == 1);
+    assert(panel.partialCalls == 4);
+    assert(panel.foreignBufferCount() == 0);
     assert(panel.partialRects[0].width() == FakeEbcPanel::kWidth &&
            panel.partialRects[0].height() == FakeEbcPanel::kHeight);
     assert(panel.fbMem[size_t(10) * FakeEbcPanel::kStride + 10] == 255);
@@ -745,8 +737,8 @@ void testPendingFullFlushBeforeInkAndIdleDirectDefer() {
     panel.contactDown = false;
     panel.idle = true;
 
-    // 2. Idle HandwriteMode::Direct chrome restore defers while updateInProcess is true
-    //    (preventing DU-on-GC16 stalls) and releases cleanly in settle().
+    // 2. Idle HandwriteMode::Direct chrome restore defers while GC16/Partial is active
+    //    and releases cleanly in settle().
     panel.partialCalls = 0;
     panel.partialRects.clear();
     panel.handwriteCalls = 0;
@@ -764,19 +756,21 @@ void testPendingFullFlushBeforeInkAndIdleDirectDefer() {
     assert(panel.partialRects[0].x0 == 180 && panel.partialRects[0].x1 == 210);
     assert(panel.fbMem[size_t(130) * FakeEbcPanel::kStride + 190] == 180);
 
-    // 3. In-app full-screen Partial does NOT trigger speculative 4x transition scrubbing.
+    // 3. Settled in-app full-screen Partial concurrently scrubs all 4 slots immediately.
+    panel.updateInProcess = false;
+    panel.resetPool();
     panel.partialCalls = 0;
     panel.surface.fillRect(0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight, 248);
     presenter.present({RefreshKind::Partial, full}, Presentation::Normal);
-    assert(panel.partialCalls == 1 && presenter.scrubRemaining() == 0);
-    std::puts("[PASS] DisplayPresenter: pending full flush before ink, idle Direct defer, and 10 ms active tick");
+    assert(panel.partialCalls == 4 && panel.foreignBufferCount() == 0);
+    std::puts("[PASS] DisplayPresenter: pending full flush before ink, idle Direct defer, and concurrent full scrub");
 }
 
 } // namespace
 
 void runDisplayPresenterTests() {
-    testStartupFullAndThreeScrubPasses();
-    testWritingRestartsScrubBurst();
+    testStartupAndResumeConcurrentlyScrubAllLifoBuffers();
+    testInAppFullTransitionScrubsPoolWhileSubrectDoesNot();
     testHandwriteNeverBlocks();
     testWaitOnlyWhenBusyOnFullAndStallDetection();
     testFlushCoalescesConsecutivePartials();

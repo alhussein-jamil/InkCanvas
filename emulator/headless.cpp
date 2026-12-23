@@ -173,7 +173,7 @@ void runPlatformRegressions(IvHandler handler) {
 
     g_ebc.realisticTiming = false;
     g_ebc.logStalls = false;
-    g_ebc.activeOps.clear();
+    g_ebc.clearActiveOps();
     g_ebc.forceBusy = false;
 
     std::array<IvPointer, kMtSectionLen> frame{};
@@ -193,27 +193,18 @@ void runPlatformRegressions(IvHandler handler) {
         dispatchSingleSection(handler, frame);
     };
 
-    // Wait for any scrub passes triggered by earlier chaos tests to drain.
-    usleep(1550 * 1000);
-    for (int i = 0; i < 4; ++i) {
-        if (i > 0) usleep(260 * 1000);
-        tickTimerNow();
-    }
+    // Drain any previous active ops before testing foreground resume scrub.
+    g_ebc.clearActiveOps();
     g_ebc.inA2 = false;
     g_ebc.a2Damage = {};
 
     assert(handler(kEvtControlPanelAboutToOpen, 0, 0) == 0);
 
-    // Re-poison EBC pool and verify foreground resume scrubs all 4 buffers cleanly.
+    // Re-poison EBC pool and verify foreground resume scrubs all 4 LIFO buffers immediately.
     g_ebc.poisonPoolWithForeignScreen();
     handler(kEvtHide, 0, 0);
     assert(g_attachments == 0);
     handler(kEvtShow, 0, 0);
-    usleep(1550 * 1000);
-    for (int i = 0; i < 4; ++i) {
-        if (i > 0) usleep(260 * 1000);
-        tickTimerNow();
-    }
     assert(g_ebc.foreignBufferCount() == 0);
     std::printf("[%s PASS] Foreground resume scrubbed all 4 EBC pool buffers\n", kArchTag);
 
@@ -670,7 +661,11 @@ void DynamicUpdateA2(int x, int y, int w, int h) {
 }
 
 void DynamicUpdateBW(int x, int y, int w, int h) {
-    DynamicUpdateA2(x, y, w, h);
+    PartialUpdateHandwrite(x, y, w, h);
+}
+
+void PartialUpdateBW(int x, int y, int w, int h) {
+    PartialUpdateHandwrite(x, y, w, h);
 }
 
 void DynamicUpdate(int x, int y, int w, int h) {
@@ -752,21 +747,23 @@ void InkViewMain(IvHandler handler) {
     g_ebc.poisonPoolWithForeignScreen();
     g_touch.clear();
 
-    // 1. Startup + 3 idle EBC pool scrub passes (Full 750 ms + 3 * GC16 420 ms).
+    // 1. Startup immediately scrubs all 4 LIFO EBC pool buffers (Full + 3 concurrent GC16).
     handler(kEvtInit, 0, 0);
     assert(g_edgeFlags[0] == 0 && g_edgeFlags[1] == 0);
+    assert(g_ebc.fullCalls == 1 && g_ebc.partialCalls == 3);
+    assert(g_ebc.foreignBufferCount() == 0);
     handler(kEvtShow, 0, 0);
-    assert(g_ebc.fullCalls == 1 && g_ebc.partialCalls == 0);
+    assert(g_ebc.fullCalls == 1 && g_ebc.partialCalls == 3);
     handler(kEvtRepaint, 0, 0);
-    assert(g_ebc.fullCalls == 1 && g_ebc.partialCalls == 0);
-    waitIdleMs(2500);
+    assert(g_ebc.fullCalls == 1 && g_ebc.partialCalls == 3);
+    waitIdleMs(800);
     assert(g_ebc.foreignBufferCount() == 0);
     assertClean("startup-scrub");
     std::printf("[%s PASS] Startup scrubbed all 4 foreign-poisoned EBC buffers\n", kArchTag);
 
     // 2. Dirty-pixel repaint and ARMv7 VFP d8-d15 preservation across display updates.
     g_ebc.realisticTiming = false;
-    g_ebc.activeOps.clear();
+    g_ebc.clearActiveOps();
     const uint64_t partialBeforeDirty = g_ebc.partialCalls;
     g_ebc.fbMem[size_t(42) * EbcSim::kStride + 50] ^= 255;
     handler(kEvtRepaint, 0, 0);
@@ -798,7 +795,7 @@ void InkViewMain(IvHandler handler) {
     assert(g_lastTimerMs == 10); // deferred UI immediately re-armed timer to 10 ms
     g_ebc.forceBusy = false;
     tickTimerNow();
-    assert(g_ebc.fbMem != welcome && g_ebc.partialCalls == beforeHome + 1);
+    assert(g_ebc.fbMem != welcome && g_ebc.partialCalls == beforeHome + 4);
     const auto canvasFrame = g_ebc.fbMem;
     tapHome(EbcSim::kWidth - 57, 448);
     const auto brushFrame = g_ebc.fbMem;
@@ -901,11 +898,12 @@ void InkViewMain(IvHandler handler) {
     g_hand.fingerTaps = false;
     sendInput(handler, false, 440.0f, 1560.0f, 0, 0, 0, false);
 
-    // Test D: Sleep / overlay return with freshly poisoned EBC ring.
+    // Test D: Sleep / overlay return with freshly poisoned EBC ring (scrubbed immediately).
     handler(kEvtHide, 0, 0);
     g_ebc.poisonPoolWithForeignScreen();
     assert(g_ebc.foreignBufferCount() == EbcSim::kPoolSize);
     handler(kEvtShow, 0, 0);
+    assert(g_ebc.foreignBufferCount() == 0);
     waitIdleMs(500);
     for (int s = 0; s < 4; ++s) {
         float y = 1600.0f + s * 28.0f;
@@ -913,7 +911,7 @@ void InkViewMain(IvHandler handler) {
         usleep(25 * 1000);
         serviceTimerIfDue();
     }
-    waitIdleMs(5200);
+    waitIdleMs(500);
     assert(g_ebc.foreignBufferCount() == 0);
     assertClean("test-D-resume-poison");
     std::printf("[%s PASS] Test D (sleep/resume poisoned EBC ring scrubbed cleanly)\n", kArchTag);

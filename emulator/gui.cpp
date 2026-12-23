@@ -648,7 +648,8 @@ void DynamicUpdateA2(int x, int y, int w, int h) {
     g_ebc.submit(EbcSim::Waveform::FastA2, {x, y, x + w, y + h}, now, pumpSleepMs);
 }
 
-void DynamicUpdateBW(int x, int y, int w, int h) { DynamicUpdateA2(x, y, w, h); }
+void DynamicUpdateBW(int x, int y, int w, int h) { PartialUpdateHandwrite(x, y, w, h); }
+void PartialUpdateBW(int x, int y, int w, int h) { PartialUpdateHandwrite(x, y, w, h); }
 void DynamicUpdate(int x, int y, int w, int h) { DynamicUpdateA2(x, y, w, h); }
 
 void PartialUpdate(int x, int y, int w, int h) {
