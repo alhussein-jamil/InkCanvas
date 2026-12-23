@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <dlfcn.h>
 #include <type_traits>
 
@@ -120,11 +122,15 @@ struct InkViewAPI {
     IvCanvas* (*GetTaskFramebuffer)(int) = nullptr;
     void (*ReleaseTaskFramebuffer)(IvCanvas*) = nullptr;
 
+    enum class HandwriteApi : uint8_t { Auto, DynamicBW, PartialBW, Handwrite, DynamicA2 };
+    HandwriteApi hwApi = HandwriteApi::Auto;
+
     // Display updates, fastest first
     void (*PartialUpdateHandwrite)(int, int, int, int) = nullptr;
     void (*DynamicUpdateA2)(int, int, int, int) = nullptr;
     void (*DynamicUpdateBW)(int, int, int, int) = nullptr;
     void (*DynamicUpdate)(int, int, int, int) = nullptr;
+    void (*PartialUpdateBW)(int, int, int, int) = nullptr;
     void (*PartialUpdate)(int, int, int, int) = nullptr;
     void (*FullUpdate)() = nullptr;
     void (*UpdateEx)(int, int, int, int, int) = nullptr;
@@ -178,6 +184,7 @@ struct InkViewAPI {
         sym(DynamicUpdateA2, "DynamicUpdateA2");
         sym(DynamicUpdateBW, "DynamicUpdateBW");
         sym(DynamicUpdate, "DynamicUpdate");
+        sym(PartialUpdateBW, "PartialUpdateBW");
         sym(PartialUpdate, "PartialUpdate");
         sym(FullUpdate, "FullUpdate");
         sym(UpdateEx, "UpdateEx");
@@ -193,15 +200,24 @@ struct InkViewAPI {
 
         sym(SetWeakTimer, "SetWeakTimer");
 
+        hwApi = HandwriteApi::Auto;
+        if (const char* env = std::getenv("INKCANVAS_HW_API")) {
+            if (std::strcmp(env, "dynbw") == 0) hwApi = HandwriteApi::DynamicBW;
+            else if (std::strcmp(env, "partbw") == 0) hwApi = HandwriteApi::PartialBW;
+            else if (std::strcmp(env, "handwrite") == 0) hwApi = HandwriteApi::Handwrite;
+            else if (std::strcmp(env, "a2") == 0) hwApi = HandwriteApi::DynamicA2;
+        }
+
         capabilities.touchSections = GetTouchContainerLength != nullptr && GetTouchSection != nullptr;
         capabilities.multiTouch = capabilities.touchSections || GetTouchInfoI != nullptr;
         capabilities.pressure = capabilities.multiTouch;
         capabilities.tilt = capabilities.pressure;
         capabilities.hardwareTimestampField = capabilities.pressure;
-        capabilities.handwriteUpdate = PartialUpdateHandwrite != nullptr ||
+        capabilities.handwriteUpdate = DynamicUpdateBW != nullptr ||
+                                       PartialUpdateBW != nullptr ||
+                                       PartialUpdateHandwrite != nullptr ||
                                        UpdateEx != nullptr ||
                                        DynamicUpdateA2 != nullptr ||
-                                       DynamicUpdateBW != nullptr ||
                                        DynamicUpdate != nullptr ||
                                        PartialUpdate != nullptr;
         capabilities.waitUpdate = WaitForUpdateComplete != nullptr;
@@ -224,16 +240,65 @@ struct InkViewAPI {
         if (ExitUpdateA2) detail::callProtected(ExitUpdateA2);
     }
 
+    const char* handwritePathName() const {
+        switch (hwApi) {
+        case HandwriteApi::DynamicBW:
+            if (DynamicUpdateBW) return "DynamicUpdateBW";
+            break;
+        case HandwriteApi::PartialBW:
+            if (PartialUpdateBW) return "PartialUpdateBW";
+            break;
+        case HandwriteApi::Handwrite:
+            if (PartialUpdateHandwrite) return "PartialUpdateHandwrite";
+            if (UpdateEx) return "UpdateEx(kUpdHandwrite)";
+            break;
+        case HandwriteApi::DynamicA2:
+            if (DynamicUpdateA2) return "DynamicUpdateA2";
+            break;
+        case HandwriteApi::Auto:
+            break;
+        }
+        if (DynamicUpdateBW) return "DynamicUpdateBW";
+        if (PartialUpdateBW) return "PartialUpdateBW";
+        if (PartialUpdateHandwrite) return "PartialUpdateHandwrite";
+        if (UpdateEx) return "UpdateEx(kUpdHandwrite)";
+        if (DynamicUpdateA2) return "DynamicUpdateA2";
+        if (DynamicUpdate) return "DynamicUpdate";
+        return "fallback";
+    }
+
+    // Prefer DynamicUpdateBW (WAVEFORM_DU on UPDATE_MODE_PARTIAL) over
+    // PartialUpdateHandwrite (UPDATE_MODE_HANDWRITE) to avoid Rockchip EBC
+    // stale-buffer patches during handwriting. INKCANVAS_HW_API can override.
     void updateHandwrite(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
-        if (PartialUpdateHandwrite) {
+        switch (hwApi) {
+        case HandwriteApi::DynamicBW:
+            if (DynamicUpdateBW) { detail::callProtected(DynamicUpdateBW, x, y, w, h); return; }
+            break;
+        case HandwriteApi::PartialBW:
+            if (PartialUpdateBW) { detail::callProtected(PartialUpdateBW, x, y, w, h); return; }
+            break;
+        case HandwriteApi::Handwrite:
+            if (PartialUpdateHandwrite) { detail::callProtected(PartialUpdateHandwrite, x, y, w, h); return; }
+            if (UpdateEx) { detail::callProtected(UpdateEx, x, y, w, h, kUpdHandwrite); return; }
+            break;
+        case HandwriteApi::DynamicA2:
+            if (DynamicUpdateA2) { detail::callProtected(DynamicUpdateA2, x, y, w, h); return; }
+            break;
+        case HandwriteApi::Auto:
+            break;
+        }
+        if (DynamicUpdateBW) {
+            detail::callProtected(DynamicUpdateBW, x, y, w, h);
+        } else if (PartialUpdateBW) {
+            detail::callProtected(PartialUpdateBW, x, y, w, h);
+        } else if (PartialUpdateHandwrite) {
             detail::callProtected(PartialUpdateHandwrite, x, y, w, h);
         } else if (UpdateEx) {
             detail::callProtected(UpdateEx, x, y, w, h, kUpdHandwrite);
         } else if (DynamicUpdateA2) {
             detail::callProtected(DynamicUpdateA2, x, y, w, h);
-        } else if (DynamicUpdateBW) {
-            detail::callProtected(DynamicUpdateBW, x, y, w, h);
         } else if (DynamicUpdate) {
             detail::callProtected(DynamicUpdate, x, y, w, h);
         } else if (PartialUpdate) {

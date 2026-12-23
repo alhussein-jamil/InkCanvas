@@ -226,12 +226,9 @@ int mainHandler(int type, int par1, int par2) {
             std::fprintf(stderr, "InkCanvas: %s gesture flags %d (-1 if unavailable)\n",
                          area ? "bottom" : "top",
                          g_iv.GetGestureFlags ? g_iv.GetGestureFlags(area, 3) : -1);
-        const char* hwPath = g_iv.PartialUpdateHandwrite ? "PartialUpdateHandwrite"
-                           : g_iv.UpdateEx               ? "UpdateEx(kUpdHandwrite)"
-                           : g_iv.DynamicUpdateA2        ? "DynamicUpdateA2"
-                                                         : "fallback";
         std::fprintf(stderr, "InkCanvas %s: initial frame ready (%dx%d, hw=%s, wait=%d)\n",
-                     INKCANVAS_VERSION, w, h, hwPath, int(g_iv.capabilities.waitUpdate));
+                     INKCANVAS_VERSION, w, h, g_iv.handwritePathName(),
+                     int(g_iv.capabilities.waitUpdate));
         std::fflush(stderr);
 
         syncTimer(true);
