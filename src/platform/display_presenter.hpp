@@ -43,6 +43,7 @@ public:
     // updates with identical pixels forces every FIFO or LIFO slot to be
     // refreshed before subsequent sub-rect updates can expose stale content.
     static constexpr int kEbcPoolScrubPasses = 4;
+    static constexpr int kEbcRectAlign = 16; // RK3566 EBC DMA 64-bit AXI alignment (16 px at 4bpp)
     static constexpr int64_t kBusyDeferLimitMs = 250;
     static constexpr int64_t kQuietReplayMs = 1000;
     static constexpr int64_t kStallDetectUs = 120000;
@@ -218,7 +219,8 @@ public:
                 drainBeforeWrite(DisplayMode::Handwrite, oldLead);
                 ink_.track(oldLead, backend_.nowMs());
                 RectI leadRestored = InkPreview::restore(*surf, fb->addr, fb->scanline, oldLead);
-                if (!leadRestored.empty()) submit(RefreshKind::Handwrite, leadRestored);
+                if (!leadRestored.empty())
+                    submit(RefreshKind::Handwrite, alignRect(leadRestored, fb->width, fb->height));
             } else {
                 drainBeforeWrite(DisplayMode::Partial, oldLead);
                 surf->blitToFramebuffer(fb->addr, fb->width, fb->height, fb->scanline, fb->depth, oldLead);
@@ -270,7 +272,8 @@ public:
                         r = InkPreview::restore(*surf, fb->addr, fb->scanline, r);
                     }
                     recordFrameTime(copyStart);
-                    if (!r.empty()) submit(kind, r);
+                    if (!r.empty())
+                        submit(kind, alignRect(r, fb->width, fb->height));
                     return;
                 }
                 kind = RefreshKind::Partial;
@@ -290,6 +293,8 @@ public:
             (policy == Presentation::Force || policy == Presentation::Repair || rectsOverlap(r, clippedFast)))
             r.include(clippedFast);
         if (r.empty()) return;
+        if (!isFullRect(r, fb->width, fb->height))
+            r = alignRect(r, fb->width, fb->height);
 
         // Drain any incompatible/in-flight update before mutating shared RAM.
         drainBeforeWrite(modeFor(kind), r);
@@ -364,6 +369,9 @@ public:
             if (!page) return;
             backend_.reconcileDisplay();
             replayAt_ = 0;
+            // Sync all 4 EBC DMA slots to the updated page after quiet pauses so
+            // secondary slots do not remain stuck on an earlier blank canvas.
+            schedulePoolScrub();
             present({RefreshKind::Partial, {0, 0, page->width, page->height}}, Presentation::Repair);
             return;
         }
@@ -432,6 +440,18 @@ private:
 
     static bool isFullRect(RectI r, int w, int h) {
         return r.x0 <= 0 && r.y0 <= 0 && r.x1 >= w && r.y1 >= h;
+    }
+
+    static RectI alignRect(RectI r, int w, int h) {
+        if (r.empty()) return {};
+        constexpr int a = kEbcRectAlign;
+        r = r.clipped(w, h);
+        if (r.empty()) return {};
+        r.x0 = (r.x0 / a) * a;
+        r.y0 = (r.y0 / a) * a;
+        r.x1 = std::min(w, ((r.x1 + a - 1) / a) * a);
+        r.y1 = std::min(h, ((r.y1 + a - 1) / a) * a);
+        return r;
     }
 
     static bool rectsOverlap(RectI a, RectI b) {

@@ -512,31 +512,30 @@ static void testInkPreview() {
     preview.postpone(400);
     assert(!preview.paint(surface, fb.data(), stride, clip).empty());
     for (size_t i = 0; i < fb.size(); ++i) assert(fb[i] <= first[i]);
-    assert(preview.due(579).empty());
-    auto settle = preview.due(580);
+    assert(preview.due(400 + InkPreview::kSettleDelayMs - 1).empty());
+    auto settle = preview.due(400 + InkPreview::kSettleDelayMs);
     assert(settle.size() == 1);
     assert(settle[0].x0 == 4 && settle[0].x1 == 36 && settle[0].y0 == 8 && settle[0].y1 == 24);
     surface.blitToFramebuffer(fb.data(), 64, 32, stride, 8, settle[0]);
     assert(surface.changedBounds(fb.data(), stride, {0, 0, 64, 32}).empty());
     preview.coveredBy(settle[0]);
     assert(preview.due(1000).empty());
+    // Solid black matches fb exactly after DU paint, so no sub-rect GC16 repair is queued
+    // (quiet 1 s full-page 4-slot sync handles any missed DU transition instead).
     surface.fillRect(4, 8, 36, 24, 0);
     assert(!preview.paint(surface, fb.data(), stride, clip).empty());
     assert(preview.paint(surface, fb.data(), stride, clip).empty());
-    auto black = preview.due(2000);
-    assert(black.size() == 1 && black[0].contains(10, 10));
-    preview.coveredBy(black[0]);
-    assert(preview.due(2001).empty());
+    assert(preview.due(2000).empty());
 
     Surface8 distant;
     distant.resize(160, 32);
     std::vector<uint8_t> distantFb(160 * 32, 255);
     InkPreview separated;
-    distant.fillRect(4, 8, 12, 20, 0);
-    distant.fillRect(140, 8, 148, 20, 0);
+    distant.fillRect(4, 8, 12, 20, 128);
+    distant.fillRect(140, 8, 148, 20, 128);
     separated.postpone(3000);
     separated.paint(distant, distantFb.data(), 160, {0, 0, 160, 32});
-    auto regions = separated.due(3180);
+    auto regions = separated.due(3000 + InkPreview::kSettleDelayMs);
     assert(regions.size() == 2);
     assert(regions[0].x1 < regions[1].x0 || regions[1].x1 < regions[0].x0);
     std::puts("[PASS] Distant handwriting patches settle independently");
@@ -655,14 +654,14 @@ static void testInkPreviewDistantRectsNotMerged() {
         int y = i * 90;
         preview.track({100, y, 120, y + 10}, 100);
     }
-    auto due = preview.due(500);
+    auto due = preview.due(100 + InkPreview::kSettleDelayMs);
     assert(due.size() == 20);
     for (const auto& r : due)
         assert(r.width() <= 20 && r.height() <= 10);
     // Push past the 48-rect cap with close horizontal neighbors and confirm minimal waste.
     for (int i = 0; i < 35; ++i)
         preview.track({100 + (i % 5) * 40, i * 35, 110 + (i % 5) * 40, i * 35 + 8}, 200);
-    for (const auto& r : preview.due(600))
+    for (const auto& r : preview.due(200 + InkPreview::kSettleDelayMs))
         assert(r.width() * r.height() < 50000);
 
     // Fill 48 close rects on the left side, then add one distant corner-badge rect.
@@ -675,7 +674,7 @@ static void testInkPreviewDistantRectsNotMerged() {
     }
     capped.track({1300, 1560, 1399, 1660}, 100);
     bool sawBadge = false;
-    for (const auto& r : capped.due(500)) {
+    for (const auto& r : capped.due(100 + InkPreview::kSettleDelayMs)) {
         assert(r.width() <= 400);
         if (r.x0 >= 1300 && r.y0 >= 1560) sawBadge = true;
     }

@@ -258,8 +258,8 @@ struct InkViewAPI {
         case HandwriteApi::Auto:
             break;
         }
-        if (DynamicUpdateBW) return "DynamicUpdateBW";
         if (PartialUpdateBW) return "PartialUpdateBW";
+        if (DynamicUpdateBW) return "DynamicUpdateBW";
         if (PartialUpdateHandwrite) return "PartialUpdateHandwrite";
         if (UpdateEx) return "UpdateEx(kUpdHandwrite)";
         if (DynamicUpdateA2) return "DynamicUpdateA2";
@@ -267,9 +267,9 @@ struct InkViewAPI {
         return "fallback";
     }
 
-    // Prefer DynamicUpdateBW (WAVEFORM_DU on UPDATE_MODE_PARTIAL) over
-    // PartialUpdateHandwrite (UPDATE_MODE_HANDWRITE) to avoid Rockchip EBC
-    // stale-buffer patches during handwriting. INKCANVAS_HW_API can override.
+    // Prefer PartialUpdateBW (WAVEFORM_DU on UPDATE_MODE_PARTIAL with collision
+    // recovery enabled) over DynamicUpdateBW (sets UPD_NOREFRESH) and
+    // PartialUpdateHandwrite (UPDATE_MODE_HANDWRITE). INKCANVAS_HW_API can override.
     void updateHandwrite(int x, int y, int w, int h) const {
         if (w <= 0 || h <= 0) return;
         switch (hwApi) {
@@ -289,10 +289,10 @@ struct InkViewAPI {
         case HandwriteApi::Auto:
             break;
         }
-        if (DynamicUpdateBW) {
-            detail::callProtected(DynamicUpdateBW, x, y, w, h);
-        } else if (PartialUpdateBW) {
+        if (PartialUpdateBW) {
             detail::callProtected(PartialUpdateBW, x, y, w, h);
+        } else if (DynamicUpdateBW) {
+            detail::callProtected(DynamicUpdateBW, x, y, w, h);
         } else if (PartialUpdateHandwrite) {
             detail::callProtected(PartialUpdateHandwrite, x, y, w, h);
         } else if (UpdateEx) {

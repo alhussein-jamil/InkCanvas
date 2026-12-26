@@ -441,8 +441,8 @@ void testFlushCoalescesConsecutivePartials() {
 
     assert(panel.partialCalls == 1);
     assert(panel.acquireCalls == 1);
-    assert(panel.partialRects[0].x0 == 10 && panel.partialRects[0].y0 == 10 &&
-           panel.partialRects[0].x1 == 70 && panel.partialRects[0].y1 == 28);
+    assert(panel.partialRects[0].x0 == 0 && panel.partialRects[0].y0 == 0 &&
+           panel.partialRects[0].x1 == 80 && panel.partialRects[0].y1 == 32);
     assert(panel.fbMem[size_t(15) * FakeEbcPanel::kStride + 15] == 40);
     assert(panel.fbMem[size_t(15) * FakeEbcPanel::kStride + 35] == 80);
     assert(panel.fbMem[size_t(20) * FakeEbcPanel::kStride + 60] == 160);
@@ -462,7 +462,8 @@ void testFlushCoalescesConsecutivePartials() {
         return queue[idx++];
     }, false);
     assert(panel.partialCalls == 2);
-    assert(panel.partialRects[0].x1 == 25 && panel.partialRects[1].x0 == 180);
+    assert(panel.partialRects[0].x0 == 0 && panel.partialRects[0].x1 == 32 &&
+           panel.partialRects[1].x0 == 176 && panel.partialRects[1].x1 == 224);
 
     // Mixed Partial + Handwrite + Partial sequence flushes in order.
     panel.partialCalls = 0;
@@ -515,8 +516,8 @@ void testBusyDeferralReleaseAndTimeout() {
     panel.advanceMs(20);
     presenter.settle();
     assert(panel.partialCalls == 1);
-    assert(panel.partialRects[0].x0 == 10 && panel.partialRects[0].y0 == 10 &&
-           panel.partialRects[0].x1 == 70 && panel.partialRects[0].y1 == 70);
+    assert(panel.partialRects[0].x0 == 0 && panel.partialRects[0].y0 == 0 &&
+           panel.partialRects[0].x1 == 80 && panel.partialRects[0].y1 == 80);
     assert(panel.fbMem[size_t(15) * FakeEbcPanel::kStride + 15] == 90);
     assert(panel.fbMem[size_t(55) * FakeEbcPanel::kStride + 55] == 110);
 
@@ -613,8 +614,18 @@ void testServiceIdleSubmitsOneRepairPerTick() {
     }
     assert(panel.handwriteCalls == 3);
     assert(panel.partialCalls == 0);
+    for (const auto& hr : panel.handwriteRects) {
+        assert(hr.x0 % DisplayPresenter::kEbcRectAlign == 0);
+        assert(hr.y0 % DisplayPresenter::kEbcRectAlign == 0);
+        assert(hr.x1 % DisplayPresenter::kEbcRectAlign == 0 || hr.x1 == FakeEbcPanel::kWidth);
+        assert(hr.y1 % DisplayPresenter::kEbcRectAlign == 0 || hr.y1 == FakeEbcPanel::kHeight);
+    }
 
-    panel.advanceMs(200);
+    panel.advanceMs(InkPreview::kSettleDelayMs - 1);
+    presenter.serviceIdle(panel.nowMs);
+    assert(panel.partialCalls == 0);
+
+    panel.advanceMs(1);
     presenter.serviceIdle(panel.nowMs);
     assert(panel.partialCalls == 1);
     assert(panel.partialRects[0].width() < FakeEbcPanel::kWidth);
@@ -653,8 +664,8 @@ void testRepaintDoesNotWidenAndRestoreDefersWhenBusy() {
     panel.updateInProcess = false;
     presenter.settle();
     assert(panel.partialCalls == 1);
-    assert(panel.partialRects[0].x0 == 10 && panel.partialRects[0].y0 == 10 &&
-           panel.partialRects[0].x1 == 30 && panel.partialRects[0].y1 == 30);
+    assert(panel.partialRects[0].x0 == 0 && panel.partialRects[0].y0 == 0 &&
+           panel.partialRects[0].x1 == 32 && panel.partialRects[0].y1 == 32);
 
     // Non-ink HandwriteMode::Restore defers while GC16/Partial is active,
     // and submits immediately when only DU (Handwrite) is active.
@@ -683,7 +694,7 @@ void testRepaintDoesNotWidenAndRestoreDefersWhenBusy() {
     panel.updateInProcess = false;
     presenter.settle();
     assert(panel.partialCalls == 2);
-    assert(panel.partialRects[1].x0 == 180 && panel.partialRects[1].x1 == 210);
+    assert(panel.partialRects[1].x0 == 176 && panel.partialRects[1].x1 == 224);
 
     // Distant deferred Partial rects release separately instead of spanning empty canvas.
     panel.partialCalls = 0;
@@ -697,7 +708,7 @@ void testRepaintDoesNotWidenAndRestoreDefersWhenBusy() {
     panel.updateInProcess = false;
     presenter.settle();
     assert(panel.partialCalls == 2);
-    assert(panel.partialRects[0].x1 == 30 && panel.partialRects[1].x0 == 180);
+    assert(panel.partialRects[0].x1 == 32 && panel.partialRects[1].x0 == 176);
     std::puts("[PASS] DisplayPresenter: Repaint preserves queued rect, Restore defers, distant deferred rects stay separate");
 }
 
@@ -753,7 +764,7 @@ void testPendingFullFlushBeforeInkAndIdleDirectDefer() {
     presenter.settle();
     assert(panel.handwriteCalls == 0);
     assert(panel.partialCalls == 1);
-    assert(panel.partialRects[0].x0 == 180 && panel.partialRects[0].x1 == 210);
+    assert(panel.partialRects[0].x0 == 176 && panel.partialRects[0].x1 == 224);
     assert(panel.fbMem[size_t(130) * FakeEbcPanel::kStride + 190] == 180);
 
     // 3. Settled in-app full-screen Partial concurrently scrubs all 4 slots immediately.
@@ -763,7 +774,23 @@ void testPendingFullFlushBeforeInkAndIdleDirectDefer() {
     panel.surface.fillRect(0, 0, FakeEbcPanel::kWidth, FakeEbcPanel::kHeight, 248);
     presenter.present({RefreshKind::Partial, full}, Presentation::Normal);
     assert(panel.partialCalls == 4 && panel.foreignBufferCount() == 0);
-    std::puts("[PASS] DisplayPresenter: pending full flush before ink, idle Direct defer, and concurrent full scrub");
+
+    // 4. kQuietReplayMs triggers a full-page 4-slot sync so secondary LIFO slots
+    //    cannot remain stuck on an earlier blank canvas.
+    panel.updateInProcess = false;
+    panel.resetPool();
+    panel.partialCalls = 0;
+    panel.contactDown = true;
+    panel.idle = false;
+    panel.surface.fillRect(20, 20, 36, 36, 0);
+    presenter.present({RefreshKind::Handwrite, {20, 20, 36, 36}, HandwriteMode::Ink});
+    panel.contactDown = false;
+    panel.idle = true;
+    panel.updateInProcess = false;
+    panel.advanceMs(DisplayPresenter::kQuietReplayMs);
+    presenter.serviceIdle(panel.nowMs);
+    assert(panel.partialCalls == 4 && panel.foreignBufferCount() == 0);
+    std::puts("[PASS] DisplayPresenter: pending full flush before ink, idle Direct defer, 16-px align, and quiet 4-slot sync");
 }
 
 } // namespace

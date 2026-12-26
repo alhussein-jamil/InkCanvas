@@ -80,6 +80,8 @@ class InkPreview {
     }
 
 public:
+    static constexpr int64_t kSettleDelayMs = 550;
+
     // Speculation lives only in the display buffer. The next sample or
     // pen lift restores the real pixels, including any underlying strokes.
     static RectI drawLead(const Surface8& surface, uint8_t* fb, int stride, PenLead lead) {
@@ -129,15 +131,23 @@ public:
             int x = clip.x0;
             while (x < clip.x1) {
                 while (x < clip.x1 && src[x] == dst[x]) ++x;
-                const int start = x;
+                int approxStart = -1;
+                int approxEnd = -1;
                 for (; x < clip.x1 && src[x] != dst[x]; ++x) {
                     const auto target = monochrome(x, y, src[x]);
-                    if (target == dst[x] || (target == 255 && src[x] < dst[x])) continue;
-                    dst[x] = target;
-                    changed.include(x, y);
+                    if (target != dst[x] && !(target == 255 && src[x] < dst[x])) {
+                        dst[x] = target;
+                        changed.include(x, y);
+                    }
+                    // Queue only genuinely approximated/dithered gray pixels for
+                    // idle grayscale settle; exact solid black/white pixels are
+                    // handled by the 1 s quiet full-page 4-slot sync.
+                    if (dst[x] != src[x]) {
+                        if (approxStart < 0) approxStart = x;
+                        approxEnd = x + 1;
+                    }
                 }
-                // Include solid black and deferred gray even if DU misses a transition.
-                if (start < x) remember({start, y, x, y + 1});
+                if (approxStart >= 0) remember({approxStart, y, approxEnd, y + 1});
             }
         }
         return changed;
@@ -148,7 +158,7 @@ public:
         postpone(now);
     }
 
-    void postpone(int64_t now) { settleAt = now + 180; }
+    void postpone(int64_t now) { settleAt = now + kSettleDelayMs; }
 
     void coveredBy(RectI r) {
         pending.erase(std::remove_if(pending.begin(), pending.end(), [&](RectI p) {

@@ -316,10 +316,15 @@ void runPlatformRegressions(IvHandler handler) {
     frame = {};
     sendFrame();
     assert(!g_restoredPixel);
+    // Solid black ink does not trigger a mid-writing GC16 flash at 240 ms.
     usleep(240 * 1000);
-    for (int i = 0; i < 6 && !g_restoredPixel; ++i) tickTimerNow();
-    assert(g_restoredPixel);
-    std::printf("[%s PASS] Earlier black ink refreshed after a second stroke\n", kArchTag);
+    for (int i = 0; i < 6; ++i) tickTimerNow();
+    assert(!g_restoredPixel);
+    // Quiet 1 s full-page 4-slot sync restores missed transitions and aligns all 4 slots.
+    usleep(1100 * 1000);
+    tickTimerNow();
+    assert(g_restoredPixel && g_ebc.allSlotsMatchFb());
+    std::printf("[%s PASS] Earlier black ink refreshed after quiet 4-slot sync without mid-writing flash\n", kArchTag);
 
     // Tap the tool button on the right edge.
     const uint64_t updatesBeforeTap = g_ebc.fastCalls + g_ebc.partialCalls;
@@ -405,7 +410,7 @@ void runPlatformRegressions(IvHandler handler) {
     }
     lift();
     const uint64_t afterLift = g_ebc.partialCalls;
-    usleep(500 * 1000);
+    usleep(600 * 1000);
     g_ebc.fb.addr = nullptr;
     tickTimerNow();
     assert(g_ebc.partialCalls == afterLift);
@@ -624,10 +629,10 @@ void runPlatformRegressions(IvHandler handler) {
     assert(g_pageRepairs == pages);
     g_extraPendingEvents = 0;
     tickTimerNow();
-    assert(g_pageRepairs == pages + 1 && g_restoredPixel);
+    assert(g_pageRepairs == pages + 4 && g_restoredPixel && g_ebc.allSlotsMatchFb());
     usleep(1100 * 1000);
     tickTimerNow();
-    assert(g_pageRepairs == pages + 1);
+    assert(g_pageRepairs == pages + 4);
     std::printf("[%s PASS] Idle replay covers off-stroke loss once and defers to input\n", kArchTag);
     assert(g_ebc.fullCalls == 0);
 }
@@ -931,8 +936,34 @@ void InkViewMain(IvHandler handler) {
     const int snapInk = g_ebc.countDarkInGlass(620, 290, 920, 312) - snapBase;
     assert(snapInk > 100);
     std::printf("[%s PASS] Test E (intentional snap): ink_px=%d\n", kArchTag, snapInk);
+
+    // Test F: Inter-word 220 ms writing cadence + 1 s quiet replay 4-slot sync.
+    const uint64_t fStallsBefore = g_ebc.stallCount;
+    const uint64_t fLeaksBefore = g_ebc.staleLeakEvents;
+    for (int w = 0; w < 6; ++w) {
+        const float wx = 640.0f + (w % 3) * 180.0f;
+        const float wy = 660.0f + (w / 3) * 80.0f;
+        drawStroke(handler, wx, wy, wx + 130.0f, wy + 12.0f, 6, 14);
+        // Simulate normal 220 ms inter-word pause while timer fires.
+        for (int p = 0; p < 4; ++p) {
+            usleep(55 * 1000);
+            serviceTimerIfDue();
+        }
+    }
+    assert(g_ebc.stallCount == fStallsBefore);
+    assert(g_ebc.staleLeakEvents == fLeaksBefore);
+    waitIdleMs(1550); // kQuietReplayMs (1000 ms) + GC16 completion (420 ms) + margin
+    assert(g_ebc.allSlotsMatchFb());
+    drawStroke(handler, 650.0f, 690.0f, 770.0f, 690.0f, 6, 14);
+    waitIdleMs(120);
+    assert(g_ebc.stallCount == fStallsBefore);
+    assert(g_ebc.staleLeakEvents == fLeaksBefore);
+    assertClean("test-F-interword-and-replay-sync");
+    std::printf("[%s PASS] Test F (inter-word 220 ms cadence + 1 s quiet 4-slot sync): stalls=0 stale_leaks=0\n",
+                kArchTag);
+
     std::printf(
-        "[%s PASS] Chaos suite summary (Tests A-E): stalls=%llu max_du_stall=%lldms "
+        "[%s PASS] Chaos suite summary (Tests A-F): stalls=%llu max_du_stall=%lldms "
         "max_gc16_stall=%lldms overflows=%llu stale_leaks=%llu foreign=%zu\n",
         kArchTag,
         static_cast<unsigned long long>(g_ebc.stallCount),

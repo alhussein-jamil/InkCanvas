@@ -24,6 +24,7 @@ public:
     static constexpr int kWidth = 1404;
     static constexpr int kHeight = 1872;
     static constexpr int kStride = 1408; // 4-byte padded scanline matching PB1030
+    static constexpr int kDmaAlign = 16; // RK3566 EBC 64-bit AXI span alignment (16 px at 4bpp)
     static constexpr size_t kPoolSize = 4;
 
     static constexpr int64_t kDuDurationMs = 90;
@@ -214,6 +215,19 @@ public:
         for (bool dirty : slotHasForeign)
             if (dirty) ++n;
         return n;
+    }
+
+    bool allSlotsMatchFb() const {
+        for (size_t idx = 0; idx < kPoolSize; ++idx) {
+            for (int y = 0; y < kHeight; ++y) {
+                if (std::memcmp(dmaPool[idx].data() + size_t(y) * kStride,
+                                fbMem.data() + size_t(y) * kStride,
+                                size_t(kWidth)) != 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
     }
 
     void resetStats() {
@@ -413,22 +427,49 @@ public:
             slotHasForeign[idx] = anyForeign;
         }
 
-        // Simulate Rockchip's stale DMA patch leak when a foreign-poisoned slot
-        // is surfaced by a sub-rect cross-mode overlap or A2 exit.
+        // Simulate Rockchip EBC stale DMA patch leaks on non-full updates:
+        //   1. Unaligned horizontal/vertical sub-rect margins outside `rect`
+        //      read stale pixels (e.g. old blank white) from the DMA slot.
+        //   2. Cross-mode overlaps or A2 sub-rect exits read diverged foreign
+        //      or same-app stale pixels from the neighbor band around `rect`.
         const bool exitingA2Subrect = (inA2 && mode != Waveform::FastA2 && !isFull);
-        if (slotHasForeign[idx] && !isFull && (crossModeOverlap || exitingA2Subrect)) {
+        if (!isFull) {
             uint64_t leaked = 0;
-            const int px0 = std::max(0, rect.x0 - 160);
-            const int py0 = std::max(0, rect.y0 - 120);
-            const int px1 = std::min(kWidth, rect.x1 + 160);
-            const int py1 = std::min(kHeight, rect.y1 + 120);
-            for (int y = py0; y < py1; ++y) {
+            const RectI alignedRect{
+                (rect.x0 / kDmaAlign) * kDmaAlign,
+                (rect.y0 / kDmaAlign) * kDmaAlign,
+                std::min(kWidth, ((rect.x1 + kDmaAlign - 1) / kDmaAlign) * kDmaAlign),
+                std::min(kHeight, ((rect.y1 + kDmaAlign - 1) / kDmaAlign) * kDmaAlign),
+            };
+            for (int y = alignedRect.y0; y < alignedRect.y1; ++y) {
                 const size_t gRow = size_t(y) * kWidth;
                 const size_t dRow = size_t(y) * kStride;
-                for (int x = px0; x < px1; ++x) {
-                    if (mask[gRow + x]) {
-                        glass[gRow + x] = dst[dRow + x];
+                const bool inY = (y >= rect.y0 && y < rect.y1);
+                for (int x = alignedRect.x0; x < alignedRect.x1; ++x) {
+                    if (inY && x >= rect.x0 && x < rect.x1) continue;
+                    const uint8_t stale = dst[dRow + x];
+                    if (mask[gRow + x] || stale != fbMem[dRow + x]) {
+                        glass[gRow + x] = stale;
                         ++leaked;
+                    }
+                }
+            }
+            if (crossModeOverlap || exitingA2Subrect) {
+                const int px0 = std::max(0, rect.x0 - 160);
+                const int py0 = std::max(0, rect.y0 - 120);
+                const int px1 = std::min(kWidth, rect.x1 + 160);
+                const int py1 = std::min(kHeight, rect.y1 + 120);
+                for (int y = py0; y < py1; ++y) {
+                    const size_t gRow = size_t(y) * kWidth;
+                    const size_t dRow = size_t(y) * kStride;
+                    const bool inY = (y >= rect.y0 && y < rect.y1);
+                    for (int x = px0; x < px1; ++x) {
+                        if (inY && x >= rect.x0 && x < rect.x1) continue;
+                        const uint8_t stale = dst[dRow + x];
+                        if (mask[gRow + x] || stale != fbMem[dRow + x]) {
+                            glass[gRow + x] = stale;
+                            ++leaked;
+                        }
                     }
                 }
             }
